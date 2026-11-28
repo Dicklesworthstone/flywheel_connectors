@@ -171,6 +171,65 @@ fn approved_lifecycle_plan_mutates_once_and_verifies_the_selected_host_record() 
 }
 
 #[test]
+fn approved_uninstall_plan_confirms_missing_runtime_with_one_live_post() {
+    let directory = TempDir::new().unwrap();
+    let compiled = plan(&directory, "uninstall", IntentMode::DoApprove);
+    assert_eq!(compiled.raw_intent, "uninstall the github connector");
+    let mut routes = preflight_routes(transition("uninstall", true, "uninstalled", "running"));
+    routes.extend(reads(status("enabled", "running", 9)));
+    routes.push((
+        format!("POST {LIFECYCLE_PATH}"),
+        transition("uninstall", false, "uninstalled", "missing"),
+    ));
+    routes.extend(reads(status("uninstalled", "missing", 11)));
+    let (host, server, requests) = spawn_mock_host_sequence_with_body_log(routes);
+    let outcome = materialize_compiled_steps(&compiled, true, None, Some(&host), None, None);
+    server.join().unwrap();
+    assert!(outcome.exit_code.is_success(), "{}", outcome.payload);
+    assert_eq!(outcome.payload["status"], "materialized");
+    assert_eq!(outcome.payload["executed_count"], 4);
+    assert_eq!(outcome.payload["withheld_count"], 0);
+    let mutation = &outcome.payload["executed_steps"][2]["result"];
+    assert_eq!(mutation["host_action"], "uninstall");
+    assert_eq!(mutation["accepted"], true);
+    assert_eq!(mutation["mutated"], true);
+    assert_eq!(mutation["converged"], true);
+    assert_eq!(
+        mutation["transition"]["current_desired_state"],
+        "uninstalled"
+    );
+    assert_eq!(mutation["transition"]["observed_state"], "missing");
+    assert_eq!(mutation["transition"]["journal_sequence"], 11);
+    let verification = &outcome.payload["executed_steps"][3]["result"];
+    assert_eq!(verification["desired_state"], "uninstalled");
+    assert_eq!(verification["observed_state"], "missing");
+    assert_eq!(verification["journal_sequence"], 11);
+    assert_eq!(verification["converged"], true);
+    assert_eq!(verification["mutated"], false);
+    for step in outcome.payload["executed_steps"].as_array().unwrap() {
+        assert_eq!(step["argv"][1], "--host");
+        assert_eq!(step["argv"][2], host);
+        assert_eq!(step["command"], "lifecycle");
+    }
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 10);
+    assert_eq!(requests.last().unwrap().0, format!("GET {LIFECYCLE_PATH}"));
+    let posts = requests
+        .iter()
+        .filter(|(route, _)| route.starts_with("POST "))
+        .map(|(_, body)| serde_json::from_str::<Value>(body).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(posts.len(), 2);
+    assert_eq!(posts[0]["action"], "uninstall");
+    assert_eq!(posts[0]["dry_run"], true);
+    assert_eq!(posts[1]["action"], "uninstall");
+    assert_ne!(posts[1]["dry_run"], true);
+    let serialized = outcome.payload.to_string();
+    assert!(!serialized.contains("workflow-lifecycle-owner-secret"));
+    assert!(!serialized.contains(directory.path().to_str().unwrap()));
+}
+
+#[test]
 fn compiled_lifecycle_rejects_an_unbound_preview_before_any_live_post() {
     let directory = TempDir::new().unwrap();
     let compiled = plan(&directory, "disable", IntentMode::DoApprove);

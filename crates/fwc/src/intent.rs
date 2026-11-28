@@ -107,8 +107,8 @@ pub struct LogTailContract {
 /// Contract surface for intent lifecycle operations.
 ///
 /// Represents the typed request that the intent compiler produces
-/// when it recognizes lifecycle verbs (enable, disable, start, stop,
-/// restart). Maps to `fwc lifecycle <connector> --action <verb>`
+/// when it recognizes lifecycle verbs (enable, disable, restart, reload,
+/// promote, uninstall, start, stop). Maps to `fwc lifecycle <connector> --action <verb>`
 /// backed by `POST /rpc/lifecycle/{connector_id}` on the host.
 #[allow(dead_code)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -786,7 +786,16 @@ fn build_plan(
 }
 
 /// Host-backed lifecycle verbs that map to `fwc lifecycle --action <verb>`.
-const HOST_LIFECYCLE_VERBS: &[&str] = &["disable", "enable", "restart", "start", "stop"];
+const HOST_LIFECYCLE_VERBS: &[&str] = &[
+    "disable",
+    "enable",
+    "restart",
+    "reload",
+    "promote",
+    "uninstall",
+    "start",
+    "stop",
+];
 
 fn build_lifecycle_plan(
     request: &IntentRequest,
@@ -823,11 +832,11 @@ fn build_lifecycle_plan(
             action.verb, action.verb
         ));
 
-        // Step 1: preflight — check valid actions for current state
+        // Step 1: inspect durable state and the advisory host vocabulary.
         plan.steps.push(step(
             1,
             "preflight",
-            "Query valid lifecycle actions for the connector's current state.".to_owned(),
+            "Read the selected host's lifecycle state and advisory supported actions.".to_owned(),
             vec![
                 "fwc".to_owned(),
                 "lifecycle".to_owned(),
@@ -1622,6 +1631,9 @@ fn infer_action(normalized_intent: &str) -> ActionSignals {
         ("disable", "disable"),
         ("enable", "enable"),
         ("restart", "restart"),
+        ("reload", "reload"),
+        ("promote", "promote"),
+        ("uninstall", "uninstall"),
         ("start", "start"),
         ("stop", "stop"),
     ];
@@ -1672,7 +1684,7 @@ fn infer_action(normalized_intent: &str) -> ActionSignals {
             risk: match verb {
                 "status" => "low",
                 "install" | "update" | "pin" | "unpin" => "high",
-                // Host-backed lifecycle transitions: enable/disable/start/stop/restart
+                // Every host lifecycle mutation retains high-risk classification.
                 _ => "high",
             },
             mutating: verb != "status",
@@ -5130,12 +5142,46 @@ mod tests {
 
     #[test]
     fn compiler_host_lifecycle_verifies_durable_local_state_after_approved_mutation() {
-        for verb in ["enable", "disable", "restart", "start", "stop"] {
+        for verb in [
+            "enable",
+            "disable",
+            "restart",
+            "reload",
+            "promote",
+            "uninstall",
+            "start",
+            "stop",
+        ] {
             let plan = compile(&request(&format!("{verb} the github connector")));
-            assert_eq!(plan.status, "ready");
+            assert_eq!(plan.status, "ready", "{verb}");
+            assert_eq!(plan.template, "lifecycle", "{verb}");
+            assert_eq!(plan.action.verb, verb);
+            assert_eq!(plan.action.risk, "high");
+            assert!(plan.action.mutating);
             assert_eq!(plan.steps.len(), 4);
+            assert_eq!(
+                plan.steps[0].argv,
+                ["fwc", "lifecycle", "github", "--valid-actions"],
+            );
+            let preview = &plan.steps[1];
+            assert_eq!(
+                preview.argv,
+                [
+                    "fwc",
+                    "lifecycle",
+                    "github",
+                    "--action",
+                    verb,
+                    "--preflight"
+                ],
+            );
+            assert!(!preview.side_effecting && !preview.approval_required);
             let mutation = &plan.steps[2];
             assert_eq!(mutation.phase, "mutate");
+            assert_eq!(
+                mutation.argv,
+                ["fwc", "lifecycle", "github", "--action", verb],
+            );
             assert!(mutation.side_effecting && mutation.approval_required);
             let verification = &plan.steps[3];
             assert_eq!(verification.phase, "verify");
@@ -5144,6 +5190,38 @@ mod tests {
             assert!(verification.notes.iter().any(|note| {
                 note.contains("selected host") && note.contains("journal sequence")
             }));
+        }
+    }
+
+    #[test]
+    fn compiler_uninstall_is_a_high_risk_host_mutation_not_discovery() {
+        for mode in [
+            IntentMode::Plan,
+            IntentMode::DoSimulate,
+            IntentMode::DoApprove,
+        ] {
+            let mut request = request("uninstall github");
+            request.mode = mode;
+            let plan = compile(&request);
+            assert_eq!(plan.status, "ready");
+            assert_eq!(plan.template, "lifecycle");
+            assert_eq!(plan.action.family, "lifecycle");
+            assert_eq!(plan.action.verb, "uninstall");
+            assert_eq!(plan.action.risk, "high");
+            assert!(plan.action.mutating);
+            assert_eq!(plan.action.matched_terms, ["uninstall"]);
+            assert!(plan.steps.iter().all(|step| step.command == "lifecycle"));
+            assert_eq!(
+                plan.steps.iter().filter(|step| step.side_effecting).count(),
+                1,
+            );
+            let mutation = &plan.steps[2];
+            assert!(mutation.approval_required);
+            assert_eq!(
+                mutation.argv,
+                ["fwc", "lifecycle", "github", "--action", "uninstall"],
+            );
+            assert!(!plan.workflow_truth.authoritative);
         }
     }
 
