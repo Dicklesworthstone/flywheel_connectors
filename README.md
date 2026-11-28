@@ -2871,6 +2871,55 @@ Healthy interpretation:
 - `mesh explain-availability` can legitimately elevate a connector from host-backed/node-local to mesh-backed truth.
 - If `mesh explain-availability` does not report mesh-backed readiness, do not describe the deployment as fully mesh-backed.
 
+### Direct Lifecycle Control
+
+`fwc lifecycle` operates on connectors registered on the selected host, including
+disabled and uninstalled dormant entries. It uses the protected local lifecycle
+inventory and durable admin state, so connector resolution and status inspection
+do not execute health or introspection RPCs or select a remote mesh advertisement.
+
+Supply the owner credential with `--admin-token-file` or
+`FCP_HOST_ADMIN_BEARER_TOKEN`. The client requires HTTPS, literal loopback HTTP,
+or a Unix socket; it does not follow redirects or inherit environment proxies.
+
+```bash
+# Read durable desired/observed state and journal evidence.
+fwc lifecycle github --admin-token-file owner.token --host http://127.0.0.1:8787
+
+# Ask the host to validate the real transition without applying it.
+fwc lifecycle github --action disable --preflight \
+    --admin-token-file owner.token --host http://127.0.0.1:8787
+
+# Apply exactly one explicit transition.
+fwc lifecycle github --action disable \
+    --admin-token-file owner.token --host http://127.0.0.1:8787
+fwc lifecycle github --action enable \
+    --admin-token-file owner.token --host http://127.0.0.1:8787
+
+# Remove an admitted Telegram polling runtime through its checkpoint protocol.
+fwc lifecycle telegram --action uninstall \
+    --admin-token-file owner.token --host http://127.0.0.1:8787
+```
+
+`start` explicitly aliases host `enable`, and `stop` aliases host `disable`.
+`restart`, `uninstall`, `promote`, and `reload` retain their host action names.
+The host decides whether the exact deployment supports an action; in-place
+`reload` currently refuses and directs the operator to managed configuration
+application. Neither `force-stop` nor `--force` bypasses the host's retirement
+or checkpoint requirements.
+
+`--preflight` and `--dry-run` submit only a host request with `dry_run: true`;
+they never follow it with a live mutation. `--valid-actions` is an advisory
+action listing, while the host preview performs the actual admission check.
+
+Mutation results distinguish administrative acceptance from runtime convergence,
+and retain the selected connector, requested and host action, desired/observed
+state, and journal sequence. A degraded or unknown runtime is not reported as
+healthy. A timeout, rejected response, or mismatched receipt does not trigger
+automatic retry: inspect the selected host's lifecycle state and journal before
+deciding what to do next. The CLI never substitutes local file edits or generic
+discovery when this lifecycle API is unavailable.
+
 ### Rollout and Rollback Loop
 
 ```bash

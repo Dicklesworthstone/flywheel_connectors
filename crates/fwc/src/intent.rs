@@ -890,15 +890,19 @@ fn build_lifecycle_plan(
             ],
         ));
 
-        // Step 4: verify convergence
+        // Step 4: verify against the same host's durable lifecycle authority.
         plan.steps.push(step(
             4,
             "verify",
-            "Re-read status after the transition to confirm convergence.".to_owned(),
-            vec!["fwc".to_owned(), "status".to_owned(), connector.id.clone()],
+            "Read this host's durable lifecycle record to verify desired and observed state."
+                .to_owned(),
+            vec!["fwc".to_owned(), "lifecycle".to_owned(), connector.id.clone()],
             false,
             false,
-            vec![],
+            vec![
+                "Provenance: host-backed. Reads the selected host's desired state, observed state, and journal sequence without mesh discovery."
+                    .to_owned(),
+            ],
         ));
     } else {
         // Original install/update/pin/unpin/status path
@@ -5125,6 +5129,25 @@ mod tests {
     }
 
     #[test]
+    fn compiler_host_lifecycle_verifies_durable_local_state_after_approved_mutation() {
+        for verb in ["enable", "disable", "restart", "start", "stop"] {
+            let plan = compile(&request(&format!("{verb} the github connector")));
+            assert_eq!(plan.status, "ready");
+            assert_eq!(plan.steps.len(), 4);
+            let mutation = &plan.steps[2];
+            assert_eq!(mutation.phase, "mutate");
+            assert!(mutation.side_effecting && mutation.approval_required);
+            let verification = &plan.steps[3];
+            assert_eq!(verification.phase, "verify");
+            assert_eq!(verification.argv, ["fwc", "lifecycle", "github"]);
+            assert!(!verification.side_effecting && !verification.approval_required);
+            assert!(verification.notes.iter().any(|note| {
+                note.contains("selected host") && note.contains("journal sequence")
+            }));
+        }
+    }
+
+    #[test]
     fn compiler_lifecycle_notes_contain_provenance() {
         let plan = compile(&request("stop the github connector"));
         let has_provenance = plan.steps.iter().any(|s| {
@@ -5663,7 +5686,7 @@ mod tests {
                 "fwc lifecycle slack --valid-actions",
                 "fwc lifecycle slack --action disable --preflight",
                 "fwc lifecycle slack --action disable",
-                "fwc status slack",
+                "fwc lifecycle slack",
             ],
             "Lifecycle disable command_lines must be stable"
         );
@@ -5680,7 +5703,7 @@ mod tests {
                 "fwc lifecycle github --valid-actions",
                 "fwc lifecycle github --action enable --preflight",
                 "fwc lifecycle github --action enable",
-                "fwc status github",
+                "fwc lifecycle github",
             ],
             "Lifecycle enable command_lines must be stable"
         );
@@ -5697,7 +5720,7 @@ mod tests {
                 "fwc lifecycle telegram --valid-actions",
                 "fwc lifecycle telegram --action restart --preflight",
                 "fwc lifecycle telegram --action restart",
-                "fwc status telegram",
+                "fwc lifecycle telegram",
             ],
             "Lifecycle restart command_lines must be stable"
         );

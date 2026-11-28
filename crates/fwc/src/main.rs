@@ -203,6 +203,7 @@ mod intent;
 mod invocation_cmd;
 #[allow(dead_code)]
 mod json_diff;
+mod lifecycle_command;
 #[allow(dead_code)] // Install, verify, update, pin, unpin, rollback with supply-chain evidence.
 mod lifecycle_install;
 #[allow(dead_code)] // Lifecycle mutation contract: enable/disable/start/stop/restart.
@@ -680,7 +681,7 @@ enum Commands {
     /// Remove a connector pin.
     Unpin(TargetArgs),
 
-    /// Lifecycle preflight checks and state-machine queries.
+    /// Inspect, preview, and apply lifecycle actions on the selected host.
     Lifecycle(LifecycleArgs),
 
     /// Manage canary rollout state and manual rollback.
@@ -2649,28 +2650,37 @@ struct AuthMigrateFromClaudeCodeArgs {
 
 #[derive(Args, Debug, Serialize)]
 struct LifecycleArgs {
-    /// Connector id, alias, or family name.
+    /// Connector id, alias, or family name in the selected host's local inventory.
     connector: String,
 
-    /// Lifecycle action to evaluate: enable, disable, start, stop, restart, force-stop.
+    /// Apply enable, disable, restart, reload, promote, or uninstall (start/stop alias enable/disable).
     #[arg(long)]
     action: Option<String>,
 
-    /// Run a preflight safety check for the specified action.
+    /// Ask the host to preview the specified action without applying it.
     #[arg(long, default_value_t = false)]
     preflight: bool,
 
-    /// Show valid actions for the connector's current state.
+    /// List advisory supported verbs; use --action <action> --preflight to check current host policy.
     #[arg(long, default_value_t = false)]
     valid_actions: bool,
 
-    /// Force flag for preflight checks.
+    /// Unsupported: host checkpoint and proven-exit requirements cannot be bypassed.
     #[arg(long, default_value_t = false)]
     force: bool,
 
-    /// Simulate (dry-run) for preflight checks.
+    /// Preview the specified action through the host without applying it.
     #[arg(long, default_value_t = false)]
     dry_run: bool,
+
+    /// Host admin bearer token file (or use FCP_HOST_ADMIN_BEARER_TOKEN).
+    #[arg(long, value_name = "PATH")]
+    #[serde(skip_serializing)]
+    admin_token_file: Option<PathBuf>,
+
+    /// Optional explanation sent with the lifecycle request.
+    #[arg(long)]
+    reason: Option<String>,
 }
 
 #[derive(Args, Debug, Serialize)]
@@ -6387,6 +6397,21 @@ impl HostAdminClient {
         })
     }
 
+    fn for_lifecycle(endpoint: &str, token_file: Option<&Path>) -> Result<Self> {
+        let token = mesh_inventory_credential(token_file).map_err(|_| {
+            anyhow::anyhow!(
+                "live lifecycle access requires --admin-token-file or FCP_HOST_ADMIN_BEARER_TOKEN containing a bounded ASCII token"
+            )
+        })?;
+        Self::new_with_transport(endpoint, Some(token.as_str()), true)
+            .map(|client| client.with_response_limit(65_536))
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "live lifecycle access requires HTTPS, literal loopback HTTP, or a Unix socket with a valid host read deadline"
+                )
+            })
+    }
+
     fn for_invocation_inspection(endpoint: &str) -> Result<Self> {
         Self::new_with_transport(endpoint, None, true).map_err(|_| {
             anyhow::anyhow!(
@@ -7112,18 +7137,69 @@ impl HostAdminClient {
         self.post_json("/rpc/rollout/schedule", request)
     }
 
-    #[allow(dead_code)]
     fn lifecycle_transition(
         &self,
         connector_id: &str,
         request: &LifecycleTransitionRequest,
     ) -> Result<LifecycleTransitionResponse> {
-        self.post_json(&format!("/rpc/lifecycle/{connector_id}"), request)
+        use fcp_host::{DesiredRuntimeState, LifecycleAction};
+
+        let response: LifecycleTransitionResponse = self.post_json_with_timeout(
+            &format!("/rpc/lifecycle/{connector_id}"),
+            request,
+            self.read_timeout,
+        )?;
+        anyhow::ensure!(
+            response.connector_id == connector_id
+                && response.action == request.action
+                && response.dry_run == request.dry_run,
+            "host returned a lifecycle receipt for a different connector, action, or preview mode; inspect current state before retrying"
+        );
+        let expected_desired = match request.action {
+            LifecycleAction::Disable => DesiredRuntimeState::Disabled,
+            LifecycleAction::Uninstall => DesiredRuntimeState::Uninstalled,
+            LifecycleAction::Enable
+            | LifecycleAction::Restart
+            | LifecycleAction::Reload
+            | LifecycleAction::Promote => DesiredRuntimeState::Enabled,
+        };
+        anyhow::ensure!(
+            response.current_desired_state == expected_desired,
+            "host did not confirm the requested desired state; inspect current state before retrying"
+        );
+        anyhow::ensure!(
+            response.dry_run || response.journal_sequence > 0,
+            "host did not return a durable lifecycle journal receipt; inspect current state before retrying"
+        );
+        Ok(response)
     }
 
-    #[allow(dead_code)]
     fn lifecycle_record(&self, connector_id: &str) -> Result<HostConnectorAdminStatus> {
-        self.get_json(&format!("/rpc/lifecycle/{connector_id}"))
+        let response: HostConnectorAdminStatus =
+            self.get_json(&format!("/rpc/lifecycle/{connector_id}"))?;
+        anyhow::ensure!(
+            response.connector_id.as_str() == connector_id,
+            "host returned lifecycle state for a different connector"
+        );
+        Ok(response)
+    }
+
+    fn lifecycle_catalog(&self) -> Result<HostConnectorCatalog> {
+        // A complete local inventory can contain hundreds of connectors; retain
+        // a larger bound here than for the single-connector admin receipts.
+        let response: HostDiscoveryResponse = self
+            .clone()
+            .with_response_limit(8 * 1024 * 1024)
+            .get_json("/rpc/lifecycle")?;
+        let mut identities = BTreeSet::new();
+        anyhow::ensure!(
+            response
+                .connectors
+                .iter()
+                .all(|summary| identities.insert(summary.id.clone())),
+            "host lifecycle inventory contains duplicate connector identities"
+        );
+        Ok(HostConnectorCatalog::from_response(&response))
     }
 
     #[allow(dead_code)]
@@ -19017,288 +19093,7 @@ fn lifecycle_dispatch(
     args: &LifecycleArgs,
     explicit_host: Option<&str>,
 ) -> Result<DispatchOutcome> {
-    let Some(host) = resolve_host_config(explicit_host)? else {
-        return Ok(missing_host_dispatch(
-            "lifecycle",
-            serde_json::to_value(args)?,
-            vec![
-                format!(
-                    "fwc lifecycle {} --valid-actions --host <endpoint>",
-                    args.connector
-                ),
-                "Set `FWC_HOST` or `FCP_HOST_ENDPOINT`, or configure an active FCP context."
-                    .to_owned(),
-            ],
-        ));
-    };
-    let client = HostAdminClient::new(&host.endpoint)?;
-    let (catalog, _) = client.catalog(None)?;
-    let connector = match catalog.resolve_connector(&args.connector) {
-        Ok(c) => c,
-        Err(error) => {
-            return Ok(connector_resolution_dispatch(
-                "lifecycle",
-                &args.connector,
-                &error,
-            ));
-        }
-    };
-
-    // Determine current lifecycle state from catalog health
-    let current_state = lifecycle_state_from_catalog(connector);
-
-    // --valid-actions: show valid lifecycle actions for the current state
-    if args.valid_actions {
-        let valid = lifecycle_mutations::valid_actions(current_state);
-        let valid_labels: Vec<&str> = valid.iter().map(|a| a.label()).collect();
-        let evidence_handles = lifecycle_evidence_handles(
-            connector.summary.id.as_str(),
-            &host.endpoint,
-            current_state,
-            &valid,
-        );
-        let toon = format!(
-            "Lifecycle: {}\n  State: {}\n  Valid actions: {}",
-            connector.slug,
-            current_state.label(),
-            if valid_labels.is_empty() {
-                "none".to_owned()
-            } else {
-                valid_labels.join(", ")
-            },
-        );
-        let envelope = CommandEnvelope::new(CommandAvailability::LiveRuntime, "lifecycle");
-        let mut payload = json!({
-            "status": "ok",
-            "command": "lifecycle",
-            "mode": "valid-actions",
-            "connector": {
-                "slug": &connector.slug,
-                "canonical_id": connector.summary.id.as_str(),
-            },
-            "current_state": current_state.label(),
-            "valid_actions": valid_labels,
-            "toon": toon,
-            "next_actions": valid.iter().map(|a| {
-                format!("fwc lifecycle {} --action {} --preflight --host {}", connector.slug, a.label(), host.endpoint)
-            }).collect::<Vec<_>>(),
-        });
-        attach_install_contract(
-            &mut payload,
-            "lifecycle",
-            "host-admin-api",
-            "node-local-root-app",
-            "lifecycle-valid-actions",
-            Some(&host.endpoint),
-            false,
-            false,
-            false,
-            "Live lifecycle planning answers are authoritative for the current node's connector summary and policy surface, but they do not mutate state or prove post-change runtime convergence.",
-            evidence_handles,
-        );
-        envelope.inject_into(&mut payload);
-        return Ok(DispatchOutcome {
-            payload,
-            exit_code: CliExitCode::Success,
-        });
-    }
-
-    // --preflight: run a preflight safety check for the specified action
-    if args.preflight {
-        let Some(ref action_str) = args.action else {
-            return Ok(DispatchOutcome {
-                payload: json!({
-                    "status": "error",
-                    "command": "lifecycle",
-                    "error": {
-                        "type": "missing-action",
-                        "message": "--preflight requires --action <action>",
-                        "recoverable": true,
-                    },
-                    "next_actions": [
-                        format!("fwc lifecycle {} --valid-actions --host {}", args.connector, host.endpoint),
-                    ],
-                }),
-                exit_code: CliExitCode::Validation,
-            });
-        };
-        let action = match parse_lifecycle_action(action_str) {
-            Some(a) => a,
-            None => {
-                return Ok(DispatchOutcome {
-                    payload: json!({
-                        "status": "error",
-                        "command": "lifecycle",
-                        "error": {
-                            "type": "invalid-action",
-                            "message": format!("Unknown lifecycle action: `{action_str}`. Valid: enable, disable, start, stop, restart, force-stop."),
-                            "recoverable": true,
-                        },
-                        "next_actions": [
-                            format!("fwc lifecycle {} --valid-actions --host {}", args.connector, host.endpoint),
-                        ],
-                    }),
-                    exit_code: CliExitCode::Validation,
-                });
-            }
-        };
-
-        let request =
-            lifecycle_mutations::MutationRequest::new(connector.summary.id.to_string(), action)
-                .with_force(args.force)
-                .with_dry_run(args.dry_run);
-        let check = lifecycle_mutations::preflight(&request, current_state);
-        let mut evidence_handles = lifecycle_evidence_handles(
-            connector.summary.id.as_str(),
-            &host.endpoint,
-            current_state,
-            &[action],
-        );
-        evidence_handles.push(json!({
-            "kind": "lifecycle-preflight",
-            "connector_id": connector.summary.id.as_str(),
-            "endpoint": &host.endpoint,
-            "action": action.label(),
-            "risk_level": check.risk_level.label(),
-            "requires_confirmation": check.requires_confirmation,
-            "is_noop": check.is_noop,
-            "can_proceed": check.can_proceed(),
-        }));
-        let toon = lifecycle_mutations::format_preflight_toon(&check);
-
-        let envelope = CommandEnvelope::new(CommandAvailability::LiveRuntime, "lifecycle");
-        let mut payload = json!({
-            "status": "ok",
-            "command": "lifecycle",
-            "mode": "preflight",
-            "connector": {
-                "slug": &connector.slug,
-                "canonical_id": connector.summary.id.as_str(),
-            },
-            "current_state": current_state.label(),
-            "action": action.label(),
-            "preflight": {
-                "risk_level": check.risk_level.label(),
-                "requires_confirmation": check.requires_confirmation,
-                "is_noop": check.is_noop,
-                "can_proceed": check.can_proceed(),
-                "estimated_duration_ms": check.estimated_duration.as_millis(),
-                "warnings": check.warnings,
-                "blockers": check.blockers,
-            },
-            "toon": toon,
-            "next_actions": if check.can_proceed() {
-                vec![
-                    format!("fwc lifecycle {} --action {} --host {}", connector.slug, action.label(), host.endpoint),
-                ]
-            } else {
-                vec![
-                    format!("fwc lifecycle {} --valid-actions --host {}", connector.slug, host.endpoint),
-                ]
-            },
-        });
-        attach_install_contract(
-            &mut payload,
-            "lifecycle",
-            "host-admin-api",
-            "node-local-root-app",
-            "lifecycle-preflight",
-            Some(&host.endpoint),
-            false,
-            false,
-            false,
-            "Live lifecycle preflight answers are authoritative for the current node's planning state and safety checks, but they do not execute the requested lifecycle change.",
-            evidence_handles,
-        );
-        envelope.inject_into(&mut payload);
-        return Ok(DispatchOutcome {
-            payload,
-            exit_code: CliExitCode::Success,
-        });
-    }
-
-    // Default: show current lifecycle state summary
-    let valid = lifecycle_mutations::valid_actions(current_state);
-    let valid_labels: Vec<&str> = valid.iter().map(|a| a.label()).collect();
-    let evidence_handles = lifecycle_evidence_handles(
-        connector.summary.id.as_str(),
-        &host.endpoint,
-        current_state,
-        &valid,
-    );
-    let toon = format!(
-        "Lifecycle: {}\n  State: {}\n  Valid actions: {}",
-        connector.slug,
-        current_state.label(),
-        if valid_labels.is_empty() {
-            "none".to_owned()
-        } else {
-            valid_labels.join(", ")
-        },
-    );
-    let envelope = CommandEnvelope::new(CommandAvailability::LiveRuntime, "lifecycle");
-    let mut payload = json!({
-        "status": "ok",
-        "command": "lifecycle",
-        "connector": {
-            "slug": &connector.slug,
-            "canonical_id": connector.summary.id.as_str(),
-        },
-        "current_state": current_state.label(),
-        "valid_actions": valid_labels,
-        "toon": toon,
-        "next_actions": [
-            format!("fwc lifecycle {} --valid-actions --host {}", connector.slug, host.endpoint),
-            format!("fwc lifecycle {} --action start --preflight --host {}", connector.slug, host.endpoint),
-        ],
-    });
-    attach_install_contract(
-        &mut payload,
-        "lifecycle",
-        "host-admin-api",
-        "node-local-root-app",
-        "lifecycle-summary",
-        Some(&host.endpoint),
-        false,
-        false,
-        false,
-        "Live lifecycle summary answers are authoritative for the current node's connector lifecycle state, but they do not execute any lifecycle transition.",
-        evidence_handles,
-    );
-    envelope.inject_into(&mut payload);
-    Ok(DispatchOutcome {
-        payload,
-        exit_code: CliExitCode::Success,
-    })
-}
-
-/// Map catalog connector status to lifecycle_mutations::LifecycleState.
-fn lifecycle_state_from_catalog(
-    connector: &HostConnectorRecord,
-) -> lifecycle_mutations::LifecycleState {
-    if !connector.summary.enabled {
-        return lifecycle_mutations::LifecycleState::Disabled;
-    }
-    if connector.summary.health.is_healthy() {
-        lifecycle_mutations::LifecycleState::Running
-    } else if connector.summary.health.is_available() {
-        lifecycle_mutations::LifecycleState::Running // degraded but running
-    } else {
-        lifecycle_mutations::LifecycleState::Failed
-    }
-}
-
-/// Parse a lifecycle action string to the enum variant.
-fn parse_lifecycle_action(s: &str) -> Option<lifecycle_mutations::LifecycleAction> {
-    match s {
-        "enable" => Some(lifecycle_mutations::LifecycleAction::Enable),
-        "disable" => Some(lifecycle_mutations::LifecycleAction::Disable),
-        "start" => Some(lifecycle_mutations::LifecycleAction::Start),
-        "stop" => Some(lifecycle_mutations::LifecycleAction::Stop),
-        "restart" => Some(lifecycle_mutations::LifecycleAction::Restart),
-        "force-stop" | "force_stop" => Some(lifecycle_mutations::LifecycleAction::ForceStop),
-        _ => None,
-    }
+    lifecycle_command::dispatch(args, explicit_host)
 }
 
 fn rollout_dispatch(args: &RolloutArgs, explicit_host: Option<&str>) -> Result<DispatchOutcome> {
@@ -23098,22 +22893,6 @@ fn rollout_pin_evidence_handles(
         "endpoint": host,
         "pinned": pin.pinned,
         "version": pin.version,
-    })]
-}
-
-#[allow(dead_code)] // Will be wired when lifecycle evidence dispatch is implemented
-fn lifecycle_evidence_handles(
-    connector_id: &str,
-    host: &str,
-    current_state: lifecycle_mutations::LifecycleState,
-    valid_actions: &[lifecycle_mutations::LifecycleAction],
-) -> Vec<Value> {
-    vec![json!({
-        "kind": "lifecycle-state",
-        "connector_id": connector_id,
-        "endpoint": host,
-        "current_state": current_state.label(),
-        "valid_actions": valid_actions.iter().map(|action| action.label()).collect::<Vec<_>>(),
     })]
 }
 
@@ -40024,6 +39803,7 @@ fn enrich_unknown_guide_command(payload: &mut Value, command: Option<&str>) {
 #[cfg(test)]
 mod tests {
     mod cancel_cli;
+    mod lifecycle_workflows;
     mod rollout_evaluate_cli;
 
     use crate::supply_chain_cmd::{SignArgs, SupplyChainArgs, SupplyChainCommand};
@@ -73374,15 +73154,29 @@ require_attestation_types = ["in-toto"]"#,
         assert_eq!(payload["error"]["type"], "missing-host-endpoint");
     }
 
+    fn lifecycle_test_admin_token() -> tempfile::NamedTempFile {
+        let mut token = tempfile::NamedTempFile::new().expect("lifecycle admin token fixture");
+        writeln!(token, "lifecycle-test-owner").expect("write lifecycle admin token");
+        token
+    }
+
+    fn lifecycle_test_read_routes() -> StdBTreeMap<String, Value> {
+        StdBTreeMap::from([
+            (
+                "GET /rpc/lifecycle".to_owned(),
+                mock_discovery_response_json(),
+            ),
+            (
+                "GET /rpc/lifecycle/fcp.github:enterprise:v1".to_owned(),
+                mock_connector_admin_status_json(),
+            ),
+        ])
+    }
+
     #[test]
     fn lifecycle_valid_actions_shows_state() {
-        let (host, server) = spawn_mock_host(
-            StdBTreeMap::from([(
-                "POST /rpc/discover".to_owned(),
-                mock_discovery_response_json(),
-            )]),
-            1,
-        );
+        let token = lifecycle_test_admin_token();
+        let (host, server) = spawn_mock_host(lifecycle_test_read_routes(), 2);
 
         let (exit_code, payload) = execute_json(&[
             "fwc",
@@ -73392,6 +73186,8 @@ require_attestation_types = ["in-toto"]"#,
             "lifecycle",
             "github",
             "--valid-actions",
+            "--admin-token-file",
+            token.path().to_str().expect("token path"),
         ]);
 
         server.join().expect("mock host thread should complete");
@@ -73407,7 +73203,10 @@ require_attestation_types = ["in-toto"]"#,
             false,
             false,
         );
-        assert!(payload["current_state"].is_string());
+        assert_eq!(payload["desired_state"], "enabled");
+        assert_eq!(payload["observed_state"], "running");
+        assert_eq!(payload["journal_sequence"], 9);
+        assert_eq!(payload["valid_actions_authoritative"], false);
         assert!(payload["valid_actions"].is_array());
         assert_evidence_handle(&payload, "lifecycle-state");
         assert!(
@@ -73419,44 +73218,27 @@ require_attestation_types = ["in-toto"]"#,
 
     #[test]
     fn lifecycle_preflight_requires_action() {
-        let (host, server) = spawn_mock_host(
-            StdBTreeMap::from([(
-                "POST /rpc/discover".to_owned(),
-                mock_discovery_response_json(),
-            )]),
-            1,
-        );
-
         let (exit_code, payload) = execute_json(&[
             "fwc",
             "--json",
             "--host",
-            &host,
+            "http://127.0.0.1:1",
             "lifecycle",
             "github",
             "--preflight",
         ]);
 
-        server.join().expect("mock host thread should complete");
         assert_eq!(exit_code, CliExitCode::Validation.into());
         assert_eq!(payload["error"]["type"], "missing-action");
     }
 
     #[test]
     fn lifecycle_preflight_invalid_action_reports_error() {
-        let (host, server) = spawn_mock_host(
-            StdBTreeMap::from([(
-                "POST /rpc/discover".to_owned(),
-                mock_discovery_response_json(),
-            )]),
-            1,
-        );
-
         let (exit_code, payload) = execute_json(&[
             "fwc",
             "--json",
             "--host",
-            &host,
+            "http://127.0.0.1:1",
             "lifecycle",
             "github",
             "--preflight",
@@ -73464,20 +73246,28 @@ require_attestation_types = ["in-toto"]"#,
             "teleport",
         ]);
 
-        server.join().expect("mock host thread should complete");
         assert_eq!(exit_code, CliExitCode::Validation.into());
         assert_eq!(payload["error"]["type"], "invalid-action");
     }
 
     #[test]
     fn lifecycle_preflight_valid_action_returns_check() {
-        let (host, server) = spawn_mock_host(
-            StdBTreeMap::from([(
-                "POST /rpc/discover".to_owned(),
-                mock_discovery_response_json(),
-            )]),
-            1,
+        let token = lifecycle_test_admin_token();
+        let mut routes = lifecycle_test_read_routes();
+        routes.insert(
+            "POST /rpc/lifecycle/fcp.github:enterprise:v1".to_owned(),
+            json!({
+                "connector_id": "fcp.github:enterprise:v1",
+                "action": "restart",
+                "dry_run": true,
+                "previous_desired_state": "enabled",
+                "current_desired_state": "enabled",
+                "observed_state": "running",
+                "journal_sequence": 9,
+                "transitioned_at": "2026-03-12T00:00:00Z",
+            }),
         );
+        let (host, server) = spawn_mock_host(routes, 3);
 
         let (exit_code, payload) = execute_json(&[
             "fwc",
@@ -73489,6 +73279,8 @@ require_attestation_types = ["in-toto"]"#,
             "--preflight",
             "--action",
             "restart",
+            "--admin-token-file",
+            token.path().to_str().expect("token path"),
         ]);
 
         server.join().expect("mock host thread should complete");
@@ -73504,8 +73296,10 @@ require_attestation_types = ["in-toto"]"#,
             false,
             false,
         );
-        assert!(payload["preflight"]["risk_level"].is_string());
-        assert!(payload["preflight"]["can_proceed"].is_boolean());
+        assert_eq!(payload["preflight"]["source"], "host-dry-run");
+        assert_eq!(payload["preflight"]["can_proceed"], true);
+        assert_eq!(payload["transition"]["dry_run"], true);
+        assert_eq!(payload["mutated"], false);
         assert_evidence_handle(&payload, "lifecycle-state");
         assert_evidence_handle(&payload, "lifecycle-preflight");
         assert!(
@@ -73517,16 +73311,19 @@ require_attestation_types = ["in-toto"]"#,
 
     #[test]
     fn lifecycle_default_shows_state_and_actions() {
-        let (host, server) = spawn_mock_host(
-            StdBTreeMap::from([(
-                "POST /rpc/discover".to_owned(),
-                mock_discovery_response_json(),
-            )]),
-            1,
-        );
+        let token = lifecycle_test_admin_token();
+        let (host, server) = spawn_mock_host(lifecycle_test_read_routes(), 2);
 
-        let (exit_code, payload) =
-            execute_json(&["fwc", "--json", "--host", &host, "lifecycle", "github"]);
+        let (exit_code, payload) = execute_json(&[
+            "fwc",
+            "--json",
+            "--host",
+            &host,
+            "lifecycle",
+            "github",
+            "--admin-token-file",
+            token.path().to_str().expect("token path"),
+        ]);
 
         server.join().expect("mock host thread should complete");
         assert_eq!(exit_code, CliExitCode::Success.into());
@@ -73540,16 +73337,20 @@ require_attestation_types = ["in-toto"]"#,
             false,
             false,
         );
-        assert!(payload["current_state"].is_string());
+        assert_eq!(payload["desired_state"], "enabled");
+        assert_eq!(payload["observed_state"], "running");
+        assert_eq!(payload["journal_sequence"], 9);
         assert!(payload["valid_actions"].is_array());
+        assert!(payload.get("artifact").is_none());
         assert_evidence_handle(&payload, "lifecycle-state");
     }
 
     #[test]
     fn lifecycle_unknown_connector_reports_error() {
+        let token = lifecycle_test_admin_token();
         let (host, server) = spawn_mock_host(
             StdBTreeMap::from([(
-                "POST /rpc/discover".to_owned(),
+                "GET /rpc/lifecycle".to_owned(),
                 mock_discovery_response_json(),
             )]),
             1,
@@ -73563,6 +73364,8 @@ require_attestation_types = ["in-toto"]"#,
             "lifecycle",
             "nonexistent-connector",
             "--valid-actions",
+            "--admin-token-file",
+            token.path().to_str().expect("token path"),
         ]);
 
         server.join().expect("mock host thread should complete");
