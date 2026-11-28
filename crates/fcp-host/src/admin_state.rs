@@ -5434,6 +5434,22 @@ impl HostAdminStateStore {
                     .ok_or_else(|| LifecycleError::NotFound {
                         connector_id: connector_id.clone(),
                     })?;
+            if request.dry_run && request.action == LifecycleAction::Promote {
+                // Exercise the same transition as live promotion on a private
+                // copy. A preview must reject missing or ineligible deployment
+                // records without changing lifecycle history or durable state.
+                let mut projected =
+                    cs.lifecycle
+                        .clone()
+                        .ok_or_else(|| LifecycleError::NotFound {
+                            connector_id: connector_id.clone(),
+                        })?;
+                let health_score = projected.health.success_rate.min(100);
+                projected.transition(
+                    LifecycleState::Production,
+                    TransitionReason::AutoPromotion { health_score },
+                )?;
+            }
             let lifecycle_status = cs.lifecycle.as_ref().map(|record| LifecycleStatus {
                 connector_id: connector_id.clone(),
                 state: record.state,
@@ -10732,6 +10748,218 @@ mod tests {
             .execute_lifecycle_transition(&connector_id, &request)
             .await;
         assert!(result.is_err());
+    }
+
+    fn canary_promotion_record(connector_id: &ConnectorId) -> LifecycleRecord {
+        let mut record = LifecycleRecord::new(connector_id.clone(), Version::new(2, 0, 0))
+            .with_previous_version(Version::new(1, 0, 0));
+        record
+            .transition(
+                LifecycleState::Installing,
+                TransitionReason::InstallComplete,
+            )
+            .unwrap();
+        record
+            .transition(
+                LifecycleState::Canary,
+                TransitionReason::NewVersion {
+                    from_version: "1.0.0".to_owned(),
+                    to_version: "2.0.0".to_owned(),
+                },
+            )
+            .unwrap();
+        record.health.success_rate = 83;
+        record
+    }
+
+    fn promotion_request(dry_run: bool) -> LifecycleTransitionRequest {
+        LifecycleTransitionRequest {
+            action: LifecycleAction::Promote,
+            reason: Some("promote admitted canary".to_owned()),
+            initiated_by: Some("operator".to_owned()),
+            dry_run,
+        }
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn lifecycle_transition_promote_preview_and_live_reject_missing_record() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("admin.json");
+        let store = HostAdminStateStore::with_state_path(path.clone()).unwrap();
+        let connector_id = ConnectorId::from_static("fcp.test:echo:1.0.0");
+        store
+            .set_desired_state(&connector_id, DesiredRuntimeState::Enabled, None)
+            .await
+            .unwrap();
+        store
+            .set_observed_state(&connector_id, ObservedRuntimeState::Running, None)
+            .await
+            .unwrap();
+        let before = store.connector_status(&connector_id).await.unwrap();
+        let persisted = std::fs::read(&path).unwrap();
+
+        for dry_run in [true, false] {
+            let result = store
+                .execute_lifecycle_transition(&connector_id, &promotion_request(dry_run))
+                .await;
+            assert!(matches!(
+                result,
+                Err(LifecycleError::NotFound { connector_id: missing }) if missing == connector_id
+            ));
+            let after = store.connector_status(&connector_id).await.unwrap();
+            assert_eq!(after.desired_state, before.desired_state);
+            assert_eq!(after.observed_state, before.observed_state);
+            assert_eq!(after.last_journal_sequence, before.last_journal_sequence);
+            assert!(after.lifecycle.is_none());
+            assert_eq!(std::fs::read(&path).unwrap(), persisted);
+        }
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn lifecycle_transition_promote_preview_and_live_reject_ineligible_records() {
+        for invalid_state in [LifecycleState::Pending, LifecycleState::Production] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("admin.json");
+            let store = HostAdminStateStore::with_state_path(path.clone()).unwrap();
+            let connector_id = ConnectorId::from_static("fcp.test:echo:1.0.0");
+            let record = if invalid_state == LifecycleState::Production {
+                let mut record = canary_promotion_record(&connector_id);
+                record
+                    .transition(
+                        LifecycleState::Production,
+                        TransitionReason::ManualPromotion,
+                    )
+                    .unwrap();
+                record
+            } else {
+                LifecycleRecord::new(connector_id.clone(), Version::new(2, 0, 0))
+            };
+            store.save(&record).await.unwrap();
+            store
+                .set_desired_state(&connector_id, DesiredRuntimeState::Enabled, None)
+                .await
+                .unwrap();
+            let before = store.connector_status(&connector_id).await.unwrap();
+            let persisted = std::fs::read(&path).unwrap();
+
+            for dry_run in [true, false] {
+                let result = store
+                    .execute_lifecycle_transition(&connector_id, &promotion_request(dry_run))
+                    .await;
+                assert!(matches!(
+                    result,
+                    Err(LifecycleError::InvalidTransition { from, to })
+                        if from == invalid_state && to == LifecycleState::Production
+                ));
+                let after = store.connector_status(&connector_id).await.unwrap();
+                assert_eq!(after.desired_state, before.desired_state);
+                assert_eq!(after.observed_state, before.observed_state);
+                assert_eq!(after.last_journal_sequence, before.last_journal_sequence);
+                assert_eq!(after.lifecycle.unwrap().state, invalid_state);
+                assert_eq!(std::fs::read(&path).unwrap(), persisted);
+            }
+        }
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn lifecycle_transition_promote_preview_preserves_canary_until_live_commit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("admin.json");
+        let store = HostAdminStateStore::with_state_path(path.clone()).unwrap();
+        let connector_id = ConnectorId::from_static("fcp.test:echo:1.0.0");
+        let record = canary_promotion_record(&connector_id);
+        store.save(&record).await.unwrap();
+        store
+            .set_observed_state(&connector_id, ObservedRuntimeState::Degraded, None)
+            .await
+            .unwrap();
+        let before = store.connector_status(&connector_id).await.unwrap();
+        let persisted = std::fs::read(&path).unwrap();
+        let journal_query = JournalQueryRequest {
+            connector_id: Some(connector_id.to_string()),
+            after_sequence: before.last_journal_sequence,
+            limit: 10,
+        };
+
+        let preview = store
+            .execute_lifecycle_transition(&connector_id, &promotion_request(true))
+            .await
+            .unwrap();
+        assert!(preview.dry_run);
+        assert_eq!(preview.connector_id, connector_id.as_str());
+        assert_eq!(preview.action, LifecycleAction::Promote);
+        assert_eq!(preview.current_desired_state, DesiredRuntimeState::Enabled);
+        assert_eq!(preview.observed_state, ObservedRuntimeState::Degraded);
+        assert_eq!(preview.journal_sequence, before.last_journal_sequence);
+        assert_eq!(
+            preview.lifecycle_status.unwrap().state,
+            LifecycleState::Canary
+        );
+        assert!(store.query_journal(&journal_query).await.entries.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), persisted);
+        assert_eq!(
+            serde_json::to_value(
+                store
+                    .connector_state(&connector_id)
+                    .await
+                    .unwrap()
+                    .lifecycle
+                    .unwrap()
+            )
+            .unwrap(),
+            serde_json::to_value(&record).unwrap()
+        );
+
+        drop(store);
+        let store = HostAdminStateStore::with_state_path(path.clone()).unwrap();
+        let reopened = store.connector_status(&connector_id).await.unwrap();
+        assert_eq!(reopened.lifecycle.unwrap().state, LifecycleState::Canary);
+        assert_eq!(reopened.last_journal_sequence, before.last_journal_sequence);
+        let live = store
+            .execute_lifecycle_transition(&connector_id, &promotion_request(false))
+            .await
+            .unwrap();
+        assert!(!live.dry_run);
+        assert_eq!(live.action, preview.action);
+        assert_eq!(live.current_desired_state, preview.current_desired_state);
+        assert!(live.journal_sequence > preview.journal_sequence);
+        assert_eq!(
+            live.lifecycle_status.unwrap().state,
+            LifecycleState::Production
+        );
+        let journal = store.query_journal(&journal_query).await;
+        assert_eq!(journal.entries.len(), 2);
+        assert!(matches!(
+            &journal.entries[0].mutation,
+            AdminStateMutation::LifecycleRecordSaved {
+                state: LifecycleState::Production,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &journal.entries[1].mutation,
+            AdminStateMutation::DesiredStateSet {
+                desired_state: DesiredRuntimeState::Enabled
+            }
+        ));
+        let promoted = store
+            .connector_state(&connector_id)
+            .await
+            .unwrap()
+            .lifecycle
+            .unwrap();
+        assert_eq!(promoted.transitions.len(), record.transitions.len() + 1);
+        assert_eq!(
+            promoted.transitions.last().unwrap().reason,
+            TransitionReason::AutoPromotion { health_score: 83 }
+        );
+        assert_ne!(std::fs::read(&path).unwrap(), persisted);
+        drop(store);
+        let reopened = HostAdminStateStore::with_state_path(path).unwrap();
+        let after = reopened.connector_status(&connector_id).await.unwrap();
+        assert_eq!(after.desired_state, DesiredRuntimeState::Enabled);
+        assert_eq!(after.lifecycle.unwrap().state, LifecycleState::Production);
+        assert_eq!(after.last_journal_sequence, live.journal_sequence);
     }
 
     // ── query_journal integration ──
