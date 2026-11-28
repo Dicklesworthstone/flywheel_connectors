@@ -184,6 +184,8 @@ mod guarded_invoke;
 mod http_batch;
 #[path = "fcp-host/invoke_jobs.rs"]
 mod invoke_jobs;
+#[path = "fcp-host/lifecycle_inventory.rs"]
+mod lifecycle_inventory;
 #[path = "fcp-host/lifecycle_readiness.rs"]
 mod lifecycle_readiness;
 #[path = "fcp-host/lifecycle_runtime.rs"]
@@ -11127,6 +11129,7 @@ async fn async_main(telemetry_config: TelemetryConfig) -> HostResult<()> {
             post(rollout_pinned_rollback_handler),
         )
         .route("/rpc/rollout/{connector_id}", get(rollout_status_handler))
+        .route("/rpc/lifecycle", get(lifecycle_inventory::handler))
         .route(
             "/rpc/lifecycle/{connector_id}",
             post(lifecycle_transition_handler).get(lifecycle_record_handler),
