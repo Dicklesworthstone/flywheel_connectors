@@ -38,7 +38,7 @@ mod transaction;
 use crate::coverage::SymbolDistribution;
 use crate::error::{ObjectStoreError, SymbolStoreError};
 use crate::object_id_verifier::ObjectIdVerifier;
-use crate::object_store::{MemoryObjectStoreConfig, ObjectStore};
+use crate::object_store::{MemoryObjectStoreConfig, ObjectStore, retention_covers};
 use crate::symbol_store::{
     MemorySymbolStoreConfig, ObjectSymbolMeta, StoredSymbol, SymbolMeta, SymbolSelection, SymbolStore,
     checked_symbol_storage_used, object_metadata_size, validate_source_symbols,
@@ -1112,6 +1112,19 @@ impl DurableObjectStore {
         op: ObjectWalOp,
         max_record_bytes: usize,
     ) -> Result<(), ObjectStoreError> {
+        self.record_mutation_if(op, max_record_bytes, |_| Ok(true))
+            .await
+    }
+
+    async fn record_mutation_if<F>(
+        &self,
+        op: ObjectWalOp,
+        max_record_bytes: usize,
+        should_apply: F,
+    ) -> Result<(), ObjectStoreError>
+    where
+        F: FnOnce(&DurableObjectState) -> Result<bool, ObjectStoreError> + Send + 'static,
+    {
         self.require_writable()?;
         let config = self.config.clone();
         let snapshot_path = self.snapshot_path.clone();
@@ -1124,6 +1137,9 @@ impl DurableObjectStore {
             Arc::clone(&self.write_guard),
             move |state| {
                 state.ensure_writable()?;
+                if !should_apply(state)? {
+                    return Ok(());
+                }
                 // Preserve content-ID verification before duplicate/structural
                 // checks, and finish the complete transaction in this worker.
                 if let (Some(verifier), ObjectWalOp::Put(object)) = (verifier.as_ref(), &op) {
@@ -1251,6 +1267,29 @@ impl ObjectStore for DurableObjectStore {
                 retention,
             },
             MAX_WAL_RECORD_BYTES,
+        )
+        .await
+    }
+
+    async fn ensure_retention(
+        &self,
+        id: &ObjectId,
+        minimum: RetentionClass,
+    ) -> Result<(), ObjectStoreError> {
+        let object_id = *id;
+        self.record_mutation_if(
+            ObjectWalOp::SetRetention {
+                object_id,
+                retention: minimum,
+            },
+            MAX_WAL_RECORD_BYTES,
+            move |state| {
+                let object = state
+                    .objects
+                    .get(&object_id)
+                    .ok_or(ObjectStoreError::NotFound(object_id))?;
+                Ok(!retention_covers(object.storage.retention, minimum))
+            },
         )
         .await
     }

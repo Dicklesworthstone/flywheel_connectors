@@ -19,6 +19,17 @@ use parking_lot::RwLock;
 
 use crate::error::ObjectStoreError;
 
+/// Whether an existing local hold already satisfies a requested minimum.
+pub(crate) const fn retention_covers(current: RetentionClass, minimum: RetentionClass) -> bool {
+    match (current, minimum) {
+        (RetentionClass::Pinned, _) | (_, RetentionClass::Ephemeral) => true,
+        (RetentionClass::Lease { expires_at }, RetentionClass::Lease { expires_at: required }) => {
+            expires_at >= required
+        }
+        _ => false,
+    }
+}
+
 /// Root role recorded in a lifecycle snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -339,6 +350,31 @@ pub trait ObjectStore: Send + Sync {
         retention: RetentionClass,
     ) -> Result<(), ObjectStoreError>;
 
+    /// Keep an object at least through the requested lease or pin.
+    ///
+    /// Implementations must preserve a concurrent longer lease or pin. The
+    /// default handles already-satisfied holds and promotion to a full pin.
+    /// Backends supporting lease extensions implement the comparison and write
+    /// under their mutation lock.
+    ///
+    /// # Errors
+    /// Returns an error for a missing object or an unsupported lease extension.
+    async fn ensure_retention(
+        &self,
+        id: &ObjectId,
+        minimum: RetentionClass,
+    ) -> Result<(), ObjectStoreError> {
+        if retention_covers(self.get_storage_meta(id).await?.retention, minimum) {
+            return Ok(());
+        }
+        if minimum == RetentionClass::Pinned {
+            return self.set_retention(id, minimum).await;
+        }
+        Err(ObjectStoreError::Io(
+            "object store does not support atomic lease extension".to_owned(),
+        ))
+    }
+
     /// List all object IDs in a zone.
     async fn list_zone(&self, zone_id: &ZoneId) -> Vec<ObjectId>;
 
@@ -591,6 +627,19 @@ impl ObjectStore for MemoryObjectStore {
         let obj = objects.get_mut(id).ok_or(ObjectStoreError::NotFound(*id))?;
 
         obj.storage.retention = retention;
+        Ok(())
+    }
+
+    async fn ensure_retention(
+        &self,
+        id: &ObjectId,
+        minimum: RetentionClass,
+    ) -> Result<(), ObjectStoreError> {
+        let mut objects = self.objects.write();
+        let object = objects.get_mut(id).ok_or(ObjectStoreError::NotFound(*id))?;
+        if !retention_covers(object.storage.retention, minimum) {
+            object.storage.retention = minimum;
+        }
         Ok(())
     }
 
@@ -980,6 +1029,36 @@ mod tests {
                 }
             },
         );
+    }
+
+    #[test]
+    fn concurrent_lease_extensions_keep_the_longest_hold() {
+        let store = MemoryObjectStore::new(MemoryObjectStoreConfig::default());
+        let mut object = test_stored_object(17, b"shared");
+        object.storage.retention = RetentionClass::Ephemeral;
+        let id = object.object_id;
+        fcp_async_core::runtime::block_on_sync(store.put(object))
+            .unwrap()
+            .unwrap();
+
+        let ready = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for expires_at in [10, 80, 30, 60] {
+                let store = &store;
+                let ready = &ready;
+                scope.spawn(move || {
+                    ready.wait();
+                    let minimum = RetentionClass::Lease { expires_at };
+                    fcp_async_core::runtime::block_on_sync(store.ensure_retention(&id, minimum))
+                        .unwrap()
+                        .unwrap();
+                });
+            }
+        });
+        let meta = fcp_async_core::runtime::block_on_sync(store.get_storage_meta(&id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.retention, RetentionClass::Lease { expires_at: 80 });
     }
 
     #[test]

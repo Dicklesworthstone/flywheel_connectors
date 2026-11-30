@@ -31,6 +31,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::object_store::retention_covers;
 use crate::{ObjectStore, ObjectStoreError, SymbolStore};
 
 /// Marker file name written by host-local connector-state cache directories.
@@ -1599,9 +1600,9 @@ impl FcpStoreConnectorStateStore {
             Err(ObjectStoreError::AlreadyExists(_)) => {
                 let existing = self.object_store.get(&expected.object_id).await?;
                 Self::validate_replica_existing(expected, &existing)?;
-                if existing.storage.retention != self.retention {
+                if !retention_covers(existing.storage.retention, self.retention) {
                     self.object_store
-                        .set_retention(&expected.object_id, self.retention)
+                        .ensure_retention(&expected.object_id, self.retention)
                         .await?;
                 }
                 Ok(())
@@ -3044,6 +3045,7 @@ impl FcpStoreConnectorStateStore {
 
     async fn put_idempotent(&self, stored: StoredObject) -> Result<()> {
         let object_id = stored.object_id;
+        let minimum = stored.storage.retention;
         match self.object_store.put(stored).await {
             Ok(()) => Ok(()),
             Err(ObjectStoreError::AlreadyExists(_)) => {
@@ -3066,6 +3068,9 @@ impl FcpStoreConnectorStateStore {
                         claimed: existing.object_id,
                         computed,
                     });
+                }
+                if !retention_covers(existing.storage.retention, minimum) {
+                    self.object_store.ensure_retention(&object_id, minimum).await?;
                 }
                 Ok(())
             }
@@ -8386,6 +8391,59 @@ mod tests {
             Err(ConnectorStateStoreError::ReplicaObjectConflict { .. })
         ));
         assert_eq!(objects.mutations.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn retaining_a_replica_preserves_independent_pins_and_longer_payload_leases() {
+        let leaf = replica_payload(b"long-lived", Vec::new());
+        let parent = replica_payload(b"pinned", vec![leaf.object_id]);
+        let parent_id = parent.object_id;
+        let bundle = replica_with_payloads(vec![leaf.clone(), parent], vec![parent_id]);
+        let directory = tempfile::TempDir::new().unwrap();
+
+        for checkpoint_after_ops in [0, 2] {
+            let mut config = DurableObjectStoreConfig::new(
+                directory
+                    .path()
+                    .join(format!("retention-{checkpoint_after_ops}")),
+            );
+            config.checkpoint_after_ops = checkpoint_after_ops;
+            config.mac_key = Some([0x5b; 32]);
+            let short = RetentionClass::Lease { expires_at: 100 };
+            let long = RetentionClass::Lease { expires_at: 200 };
+            {
+                let objects = Arc::new(DurableObjectStore::open(config.clone()).unwrap());
+                let replica = test_store(objects.clone()).with_retention(RetentionClass::Ephemeral);
+                run_async(replica.import_replica(bundle.clone(), replica_limits()))
+                    .unwrap()
+                    .expect("empty store must advance");
+                run_async(objects.set_retention(&parent_id, RetentionClass::Pinned)).unwrap();
+                run_async(objects.set_retention(&leaf.object_id, long)).unwrap();
+                let replica = replica.with_retention(short);
+                let retained =
+                    run_async(replica.retain_replica_checked(bundle.clone(), replica_limits(), || {
+                        Ok(())
+                    }))
+                    .unwrap();
+                assert!(retained.is_none());
+            }
+            let objects = DurableObjectStore::open(config).unwrap();
+            for object in &bundle.objects {
+                let expected = if object.object_id == parent_id {
+                    RetentionClass::Pinned
+                } else if object.object_id == leaf.object_id {
+                    long
+                } else {
+                    short
+                };
+                assert_eq!(
+                    run_async(objects.get_storage_meta(&object.object_id))
+                        .unwrap()
+                        .retention,
+                    expected
+                );
+            }
+        }
     }
 
     #[test]
