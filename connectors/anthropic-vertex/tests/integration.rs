@@ -346,7 +346,7 @@ async fn messages_stream_uses_vertex_stream_raw_predict_and_decodes_sse() {
             "stream": true
         })))
         .respond_with(ResponseTemplate::new(200).set_body_string(
-            "event: message_start\ndata: {\"type\":\"message_start\"}\n\n\
+            "event: message_start\r\ndata: {\"type\":\"message_start\"}\r\n\r\n\
              data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n\
              data: [DONE]\n\n",
         ))

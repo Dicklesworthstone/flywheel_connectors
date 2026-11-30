@@ -405,31 +405,50 @@ pub struct VertexStreamResponse {
 
 pub fn parse_sse_events(input: &str) -> VertexStreamResponse {
     let mut events = Vec::new();
-    for raw_event in input.split("\n\n") {
-        let mut event_type = None;
-        let mut data_lines = Vec::new();
-        for line in raw_event.lines() {
-            if let Some(rest) = line.strip_prefix("event:") {
-                event_type = Some(rest.trim().to_string());
-            } else if let Some(rest) = line.strip_prefix("data:") {
-                data_lines.push(rest.trim_start().to_string());
+    let mut event_type = None;
+    let mut data = String::new();
+    let mut has_data = false;
+    // Each CR ends a line. Consume a following LF as part of that same
+    // delimiter, and split any remaining LF-only lines within each block.
+    let input = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let lines = input.split('\r').enumerate().flat_map(|(index, block)| {
+        let block = if index == 0 {
+            block
+        } else {
+            block.strip_prefix('\n').unwrap_or(block)
+        };
+        block.split('\n')
+    });
+    // Preserve the connector's acceptance of a final unterminated event.
+    for line in lines.chain(std::iter::once("")) {
+        if line.is_empty() {
+            if has_data && data != "[DONE]" {
+                let payload_utf8 = std::mem::take(&mut data);
+                events.push(VertexStreamEvent {
+                    event_type: event_type.take(),
+                    payload_bytes: payload_utf8.len(),
+                    payload_json: serde_json::from_str(&payload_utf8).ok(),
+                    payload_utf8,
+                });
             }
-        }
-        if data_lines.is_empty() {
+            data.clear();
+            event_type = None;
+            has_data = false;
             continue;
         }
-        let payload_utf8 = data_lines.join("\n");
-        if payload_utf8 == "[DONE]" {
-            continue;
+        let (field, value) = line.split_once(':').unwrap_or((line, ""));
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        match field {
+            "event" => event_type = Some(value.to_owned()),
+            "data" => {
+                if has_data {
+                    data.push('\n');
+                }
+                data.push_str(value);
+                has_data = true;
+            }
+            _ => {}
         }
-        let payload_bytes = payload_utf8.len();
-        let payload_json = serde_json::from_str(&payload_utf8).ok();
-        events.push(VertexStreamEvent {
-            event_type,
-            payload_json,
-            payload_utf8,
-            payload_bytes,
-        });
     }
     let total_payload_bytes = events.iter().map(|event| event.payload_bytes).sum();
     let event_count = events.len();
@@ -529,6 +548,22 @@ mod tests {
         )
         .expect_err("beta headers are not allowed");
         assert!(error.to_string().contains("Anthropic beta headers"));
+    }
+
+    #[test]
+    fn parses_mixed_sse_line_endings_and_preserves_data_whitespace() {
+        let parsed = parse_sse_events(concat!(
+            "\u{feff}: keepalive\r\nevent: delta\r\ndata:  first\r\n",
+            "data: second\r\n\r\nevent: ignored\r\r",
+            "data: {\"ok\":true}\r\rdata: [DONE]\n\ndata"
+        ));
+        assert_eq!(parsed.event_count, 3);
+        assert_eq!(parsed.events[0].event_type.as_deref(), Some("delta"));
+        assert_eq!(parsed.events[0].payload_utf8, " first\nsecond");
+        assert_eq!(parsed.events[1].event_type, None);
+        assert_eq!(parsed.events[1].payload_json, Some(json!({ "ok": true })));
+        assert_eq!(parsed.events[2].payload_utf8, "");
+        assert_eq!(parsed.total_payload_bytes, " first\nsecond".len() + r#"{"ok":true}"#.len());
     }
 
     #[test]
