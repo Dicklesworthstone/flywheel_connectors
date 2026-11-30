@@ -1114,6 +1114,7 @@ impl DurableObjectStore {
     ) -> Result<(), ObjectStoreError> {
         self.record_mutation_if(op, max_record_bytes, |_| Ok(true))
             .await
+            .map(|_| ())
     }
 
     async fn record_mutation_if<F>(
@@ -1121,7 +1122,7 @@ impl DurableObjectStore {
         op: ObjectWalOp,
         max_record_bytes: usize,
         should_apply: F,
-    ) -> Result<(), ObjectStoreError>
+    ) -> Result<Option<u64>, ObjectStoreError>
     where
         F: FnOnce(&DurableObjectState) -> Result<bool, ObjectStoreError> + Send + 'static,
     {
@@ -1138,7 +1139,7 @@ impl DurableObjectStore {
             move |state| {
                 state.ensure_writable()?;
                 if !should_apply(state)? {
-                    return Ok(());
+                    return Ok(None);
                 }
                 // Preserve content-ID verification before duplicate/structural
                 // checks, and finish the complete transaction in this worker.
@@ -1186,7 +1187,7 @@ impl DurableObjectStore {
                         }
                     }
                 }
-                Ok(())
+                Ok(Some(seq))
             },
         )
         .await
@@ -1231,6 +1232,24 @@ impl ObjectStore for DurableObjectStore {
     async fn delete(&self, id: &ObjectId) -> Result<(), ObjectStoreError> {
         self.record_mutation(ObjectWalOp::Delete { object_id: *id }, MAX_WAL_RECORD_BYTES)
             .await
+    }
+
+    fn gc_generation(&self) -> Option<u64> {
+        Some(self.last_seq.load(Ordering::SeqCst))
+    }
+
+    async fn delete_for_gc(
+        &self,
+        id: &ObjectId,
+        expected_generation: u64,
+    ) -> Result<Option<u64>, ObjectStoreError> {
+        let last_seq = Arc::clone(&self.last_seq);
+        self.record_mutation_if(
+            ObjectWalOp::Delete { object_id: *id },
+            MAX_WAL_RECORD_BYTES,
+            move |_| Ok(last_seq.load(Ordering::SeqCst) == expected_generation),
+        )
+        .await
     }
 
     async fn get_header(&self, id: &ObjectId) -> Result<fcp_core::ObjectHeader, ObjectStoreError> {
@@ -1292,6 +1311,7 @@ impl ObjectStore for DurableObjectStore {
             },
         )
         .await
+        .map(|_| ())
     }
 
     async fn list_zone(&self, zone_id: &ZoneId) -> Vec<ObjectId> {
@@ -4983,6 +5003,31 @@ mod tests {
             let recovered = DurableObjectStore::open(config).unwrap();
             assert!(recovered.exists(&test_object_id(7)).await);
             assert!(recovered.exists(&test_object_id(8)).await);
+        }
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn stale_gc_delete_cannot_follow_a_committed_pin_into_the_wal() {
+        for checkpoint_after_ops in [0, 1] {
+            let dir = TempDir::new().unwrap();
+            let mut config = DurableObjectStoreConfig::new(dir.path().join("objects"));
+            config.checkpoint_after_ops = checkpoint_after_ops;
+            let store = DurableObjectStore::open(config.clone()).unwrap();
+            let id = test_object_id(7);
+            let mut object = test_object(7);
+            object.storage.retention = RetentionClass::Ephemeral;
+            store.put(object).await.unwrap();
+            let marked = store.gc_generation().unwrap();
+            store.ensure_retention(&id, RetentionClass::Pinned).await.unwrap();
+            let pinned = store.gc_generation().unwrap();
+            assert!(pinned > marked);
+            assert_eq!(store.delete_for_gc(&id, marked).await.unwrap(), None);
+            assert_eq!(store.gc_generation(), Some(pinned));
+            drop(store);
+
+            let reopened = DurableObjectStore::open(config).unwrap();
+            assert_eq!(reopened.gc_generation(), Some(pinned));
+            assert_eq!(reopened.get_storage_meta(&id).await.unwrap().retention, RetentionClass::Pinned);
         }
     }
 

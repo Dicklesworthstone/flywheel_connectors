@@ -328,6 +328,25 @@ pub trait ObjectStore: Send + Sync {
     /// Returns `NotFound` if object doesn't exist.
     async fn delete(&self, id: &ObjectId) -> Result<(), ObjectStoreError>;
 
+    /// Revision of the object graph and its retention roots. Stores supporting
+    /// destructive GC advance this on every graph or retention change.
+    fn gc_generation(&self) -> Option<u64> {
+        None
+    }
+
+    /// Delete only if the graph still has the revision observed by GC.
+    /// Compare and delete must share a serialization point with put, delete
+    /// and retention changes. Return the new revision, or None on conflict.
+    async fn delete_for_gc(
+        &self,
+        _id: &ObjectId,
+        _expected_generation: u64,
+    ) -> Result<Option<u64>, ObjectStoreError> {
+        Err(ObjectStoreError::Io(
+            "store does not support revision-checked garbage collection".to_owned(),
+        ))
+    }
+
     /// Get object header without body.
     ///
     /// # Errors
@@ -419,6 +438,8 @@ impl Default for MemoryObjectStoreConfig {
 /// Suitable for testing and single-node deployments.
 pub struct MemoryObjectStore {
     objects: RwLock<HashMap<ObjectId, StoredObject>>,
+    /// Advanced under the objects write lock, sampled without copying the map.
+    generation: AtomicU64,
     /// Secondary index: zone → set of object IDs in that zone.
     /// Maintained on `put()` and `delete()` for O(1) `list_zone()`.
     zone_index: RwLock<HashMap<ZoneId, Vec<ObjectId>>>,
@@ -438,11 +459,59 @@ impl MemoryObjectStore {
     pub fn new(config: MemoryObjectStoreConfig) -> Self {
         Self {
             objects: RwLock::new(HashMap::new()),
+            generation: AtomicU64::new(0),
             zone_index: RwLock::new(HashMap::new()),
             config,
             used_bytes: AtomicU64::new(0),
             verifier: None,
         }
+    }
+
+    // Every caller holds objects.write() through this update. At exhaustion
+    // ordinary writes remain available and conditional deletion fails closed.
+    fn advance_generation(&self) -> u64 {
+        let next = self.generation.load(Ordering::SeqCst).saturating_add(1);
+        self.generation.store(next, Ordering::SeqCst);
+        next
+    }
+
+    fn delete_checked(
+        &self,
+        id: &ObjectId,
+        expected_generation: Option<u64>,
+    ) -> Result<Option<u64>, ObjectStoreError> {
+        let mut objects = self.objects.write();
+        let current = self.generation.load(Ordering::SeqCst);
+        if expected_generation.is_some_and(|expected| expected != current || current == u64::MAX) {
+            return Ok(None);
+        }
+        let obj = objects.remove(id).ok_or(ObjectStoreError::NotFound(*id))?;
+
+        let size = Self::object_size(&obj);
+        let zone_id = &obj.header.zone_id;
+
+        // Remove from zone index. When the deletion empties the zone,
+        // drop the (zone_id, empty Vec) entry too — otherwise the
+        // zone_index map grows monotonically with the cardinality of
+        // ZoneIds ever seen, not currently-active zones. This is a
+        // bounded but permanent leak on long-running hosts that cycle
+        // zones in and out (br-A9 sweep).
+        let mut zone_index = self.zone_index.write();
+        if let Some(ids) = zone_index.get_mut(zone_id) {
+            ids.retain(|oid| oid != id);
+            if ids.is_empty() {
+                zone_index.remove(zone_id);
+            }
+        }
+        drop(zone_index);
+
+        self.used_bytes
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                Some(current.saturating_sub(size))
+            })
+            .ok();
+
+        Ok(Some(self.advance_generation()))
     }
 
     /// Install a content-id verifier. When set, every `put` call
@@ -554,6 +623,7 @@ impl ObjectStore for MemoryObjectStore {
         // `delete` already keeps its `fetch_update` inside the critical
         // section; mirror that here.
         self.used_bytes.fetch_add(size, Ordering::SeqCst);
+        self.advance_generation();
         drop(objects);
 
         Ok(())
@@ -572,34 +642,19 @@ impl ObjectStore for MemoryObjectStore {
     }
 
     async fn delete(&self, id: &ObjectId) -> Result<(), ObjectStoreError> {
-        let mut objects = self.objects.write();
-        let obj = objects.remove(id).ok_or(ObjectStoreError::NotFound(*id))?;
+        self.delete_checked(id, None).map(|_| ())
+    }
 
-        let size = Self::object_size(&obj);
-        let zone_id = &obj.header.zone_id;
+    fn gc_generation(&self) -> Option<u64> {
+        Some(self.generation.load(Ordering::SeqCst))
+    }
 
-        // Remove from zone index. When the deletion empties the zone,
-        // drop the (zone_id, empty Vec) entry too — otherwise the
-        // zone_index map grows monotonically with the cardinality of
-        // ZoneIds ever seen, not currently-active zones. This is a
-        // bounded but permanent leak on long-running hosts that cycle
-        // zones in and out (br-A9 sweep).
-        let mut zone_index = self.zone_index.write();
-        if let Some(ids) = zone_index.get_mut(zone_id) {
-            ids.retain(|oid| oid != id);
-            if ids.is_empty() {
-                zone_index.remove(zone_id);
-            }
-        }
-        drop(zone_index);
-
-        self.used_bytes
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
-                Some(current.saturating_sub(size))
-            })
-            .ok();
-
-        Ok(())
+    async fn delete_for_gc(
+        &self,
+        id: &ObjectId,
+        expected_generation: u64,
+    ) -> Result<Option<u64>, ObjectStoreError> {
+        self.delete_checked(id, Some(expected_generation))
     }
 
     async fn get_header(&self, id: &ObjectId) -> Result<ObjectHeader, ObjectStoreError> {
@@ -626,7 +681,10 @@ impl ObjectStore for MemoryObjectStore {
         let mut objects = self.objects.write();
         let obj = objects.get_mut(id).ok_or(ObjectStoreError::NotFound(*id))?;
 
-        obj.storage.retention = retention;
+        if obj.storage.retention != retention {
+            obj.storage.retention = retention;
+            self.advance_generation();
+        }
         Ok(())
     }
 
@@ -639,6 +697,7 @@ impl ObjectStore for MemoryObjectStore {
         let object = objects.get_mut(id).ok_or(ObjectStoreError::NotFound(*id))?;
         if !retention_covers(object.storage.retention, minimum) {
             object.storage.retention = minimum;
+            self.advance_generation();
         }
         Ok(())
     }
@@ -839,6 +898,29 @@ mod tests {
                 object_size: Some(size),
                 ..StoreLogData::default()
             }
+        });
+    }
+
+    #[test]
+    fn gc_generation_tracks_dependencies_and_detects_delete_reinsert() {
+        run_store_test("gc_generation_tracks_dependencies", "verify", "delete", 3, || async {
+            let store = MemoryObjectStore::new(MemoryObjectStoreConfig::default());
+            let object = test_stored_object(1, b"body");
+            let id = object.object_id;
+            store.put(object.clone()).await.unwrap();
+            let old = store.gc_generation().unwrap();
+            store.delete(&id).await.unwrap();
+            store.put(object).await.unwrap();
+            assert_eq!(store.delete_for_gc(&id, old).await.unwrap(), None);
+
+            let current = store.gc_generation().unwrap();
+            let mut parent = test_stored_object(2, b"parent");
+            parent.header.refs.push(id);
+            parent.storage.retention = RetentionClass::Pinned;
+            store.put(parent).await.unwrap();
+            assert_eq!(store.delete_for_gc(&id, current).await.unwrap(), None);
+            assert!(store.exists(&id).await);
+            StoreLogData::default()
         });
     }
 
