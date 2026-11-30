@@ -16,7 +16,7 @@
 //! - observational opens never create, repair, or checkpoint files, and writable
 //!   store handles retain exclusive OS ownership through admitted work.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -40,7 +40,7 @@ use crate::error::{ObjectStoreError, SymbolStoreError};
 use crate::object_id_verifier::ObjectIdVerifier;
 use crate::object_store::{MemoryObjectStoreConfig, ObjectStore};
 use crate::symbol_store::{
-    MemorySymbolStoreConfig, ObjectSymbolMeta, StoredSymbol, SymbolMeta, SymbolStore,
+    MemorySymbolStoreConfig, ObjectSymbolMeta, StoredSymbol, SymbolMeta, SymbolSelection, SymbolStore,
     checked_symbol_storage_used, object_metadata_size, validate_source_symbols,
 };
 
@@ -1571,6 +1571,21 @@ impl SymbolStore for DurableSymbolStore {
 
         symbols.sort_unstable_by_key(|symbol| symbol.meta.esi);
         symbols
+    }
+
+    async fn select_symbol_esis(
+        &self,
+        object_id: &ObjectId,
+        hints: &[u32],
+        already_sent: &HashSet<u32>,
+        limit: u32,
+    ) -> SymbolSelection {
+        let mut state = self.state.lock().await;
+        if !state.scrub_object_if_present(object_id) {
+            return SymbolSelection::default();
+        }
+        let object = &state.objects[object_id];
+        SymbolSelection::from_available(object.symbols.keys().copied(), hints, already_sent, limit)
     }
 
     async fn symbol_count(&self, object_id: &ObjectId) -> u32 {

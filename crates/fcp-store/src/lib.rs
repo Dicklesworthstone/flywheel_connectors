@@ -92,7 +92,7 @@ pub use repair::{
 };
 pub use symbol_store::{
     MemorySymbolStore, MemorySymbolStoreConfig, ObjectSymbolMeta, ObjectTransmissionInfo,
-    StoredSymbol, SymbolMeta, SymbolStore, validate_source_symbols,
+    StoredSymbol, SymbolMeta, SymbolSelection, SymbolStore, validate_source_symbols,
 };
 
 pub use fcp_prelude::{

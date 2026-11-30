@@ -5,7 +5,7 @@
 //! is `objects` -> per-object `ObjectSymbols` -> `used_bytes`. Never acquire a
 //! later lock and then call back into a path that can take an earlier one.
 
-use std::collections::HashMap;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 #[cfg(test)]
 use std::sync::{Arc, Mutex};
 
@@ -145,6 +145,66 @@ pub struct ObjectSymbolMeta {
     pub first_symbol_at: u64,
 }
 
+/// One page of available encoding symbol IDs, selected from a single inventory view.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SymbolSelection {
+    /// Unsent symbols, with requested hints first and other IDs in ascending order.
+    pub esis: Vec<u32>,
+    /// Whether the object has any valid symbols, including previously sent ones.
+    pub has_symbols: bool,
+    /// Whether additional currently available, unsent symbols remain after this page.
+    pub has_more: bool,
+}
+
+impl SymbolSelection {
+    /// Select from an inventory of unique ESIs. Memory scales with the hints
+    /// and the result limit, independently of the size of the stored object.
+    #[must_use]
+    pub fn from_available(
+        available: impl IntoIterator<Item = u32>,
+        hints: &[u32],
+        already_sent: &HashSet<u32>,
+        limit: u32,
+    ) -> Self {
+        let mut ranks = HashMap::new();
+        for (rank, &esi) in hints.iter().enumerate() {
+            ranks.entry(esi).or_insert(rank);
+        }
+
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let mut page = BinaryHeap::new();
+        let mut has_symbols = false;
+        let mut has_more = false;
+        for esi in available {
+            has_symbols = true;
+            if already_sent.contains(&esi) {
+                continue;
+            }
+            let candidate = (ranks.get(&esi).copied().unwrap_or(usize::MAX), esi);
+            if page.len() < limit {
+                page.push(candidate);
+            } else {
+                has_more = true;
+                if let Some(mut last) = page.peek_mut() {
+                    if candidate < *last {
+                        *last = candidate;
+                    }
+                }
+            }
+        }
+
+        Self {
+            esis: page
+                .into_sorted_vec()
+                .into_iter()
+                .map(|(_, esi)| esi)
+                .collect(),
+            has_symbols,
+            has_more,
+        }
+    }
+}
+
 /// Symbol store interface (NORMATIVE).
 ///
 /// Stores `RaptorQ` symbols for partial object availability.
@@ -183,6 +243,24 @@ pub trait SymbolStore: Send + Sync {
 
     /// Get all symbols for an object.
     async fn get_all_symbols(&self, object_id: &ObjectId) -> Vec<StoredSymbol>;
+
+    /// Select a response page from the current inventory. The built-in stores
+    /// scan validated metadata directly, without cloning symbol payload handles.
+    async fn select_symbol_esis(
+        &self,
+        object_id: &ObjectId,
+        hints: &[u32],
+        already_sent: &HashSet<u32>,
+        limit: u32,
+    ) -> SymbolSelection {
+        let symbols = self.get_all_symbols(object_id).await;
+        SymbolSelection::from_available(
+            symbols.iter().map(|symbol| symbol.meta.esi),
+            hints,
+            already_sent,
+            limit,
+        )
+    }
 
     /// Get symbol count for an object.
     async fn symbol_count(&self, object_id: &ObjectId) -> u32;
@@ -569,6 +647,37 @@ impl SymbolStore for MemorySymbolStore {
 
         symbols.sort_unstable_by_key(|symbol| symbol.meta.esi);
         symbols
+    }
+
+    async fn select_symbol_esis(
+        &self,
+        object_id: &ObjectId,
+        hints: &[u32],
+        already_sent: &HashSet<u32>,
+        limit: u32,
+    ) -> SymbolSelection {
+        let (selection, any_corrupt) = {
+            let objects = self.objects.read();
+            let Some(obj_lock) = objects.get(object_id) else {
+                return SymbolSelection::default();
+            };
+            let obj = obj_lock.read();
+            let mut any_corrupt = false;
+            let available = obj.symbols.values().filter_map(|symbol| {
+                if Self::symbol_matches_meta(&obj.meta, symbol) {
+                    Some(symbol.meta.esi)
+                } else {
+                    any_corrupt = true;
+                    None
+                }
+            });
+            let selection = SymbolSelection::from_available(available, hints, already_sent, limit);
+            (selection, any_corrupt)
+        };
+        if any_corrupt {
+            self.scrub_one_object(object_id);
+        }
+        selection
     }
 
     async fn symbol_count(&self, object_id: &ObjectId) -> u32 {
@@ -1423,6 +1532,36 @@ mod tests {
                 symbol_count: Some(u32::try_from(symbols.len()).unwrap_or(u32::MAX)),
                 ..StoreLogData::default()
             }
+        });
+    }
+
+    #[test]
+    fn select_repair_page_uses_current_unsent_inventory() {
+        run_store_test("select_repair_page", "verify", "repair", 7, || async {
+            let store = MemorySymbolStore::new(MemorySymbolStoreConfig::default());
+            let id = test_object_id();
+            store.put_object_meta(test_object_meta()).await.unwrap();
+            for esi in [4, 1, 3, 0, 2] {
+                store.put_symbol(test_symbol(esi)).await.unwrap();
+            }
+            let sent = HashSet::from([0, 97, 98, 99]);
+            let first = store
+                .select_symbol_esis(&id, &[4, 4, 99, 2], &sent, 3)
+                .await;
+            assert_eq!(first.esis, [4, 2, 1]);
+            assert!(first.has_more);
+            assert!(first.has_symbols);
+            let mut sent = sent;
+            sent.extend(first.esis);
+            let last = store.select_symbol_esis(&id, &[], &sent, 2).await;
+            assert_eq!(last.esis, [3]);
+            assert!(!last.has_more);
+            let zero = store.select_symbol_esis(&id, &[], &sent, 0).await;
+            assert!(zero.esis.is_empty() && zero.has_more);
+            sent.insert(3);
+            let exhausted = store.select_symbol_esis(&id, &[], &sent, 2).await;
+            assert!(exhausted.has_symbols && exhausted.esis.is_empty() && !exhausted.has_more);
+            StoreLogData::default()
         });
     }
 
