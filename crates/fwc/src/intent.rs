@@ -1111,17 +1111,22 @@ fn build_config_plan(
         connector.id
     );
     plan.template_reasoning.push(
-        "Inspect the configuration schema and run the corresponding config primitive. After a mutation, read the active configuration back from the selected host."
+        "Use the live host's configuration snapshot for changes. The set primitive validates its patch against the active revision before applying it."
             .to_owned(),
     );
+    let (inspection, purpose) = if action.verb == "get" {
+        ("schema", "Inspect the connector's configuration schema.")
+    } else {
+        ("get", "Inspect the active configuration on the host that will validate and apply the change.")
+    };
     plan.steps.push(step(
         1,
-        "schema",
-        "Inspect the connector's config schema before touching values.".to_owned(),
+        "inspect",
+        purpose.to_owned(),
         vec![
             "fwc".to_owned(),
             "config".to_owned(),
-            "schema".to_owned(),
+            inspection.to_owned(),
             connector.id.clone(),
         ],
         false,
@@ -3856,6 +3861,8 @@ mod tests {
         for literal in ["--host", "-1", "two words"] {
             let description = format!(r#"configure the webhook for github with "{literal}""#);
             let plan = compile(&request_with_connector(&description, "github"));
+            assert_eq!(plan.steps[0].argv, ["fwc", "config", "get", "github"]);
+            assert!(!plan.steps[0].side_effecting);
             let verification = plan.steps.last().unwrap();
             assert_eq!(verification.argv, ["fwc", "config", "get", "github"]);
             assert!(!verification.side_effecting);
