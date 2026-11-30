@@ -5,7 +5,7 @@
 //! key is configured through `FWC_CREDENTIAL_STORE_KEY_FILE`. A missing
 //! keychain never authorizes encryption with public machine metadata.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -397,10 +397,34 @@ impl CredentialStore {
 
     /// Add or update a credential for a connector.
     pub fn add(&self, credential: Credential) -> Result<(), String> {
+        validate_connector_id(&credential.connector_id)?;
+        let _lock = self.lock_mutations()?;
+        self.add_locked(credential)
+    }
+
+    /// Replace a credential while retaining its existing creation and usage metadata.
+    pub(crate) fn replace(&self, mut credential: Credential) -> Result<(Credential, bool), String> {
+        validate_connector_id(&credential.connector_id)?;
+        let _lock = self.lock_mutations()?;
+        let existing = self.get(&credential.connector_id)?;
+        if let Some(previous) = existing.as_ref() {
+            credential.created_at = previous.created_at;
+            credential.last_used_at = previous.last_used_at;
+            if credential.label.is_none() {
+                credential.label.clone_from(&previous.label);
+            }
+        }
+        self.add_locked(credential.clone())?;
+        Ok((credential, existing.is_some()))
+    }
+
+    fn add_locked(&self, credential: Credential) -> Result<(), String> {
         if self.prefers_keychain() {
             match self.add_to_keychain(&credential) {
                 Ok(()) => {
-                    let _ = self.remove_from_file(&credential.connector_id);
+                    self.remove_from_file(&credential.connector_id).map_err(|error| {
+                        format!("credential saved to OS keychain, but fallback cleanup failed: {error}")
+                    })?;
                     return Ok(());
                 }
                 Err(KeychainError::Unavailable(error)) => self.log_keychain_fallback(&error),
@@ -417,6 +441,7 @@ impl CredentialStore {
 
     /// Get a credential by connector ID.
     pub fn get(&self, connector_id: &str) -> Result<Option<Credential>, String> {
+        validate_connector_id(connector_id)?;
         if self.prefers_keychain() {
             match self.get_from_keychain(connector_id) {
                 Ok(Some(credential)) => return Ok(Some(credential)),
@@ -435,12 +460,14 @@ impl CredentialStore {
 
     /// Remove a credential by connector ID. Returns `true` if it existed.
     pub fn remove(&self, connector_id: &str) -> Result<bool, String> {
+        validate_connector_id(connector_id)?;
+        let _lock = self.lock_mutations()?;
+        // Keep the current keychain value authoritative if its shadow copy
+        // cannot be removed. Removing the keychain first can revive the shadow.
+        let file_removed = self.remove_from_file(connector_id)?;
         if self.prefers_keychain() {
             match self.remove_from_keychain(connector_id) {
-                Ok(true) => {
-                    let _ = self.remove_from_file(connector_id);
-                    return Ok(true);
-                }
+                Ok(true) => return Ok(true),
                 Ok(false) => {}
                 Err(KeychainError::Unavailable(error)) => self.log_keychain_fallback(&error),
                 Err(KeychainError::Other(error)) => {
@@ -451,7 +478,7 @@ impl CredentialStore {
                 Err(KeychainError::NoEntry) => {}
             }
         }
-        self.remove_from_file(connector_id)
+        Ok(file_removed)
     }
 
     /// List all stored credentials (redacted).
@@ -482,22 +509,13 @@ impl CredentialStore {
         Ok(credentials.into_values().collect())
     }
 
-    /// List the union of connector IDs without fetching secret values from the keychain.
+    /// Enumerate actual credentials, excluding unfilled or stale keychain index slots.
     pub fn list_ids(&self) -> Result<Vec<String>, String> {
-        let mut ids: BTreeSet<_> = self.load_file_data()?.credentials.into_keys().collect();
-        if self.prefers_keychain() {
-            match self.load_keychain_index() {
-                Ok(entries) => ids.extend(entries),
-                Err(KeychainError::Unavailable(error)) => self.log_keychain_fallback(&error),
-                Err(KeychainError::Other(error)) => {
-                    return Err(format!(
-                        "failed to enumerate credentials from OS keychain: {error}"
-                    ));
-                }
-                Err(KeychainError::NoEntry) => {}
-            }
-        }
-        Ok(ids.into_iter().collect())
+        Ok(self
+            .all_credentials()?
+            .into_iter()
+            .map(|credential| credential.connector_id)
+            .collect())
     }
 
     /// Update specific fields in an existing credential.
@@ -506,6 +524,8 @@ impl CredentialStore {
         connector_id: &str,
         fields: BTreeMap<String, String>,
     ) -> Result<bool, String> {
+        validate_connector_id(connector_id)?;
+        let _lock = self.lock_mutations()?;
         let Some(mut credential) = self.get(connector_id)? else {
             return Ok(false);
         };
@@ -514,17 +534,19 @@ impl CredentialStore {
         }
         credential.auth_method = AuthMethod::detect(&credential.fields);
         credential.updated_at = Utc::now();
-        self.add(credential)?;
+        self.add_locked(credential)?;
         Ok(true)
     }
 
     /// Mark a credential as used.
     pub fn touch(&self, connector_id: &str) -> Result<bool, String> {
+        validate_connector_id(connector_id)?;
+        let _lock = self.lock_mutations()?;
         let Some(mut credential) = self.get(connector_id)? else {
             return Ok(false);
         };
         credential.touch();
-        self.add(credential)?;
+        self.add_locked(credential)?;
         Ok(true)
     }
 
@@ -547,6 +569,56 @@ impl CredentialStore {
     }
 
     // ── Internal ───────────────────────────────────────────────────
+
+    /// Lock a stable sibling inode, since publication replaces the encrypted
+    /// file itself. A contending CLI can retry without observing a partial write.
+    fn lock_mutations(&self) -> Result<File, String> {
+        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty())
+            && !parent
+                .try_exists()
+                .map_err(|e| format!("failed to inspect credential directory: {e}"))?
+        {
+            // On first use, an unavailable keychain and absent fallback key
+            // must still leave the filesystem untouched.
+            if !self.prefers_keychain()
+                || matches!(self.load_keychain_index(), Err(KeychainError::Unavailable(_)))
+            {
+                self.key.resolve()?;
+            }
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create credential store directory: {e}"))?;
+        }
+        let mut path = self.path.as_os_str().to_owned();
+        path.push(".lock");
+        let path = PathBuf::from(path);
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if !metadata.is_file() => {
+                return Err("credential store lock must be a regular file".to_owned());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("failed to inspect credential store lock: {error}")),
+        }
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let lock = options
+            .open(path)
+            .map_err(|e| format!("failed to open credential store lock: {e}"))?;
+        lock.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => {
+                "another credential update is in progress; retry this command".to_owned()
+            }
+            std::fs::TryLockError::Error(cause) => {
+                format!("failed to lock credential store: {cause}")
+            }
+        })?;
+        Ok(lock)
+    }
 
     fn prefers_keychain(&self) -> bool {
         self.backend_preference == BackendPreference::PreferKeychain
@@ -706,17 +778,19 @@ impl CredentialStore {
                 credential.connector_id
             ))
         })?;
+        // Reserve the ID before publishing the secret. A crash between the two
+        // writes can leave an empty slot, but never an undiscoverable secret.
+        let mut ids = self.load_keychain_index()?;
+        if !ids.contains(&credential.connector_id) {
+            ids.push(credential.connector_id.clone());
+            ids.sort();
+            self.save_keychain_index(&ids)?;
+        }
         self.keychain_client()?.set_secret(
             &self.keychain_service,
             &credential.connector_id,
             &secret,
-        )?;
-
-        let mut ids = self.load_keychain_index()?;
-        let mut id_set: BTreeSet<String> = ids.into_iter().collect();
-        id_set.insert(credential.connector_id.clone());
-        ids = id_set.into_iter().collect();
-        self.save_keychain_index(&ids)
+        )
     }
 
     fn remove_from_keychain(&self, connector_id: &str) -> Result<bool, KeychainError> {
@@ -728,24 +802,31 @@ impl CredentialStore {
             Err(KeychainError::NoEntry) => false,
             Err(error) => return Err(error),
         };
-        if !removed {
-            return Ok(false);
-        }
-
         let mut ids = self.load_keychain_index()?;
+        if !ids.iter().any(|id| id == connector_id) {
+            return Ok(removed);
+        }
         ids.retain(|id| id != connector_id);
         if ids.is_empty() {
             self.clear_keychain_index()?;
         } else {
             self.save_keychain_index(&ids)?;
         }
-        Ok(true)
+        Ok(removed)
     }
 
     fn list_from_keychain(&self) -> Result<BTreeMap<String, Credential>, KeychainError> {
         let mut credentials = BTreeMap::new();
         for connector_id in self.load_keychain_index()? {
-            if let Some(credential) = self.get_from_keychain(&connector_id)? {
+            // Once the index was read, an interrupted enumeration is partial.
+            // Do not discard those known accounts by switching to file-only.
+            let entry = self.get_from_keychain(&connector_id).map_err(|error| match error {
+                KeychainError::Unavailable(_) => {
+                    KeychainError::Other("OS keychain unavailable during credential listing".into())
+                }
+                other => other,
+            })?;
+            if let Some(credential) = entry {
                 credentials.insert(connector_id, credential);
             }
         }
@@ -753,7 +834,7 @@ impl CredentialStore {
     }
 
     fn keychain_has_any_entries(&self) -> Result<bool, KeychainError> {
-        Ok(!self.load_keychain_index()?.is_empty())
+        Ok(!self.list_from_keychain()?.is_empty())
     }
 }
 
@@ -786,6 +867,9 @@ pub fn parse_credential_fields(inputs: &[String]) -> Result<BTreeMap<String, Str
 
 /// Validate that a connector ID looks reasonable.
 pub fn validate_connector_id(id: &str) -> Result<(), String> {
+    if id == KEYCHAIN_INDEX_ENTRY {
+        return Err("connector ID is reserved for the credential index".to_owned());
+    }
     if id.is_empty() {
         return Err("connector ID cannot be empty".to_string());
     }
@@ -1691,6 +1775,58 @@ mod tests {
         assert!(store.remove("github").unwrap());
         assert_eq!(store.list_ids().unwrap(), vec!["slack"]);
         assert_eq!(store.count().unwrap(), 1);
+    }
+
+    #[test]
+    fn credential_writers_refuse_contention_before_modifying_either_backend() {
+        let store = temp_keychain_store(Arc::new(MockKeychainClient::available()));
+        let peer = CredentialStore::new_with_keychain(
+            store.path(),
+            test_key(),
+            store.keychain_client.as_ref().unwrap().clone(),
+        );
+        let fallback = CredentialStore::new(store.path(), test_key());
+        store.add(Credential::new("one", sample_fields(), None)).unwrap();
+        fallback.add(Credential::new("two", sample_fields(), None)).unwrap();
+
+        let lock = store.lock_mutations().unwrap();
+        for writer in [&peer, &fallback] {
+            assert!(writer.add(Credential::new("three", sample_fields(), None)).is_err());
+            assert!(writer.replace(Credential::new("one", sample_basic_fields(), None)).is_err());
+            assert!(writer.update_fields("two", sample_basic_fields()).is_err());
+            assert!(writer.touch("one").is_err());
+            assert!(writer.remove("two").is_err());
+        }
+        drop(lock);
+        assert_eq!(peer.list_ids().unwrap(), ["one", "two"]);
+        assert!(fallback.get("two").unwrap().unwrap().get_field("password").is_none());
+        let old = peer.get("one").unwrap().unwrap();
+        let (saved, replaced) = peer.replace(Credential::new("one", sample_basic_fields(), None)).unwrap();
+        assert!(replaced);
+        assert_eq!(saved.created_at, old.created_at);
+        assert_eq!(saved.get_field("password"), Some("s3cr3t_password"));
+        assert!(peer.remove("two").unwrap());
+        assert!(fallback.get("two").unwrap().is_none());
+    }
+
+    #[test]
+    fn failed_shadow_cleanup_preserves_the_active_keychain_credential() {
+        let store = temp_keychain_store(Arc::new(MockKeychainClient::available()));
+        store.add(Credential::new("one", sample_fields(), None)).unwrap();
+        std::fs::write(store.path(), b"unreadable fallback").unwrap();
+        assert!(store.remove("one").is_err());
+        assert_eq!(store.get("one").unwrap().unwrap().get_field("token"), Some("ghp_abc123def456"));
+    }
+
+    #[test]
+    fn empty_keychain_slots_and_reserved_index_never_become_credentials() {
+        let store = temp_keychain_store(Arc::new(MockKeychainClient::available()));
+        store.save_keychain_index(&["reserved-slot".into()]).unwrap();
+        assert!(store.list_ids().unwrap().is_empty());
+        assert!(store.add(Credential::new(KEYCHAIN_INDEX_ENTRY, sample_fields(), None)).is_err());
+        assert!(store.remove(KEYCHAIN_INDEX_ENTRY).is_err());
+        store.add(Credential::new("reserved-slot", sample_fields(), None)).unwrap();
+        assert_eq!(store.list_ids().unwrap(), ["reserved-slot"]);
     }
 
     #[test]

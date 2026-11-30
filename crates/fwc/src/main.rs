@@ -20918,12 +20918,7 @@ fn auth_add_dispatch(args: &AuthAddArgs, store: &CredentialStore) -> Result<Disp
         }
     };
 
-    let existing = match store.get(&args.connector) {
-        Ok(existing) => existing,
-        Err(error) => return Ok(auth_store_error_dispatch("add", store, &error)),
-    };
-
-    let mut credential = Credential::new(
+    let credential = Credential::new(
         args.connector.clone(),
         fields,
         args.label
@@ -20931,17 +20926,10 @@ fn auth_add_dispatch(args: &AuthAddArgs, store: &CredentialStore) -> Result<Disp
             .map(|label| label.trim().to_owned())
             .filter(|label| !label.is_empty()),
     );
-    if let Some(existing) = existing.as_ref() {
-        credential.created_at = existing.created_at;
-        credential.last_used_at = existing.last_used_at;
-        if credential.label.is_none() {
-            credential.label = existing.label.clone();
-        }
-    }
-
-    if let Err(error) = store.add(credential.clone()) {
-        return Ok(auth_store_error_dispatch("add", store, &error));
-    }
+    let (credential, replaced_existing) = match store.replace(credential) {
+        Ok(result) => result,
+        Err(error) => return Ok(auth_store_error_dispatch("add", store, &error)),
+    };
 
     let envelope = CommandEnvelope::new(CommandAvailability::OfflineArtifact, "auth");
     let mut payload = json!({
@@ -20949,13 +20937,13 @@ fn auth_add_dispatch(args: &AuthAddArgs, store: &CredentialStore) -> Result<Disp
         "command": "auth",
         "subcommand": "add",
         "source": "credential-store",
-        "message": if existing.is_some() {
+        "message": if replaced_existing {
             format!("Updated the stored credential for `{}`.", args.connector)
         } else {
             format!("Stored a credential for `{}`.", args.connector)
         },
         "store_path": store.path().display().to_string(),
-        "replaced_existing": existing.is_some(),
+        "replaced_existing": replaced_existing,
         "credential": credential.redacted_view(),
         "next_actions": [
             format!("fwc auth show {}", args.connector),
