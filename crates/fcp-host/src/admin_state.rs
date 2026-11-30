@@ -4960,12 +4960,14 @@ impl HostAdminStateStore {
     /// Returns an error if a digest or the resulting journal cannot be persisted.
     pub async fn reconcile_managed_config_revisions(
         &self,
-        configs: BTreeMap<ConnectorId, Value>,
+        configs: HashMap<ConnectorId, Value>,
     ) -> Result<usize, LifecycleError> {
-        let observations = configs
+        let mut observations = configs
             .into_iter()
             .map(|(id, payload)| Ok((id, config_payload_digest(&payload)?, payload)))
             .collect::<Result<Vec<_>, LifecycleError>>()?;
+        // Global revision numbers must not depend on registry hash iteration.
+        observations.sort_unstable_by(|(left, ..), (right, ..)| left.as_str().cmp(right.as_str()));
         {
             let current = self.state.read().await;
             if observations.iter().all(|(id, digest, _)| {
@@ -10038,10 +10040,10 @@ mod tests {
         let store = HostAdminStateStore::with_state_path(path.clone()).unwrap();
         let id = connector_id();
         store.set_desired_state(&id, DesiredRuntimeState::Disabled, None).await.unwrap();
-        let initial = BTreeMap::from([(id.clone(), config_payload("original"))]);
+        let initial = HashMap::from([(id.clone(), config_payload("original"))]);
         assert_eq!(store.reconcile_managed_config_revisions(initial.clone()).await.unwrap(), 1);
         assert_eq!(store.reconcile_managed_config_revisions(initial).await.unwrap(), 0);
-        let changed = BTreeMap::from([(
+        let changed = HashMap::from([(
             id.clone(),
             serde_json::json!({"api_key": "recovery-private-value", "profile": "new"}),
         )]);
