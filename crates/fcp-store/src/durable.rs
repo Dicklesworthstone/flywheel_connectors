@@ -3770,6 +3770,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repair_pages_use_the_recovered_inventory_after_deletion() {
+        let temp_dir = TempDir::new().unwrap();
+        let mut config = DurableSymbolStoreConfig::new(temp_dir.path());
+        config.mac_key = Some([0x41; 32]);
+        let store = DurableSymbolStore::open(config.clone()).unwrap();
+        let id = test_object_id(1);
+        store.put_object_meta(test_symbol_meta(1)).await.unwrap();
+        for esi in 0..4 {
+            store.put_symbol(test_symbol(1, esi, 7)).await.unwrap();
+        }
+        store.checkpoint().await.unwrap();
+        store.delete_symbol(&id, 0).await.unwrap();
+        drop(store);
+
+        let reader = DurableSymbolStore::open_read_only(config).unwrap();
+        let mut sent = HashSet::from([0, 1]);
+        let first = reader.select_symbol_esis(&id, &[3], &sent, 1).await;
+        assert_eq!(first.esis, [3]);
+        assert!(first.has_more);
+        sent.extend(first.esis);
+        let last = reader.select_symbol_esis(&id, &[], &sent, 1).await;
+        assert_eq!(last.esis, [2]);
+        assert!(!last.has_more);
+    }
+
+    #[tokio::test]
     async fn symbol_writer_ownership_preserves_acknowledged_data_across_reopen() {
         let temp_dir = TempDir::new().unwrap();
         let mut config = DurableSymbolStoreConfig::new(temp_dir.path());

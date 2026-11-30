@@ -610,16 +610,24 @@ impl TargetedRepairEngine {
         request: &ValidatedRequest,
         already_sent: &HashSet<u32>,
     ) -> Vec<u32> {
+        self.select_page(request, already_sent, request.max_response_symbols).esis
+    }
+
+    fn select_page(
+        &self,
+        request: &ValidatedRequest,
+        already_sent: &HashSet<u32>,
+        limit: u32,
+    ) -> fcp_store::SymbolSelection {
         let Some(available) = self.available_symbols.get(&request.request.object_id) else {
-            return Vec::new();
+            return fcp_store::SymbolSelection::default();
         };
         fcp_store::SymbolSelection::from_available(
             available.iter().copied(),
             request.request.missing_hint.as_deref().unwrap_or_default(),
             already_sent,
-            request.max_response_symbols,
+            limit.min(request.max_response_symbols),
         )
-        .esis
     }
 
     /// Remove an object from tracking.
@@ -680,18 +688,9 @@ impl SymbolResponseBuilder {
         request: &ValidatedRequest,
         already_sent: &HashSet<u32>,
     ) -> Self {
-        let selected = engine.select_symbols(request, already_sent);
-        let available_count = selected.len();
-
-        // Apply bounds
-        let limited: Vec<_> = selected
-            .into_iter()
-            .take(self.max_symbols as usize)
-            .collect();
-
-        // Response was bounded if the builder truncated the selection
-        self.was_bounded = limited.len() < available_count;
-        self.selected_esis = limited;
+        let page = engine.select_page(request, already_sent, self.max_symbols);
+        self.was_bounded = page.has_more;
+        self.selected_esis = page.esis;
         self
     }
 
@@ -700,10 +699,8 @@ impl SymbolResponseBuilder {
     pub fn build(self, total_available: u32, already_sent: usize) -> SymbolResponse {
         let sent_count = u32::try_from(self.selected_esis.len()).unwrap_or(u32::MAX);
         let already_sent = u32::try_from(already_sent).unwrap_or(u32::MAX);
-        let total_sent = sent_count.saturating_add(already_sent);
-        let is_final = total_sent >= total_available;
-
-        // Response was bounded if we sent fewer new symbols than remain unsent
+        // The caller can know of additional symbols outside the engine. Its
+        // historical counts cannot override unsent symbols the engine observed.
         let remaining = total_available.saturating_sub(already_sent);
         let was_bounded = self.was_bounded || sent_count < remaining;
 
@@ -712,7 +709,7 @@ impl SymbolResponseBuilder {
             zone_id: self.zone_id,
             zone_key_id: self.zone_key_id,
             symbol_esis: self.selected_esis,
-            is_final,
+            is_final: !was_bounded,
             was_bounded,
         }
     }
@@ -1168,6 +1165,32 @@ mod tests {
         .build(100, 0);
 
         assert_eq!(response.symbol_count(), 10);
+        assert!(response.was_bounded);
+        assert!(!response.is_final);
+    }
+
+    #[test]
+    fn builder_preserves_unsent_evidence_when_old_symbols_have_been_collected() {
+        let mut engine = TargetedRepairEngine::new();
+        let request = ValidatedRequest {
+            request: test_symbol_request(1, None),
+            is_authenticated: true,
+            max_response_symbols: 1,
+            has_proof_of_need: false,
+        };
+        let object_id = request.request.object_id;
+        engine.register_available(object_id, [2, 3]);
+        let sent = HashSet::from([0, 1]);
+        let response = SymbolResponseBuilder::new(
+            object_id,
+            test_zone_id(),
+            ZoneKeyId::from_bytes([0x22; 8]),
+            1,
+        )
+        .add_from_repair_engine(&engine, &request, &sent)
+        .build(2, sent.len());
+
+        assert_eq!(response.symbol_esis, [2]);
         assert!(response.was_bounded);
         assert!(!response.is_final);
     }
