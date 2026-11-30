@@ -1353,6 +1353,11 @@ struct TaskExecutionArgs {
     /// Workflow capsule id such as w:7f3k9a1b.
     task_id: String,
 
+    /// Owner credential for same-host lifecycle and configuration primitives.
+    #[arg(long, value_name = "PATH")]
+    #[serde(skip)]
+    admin_token_file: Option<PathBuf>,
+
     /// Runtime authority for connector operations; supply it again on each execution.
     #[command(flatten)]
     #[serde(skip)]
@@ -37262,7 +37267,7 @@ fn task_advance_dispatch(
 
     let approve = !task.has_side_effects();
     let (ticket, pending_task, execution) =
-        begin_and_materialize_task(&lease, &task, "advance", approve, explicit_host, &args.auth)?;
+        begin_and_materialize_task(&lease, &task, "advance", approve, explicit_host, args)?;
     let task = match task_receipt_or_failure(
         lease.finish_execution(&ticket, execution.payload.clone()),
         &pending_task,
@@ -37352,7 +37357,7 @@ fn task_run_dispatch(
 
     let approve = task.approval.workflow || !task.has_side_effects();
     let (ticket, pending_task, execution) =
-        begin_and_materialize_task(&lease, &task, "run", approve, explicit_host, &args.auth)?;
+        begin_and_materialize_task(&lease, &task, "run", approve, explicit_host, args)?;
     let task = match task_receipt_or_failure(
         lease.finish_execution(&ticket, execution.payload.clone()),
         &pending_task,
@@ -37394,7 +37399,7 @@ fn begin_and_materialize_task(
     trigger: &str,
     approve: bool,
     explicit_host: Option<&str>,
-    auth: &LiveAuthArgs,
+    args: &TaskExecutionArgs,
 ) -> Result<(
     workflow::TaskExecutionTicket,
     workflow::WorkflowTask,
@@ -37440,7 +37445,8 @@ fn begin_and_materialize_task(
             approve,
             Some(&bindings),
             explicit_host,
-            Some(auth),
+            Some(&args.auth),
+            args.admin_token_file.as_deref(),
             Some((lease, &ticket)),
             input,
         ),
@@ -37507,6 +37513,7 @@ fn task_resume_dispatch(
         Some(&bindings),
         explicit_host,
         Some(&args.auth),
+        args.admin_token_file.as_deref(),
         Some((&lease, &ticket)),
         prepared,
     );
@@ -38117,6 +38124,7 @@ fn materialize_compiled_steps(
         bindings,
         explicit_host,
         runtime_auth,
+        None,
         task_execution,
         prepared,
     )
@@ -38129,6 +38137,7 @@ fn materialize_prepared_compiled_steps(
     bindings: Option<&BTreeMap<String, String>>,
     explicit_host: Option<&str>,
     runtime_auth: Option<&LiveAuthArgs>,
+    admin_token_file: Option<&Path>,
     task_execution: Option<(&workflow::TaskLease<'_>, &workflow::TaskExecutionTicket)>,
     prepared: PreparedCompiledInput,
 ) -> DispatchOutcome {
@@ -38237,7 +38246,15 @@ fn materialize_prepared_compiled_steps(
                         compiled,
                         explicit_host,
                         runtime_auth,
-                    ) {
+                    )
+                    .and_then(|()| {
+                        inherit_task_admin_credential(
+                            &mut parsed,
+                            compiled,
+                            prepared.destination.as_ref(),
+                            admin_token_file,
+                        )
+                    }) {
                         Ok(()) => {
                             primitive_dispatched = true;
                             dispatch_compiled_primitive(&parsed, task_invocation.as_ref())
@@ -38389,6 +38406,50 @@ fn task_step_journal_failure(
 /// Apply execution-only authority to connector primitives after parsing. Do
 /// not append credentials to argv: compiled plans and task receipts are durable
 /// evidence, while capability tokens, approval tokens and holder keys are not.
+fn inherit_task_admin_credential(
+    parsed: &mut Cli,
+    compiled: &intent::CompiledIntent,
+    destination: Option<&workflow::TaskDestination>,
+    file: Option<&Path>,
+) -> std::result::Result<(), LiveAuthError> {
+    let Some(file) = file else {
+        return Ok(());
+    };
+    let (connector, credential) = match &mut parsed.command {
+        Commands::Lifecycle(args) => (&args.connector, &mut args.admin_token_file),
+        Commands::Config(args) => {
+            let connector = match &args.command {
+                ConfigCommand::Get(target) | ConfigCommand::Doctor(target) => &target.connector,
+                ConfigCommand::Set(target) => &target.connector,
+                _ => return Ok(()),
+            };
+            (connector, &mut args.admin_token_file)
+        }
+        _ => return Ok(()),
+    };
+    if credential.is_some() {
+        return Ok(());
+    }
+    let destination = destination.ok_or_else(|| LiveAuthError::InvalidWorkflowAuth {
+        message: "Select a valid workflow host before supplying an owner credential.".to_owned(),
+    })?;
+    validate_compiled_operation_target(
+        connector,
+        parsed.host.as_deref(),
+        compiled,
+        Some(&destination.host),
+        true,
+    )
+    .map_err(|message| LiveAuthError::InvalidWorkflowAuth {
+        message: message.to_owned(),
+    })?;
+    if parsed.host.is_none() {
+        parsed.host = Some(destination.host.clone());
+    }
+    *credential = Some(file.to_owned());
+    Ok(())
+}
+
 fn inherit_compiled_operation_context(
     parsed: &mut Cli,
     compiled: &intent::CompiledIntent,
@@ -47683,7 +47744,11 @@ deny_ptrace = true
                 "run",
                 true,
                 Some(&endpoint),
-                &LiveAuthArgs::default(),
+                &super::TaskExecutionArgs {
+                    task_id: task.id.clone(),
+                    auth: LiveAuthArgs::default(),
+                    admin_token_file: None,
+                },
             )
             .expect_err("a different approval must be refused");
             assert!(matches!(
@@ -47765,7 +47830,11 @@ deny_ptrace = true
             "run",
             true,
             Some(&other),
-            &LiveAuthArgs::default(),
+            &super::TaskExecutionArgs {
+                task_id: approved.id.clone(),
+                auth: LiveAuthArgs::default(),
+                admin_token_file: None,
+            },
         )
         .expect_err("a different host must require approval");
         assert!(matches!(
@@ -73666,6 +73735,99 @@ require_attestation_types = ["in-toto"]"#,
                 mock_connector_admin_status_json(),
             ),
         ])
+    }
+
+    #[test]
+    fn saved_lifecycle_advance_uses_runtime_owner_authority_without_persisting_it() {
+        let store = super::workflow::TaskStore::discover().unwrap();
+        let task = store
+            .create(super::workflow::WorkflowRequest {
+                intent: "restart the github connector".to_owned(),
+                connector_override: Some("github".to_owned()),
+                zone_override: None,
+            })
+            .unwrap();
+        assert!(super::workflow::ready_for_execution(&task));
+        let token = lifecycle_test_admin_token();
+        let mut routes = lifecycle_test_read_routes();
+        routes.insert(
+            "POST /rpc/lifecycle/fcp.github:enterprise:v1".to_owned(),
+            json!({
+                "connector_id": "fcp.github:enterprise:v1",
+                "action": "restart",
+                "dry_run": true,
+                "previous_desired_state": "enabled",
+                "current_desired_state": "enabled",
+                "observed_state": "running",
+                "journal_sequence": 9,
+                "transitioned_at": "2026-03-12T00:00:00Z",
+            }),
+        );
+        let (host, server) = spawn_mock_host(routes, 5);
+        let (exit, payload) = execute_json(&[
+            "fwc",
+            "--json",
+            "--host",
+            &host,
+            "task",
+            "advance",
+            &task.id,
+            "--admin-token-file",
+            token.path().to_str().unwrap(),
+        ]);
+        server.join().unwrap();
+        assert_eq!(exit, CliExitCode::Success.into(), "{payload}");
+        let execution = &payload["execution"];
+        assert_eq!(execution["executed_count"], 2);
+        assert_eq!(execution["withheld_count"], 2);
+        assert_eq!(
+            execution["executed_steps"][1]["result"]["transition"]["dry_run"],
+            true
+        );
+        let persisted = fs::read_to_string(task_journal_fixture_path(&store, &task.id)).unwrap();
+        for text in [payload.to_string(), persisted] {
+            assert!(!text.contains(token.path().to_str().unwrap()));
+            assert!(!text.contains("lifecycle-test-owner"));
+        }
+    }
+
+    #[test]
+    fn owner_file_is_scoped_to_selected_host_and_connector_for_config_primitives() {
+        let selected = "http://127.0.0.1:18420";
+        let other = "http://127.0.0.1:18421";
+        let file = std::path::Path::new("owner-credential");
+        let compiled = compiled_workflow_test_plan(&[]);
+        let destination = super::workflow::resolve_task_destination(&compiled, Some(selected))
+            .unwrap()
+            .unwrap();
+        for (host, connector, command, allowed, receives_file) in [
+            (selected, "github", "get", true, true),
+            (selected, "github", "doctor", true, true),
+            (selected, "github", "set", true, true),
+            (selected, "github", "schema", true, false),
+            (other, "github", "get", false, false),
+            (selected, "slack", "get", false, false),
+        ] {
+            let mut argv = vec!["fwc", "--host", host, "config", command, connector];
+            if command == "set" {
+                argv.extend(["--", "setting", "literal"]);
+            }
+            let mut parsed = super::Cli::try_parse_from(argv).unwrap();
+            let result = super::inherit_task_admin_credential(
+                &mut parsed,
+                &compiled,
+                Some(&destination),
+                Some(file),
+            );
+            assert_eq!(result.is_ok(), allowed);
+            let Commands::Config(args) = parsed.command else {
+                unreachable!()
+            };
+            assert_eq!(
+                args.admin_token_file.as_deref(),
+                receives_file.then_some(file)
+            );
+        }
     }
 
     #[test]
