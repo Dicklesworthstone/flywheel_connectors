@@ -117,7 +117,7 @@ fn audit_tail_reads_filtered_events_from_the_selected_protected_host() {
             {"seq": 0, "id": "first", "prev": null, "occurred_at": 1, "event_type": "invoke.allowed",
              "actor": "agent:a", "connector_id": "mail", "correlation_id": "one"},
             {"seq": 1, "id": "second", "prev": "first", "occurred_at": 2, "event_type": "invoke.result",
-             "actor": "agent:b", "connector_id": "calendar", "correlation_id": "two"}
+             "actor": "agent:b", "connector_id": "calendar", "operation_id": "calendar.list", "request_id": "req-42", "correlation_id": "two"}
         ]
     });
     let (host, server) = spawn_mock_audit_host(&response, |line, headers| {
@@ -131,17 +131,101 @@ fn audit_tail_reads_filtered_events_from_the_selected_protected_host() {
     let token = dir.path().join("owner-token");
     std::fs::write(&token, "test-owner\n").unwrap();
     let output = run_fwc(&[
-        "--host", &host, "--format", "jsonl", "audit", "tail", "--zone", "z:work", "--since", "0",
-        "--connector", "calendar", "--admin-token-file", token.to_str().unwrap(),
+        "--host",
+        &host,
+        "--format",
+        "jsonl",
+        "audit",
+        "tail",
+        "--zone",
+        "z:work",
+        "--since",
+        "0",
+        "--connector",
+        "calendar",
+        "--operation",
+        "calendar.list",
+        "--admin-token-file",
+        token.to_str().unwrap(),
     ]);
     server.join().unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let event = stdout_json(&output);
     assert_eq!(event["seq"], 1);
     assert_eq!(event["connector_id"], "calendar");
     assert_eq!(event["zone_id"], "z:work");
     assert_eq!(event["prev"], "first");
     assert_eq!(event["correlation_id"], "two");
+}
+
+#[test]
+fn audit_chain_status_authenticates_and_binds_live_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("owner-token");
+    std::fs::write(&token, "status-owner\n").unwrap();
+    for fault in ["none", "zone", "age", "offline", "wrong-source"] {
+        let mut response = fresh_host_status(None);
+        match fault {
+            "zone" => response["zone_id"] = json!("z:other"),
+            "age" => response["max_age_seconds"] = json!(3600),
+            "offline" => response["source"]["live"] = json!(false),
+            "wrong-source" => response["source"]["kind"] = json!("offline-artifact"),
+            _ => {}
+        }
+        let (host, server) = spawn_mock_audit_host(&response, |line, headers| {
+            assert!(line.starts_with("GET /rpc/admin/audit/chain/status?"));
+            assert!(line.contains("zone=z%3Awork"));
+            assert!(headers.contains("authorization: bearer status-owner"));
+            assert!(headers.contains("x-fcp-zone: z:owner"));
+        });
+        let output = run_fwc(&[
+            "--host",
+            &host,
+            "audit",
+            "chain",
+            "status",
+            "--zone",
+            "z:work",
+            "--admin-token-file",
+            token.to_str().unwrap(),
+            "--require-source",
+            "any-live",
+            "--json",
+        ]);
+        server.join().unwrap();
+        assert_eq!(output.status.success(), fault == "none", "{fault}");
+        if fault == "none" {
+            assert_eq!(stdout_json(&output)["zone_id"], "z:work");
+        }
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("status-owner"));
+    }
+}
+
+#[test]
+fn audit_tail_connection_failure_is_a_json_error_with_exit_two() {
+    let unused = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = format!("http://{}", unused.local_addr().unwrap());
+    drop(unused);
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("token");
+    std::fs::write(&token, "test-owner").unwrap();
+    let output = run_fwc(&[
+        "--host",
+        &host,
+        "audit",
+        "tail",
+        "--zone",
+        "z:work",
+        "--json",
+        "--admin-token-file",
+        token.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(stdout_json(&output)["code"], "audit.tail.no_host");
 }
 
 fn journal_durability() -> fcp_host::InvokeAuditDurabilityStatus {

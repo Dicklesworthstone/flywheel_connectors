@@ -34,7 +34,6 @@ use fcp_crypto::{Ed25519VerifyingKey, KeyId, ed25519::PUBLIC_KEY_SIZE};
 use fcp_host::InvokeAuditDurabilityStatus;
 use fcp_kernel::{AuditEvent, AuditHead, ObjectId, ZoneId};
 use hex::encode as hex_encode;
-use reqwest::blocking::{Client as BlockingClient, ClientBuilder as BlockingClientBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -42,16 +41,13 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use url::Url;
 
 use crate::capability_replay::parse_since_seconds;
 use crate::truth::{
     KnowledgeState, LiveTruthResolver, QueryResult, RequiredTruthSource, ResolutionStrategy,
     ResolverConfig, TRUTH_SOURCE_SCHEMA_VERSION,
 };
-use types::{AuditEventOutput, AuditFilter};
-#[cfg(test)]
-use types::AuditTailError;
+use types::{AuditEventOutput, AuditFilter, AuditTailError};
 
 pub(crate) const AUDIT_CHAIN_STATUS_SCHEMA_VERSION: &str = "fcp.fwc.audit_chain_status.v1";
 const AUDIT_VERIFY_SCHEMA_VERSION: &str = "fcp.fwc.audit_verify.v1";
@@ -108,6 +104,10 @@ pub enum ChainCommands {
 /// Arguments for `fwc audit chain status`.
 #[derive(Args, Debug, Clone)]
 pub struct ChainStatusArgs {
+    /// Owner token file for live status. Defaults to FCP_HOST_ADMIN_BEARER_TOKEN.
+    #[arg(long, value_name = "PATH")]
+    pub admin_token_file: Option<PathBuf>,
+
     /// Signed audit chain head artifact (JSON object). Omit to report missing live telemetry.
     #[arg(long)]
     pub head: Option<PathBuf>,
@@ -173,7 +173,8 @@ pub struct TailArgs {
     #[arg(long, short = 'a')]
     pub actor: Option<String>,
 
-    /// Number of events to show (0 = stream indefinitely until interrupted).
+    /// Maximum matches for a finite read. With --follow, sets the initial lookback.
+    /// Zero starts a live-only follow unless --since supplies a starting sequence.
     #[arg(long, short = 'n', default_value_t = 20)]
     pub limit: usize,
 
@@ -330,47 +331,59 @@ fn run_tail(args: &TailArgs, explicit_host: Option<&str>) -> Result<()> {
     use std::io::Write;
     let endpoint = crate::resolve_host_config(explicit_host)?
         .map_or_else(|| "http://127.0.0.1:8788".to_owned(), |host| host.endpoint);
-    let token = crate::mesh_inventory_credential(args.admin_token_file.as_deref())
-        .map_err(|_| anyhow::anyhow!("audit tail requires --admin-token-file or FCP_HOST_ADMIN_BEARER_TOKEN"))?;
-    let client = crate::HostAdminClient::new_with_transport(&endpoint, Some(token.as_str()), true)
-        .map_err(|_| anyhow::anyhow!("invalid protected audit host endpoint or read deadline"))?;
+    let client = AuditHostClient::new(&endpoint, args.admin_token_file.as_deref(), true)?;
     let mut out = io::stdout().lock();
     stream_audit_tail(
         args,
-        |query| {
-            const MAX_BYTES: u64 = 4 * 1024 * 1024;
-            let response = client.client
-                .get(format!("{}/rpc/admin/audit/chain/events", client.base_url))
-                .query(query)
-                .timeout(client.read_timeout)
-                .send()
-                .map_err(|_| anyhow::anyhow!("audit event read failed on the selected host"))?;
-            if !response.status().is_success() {
-                bail!("audit event read refused (HTTP {})", response.status().as_u16());
-            }
-            let mut body = Vec::new();
-            response.take(MAX_BYTES + 1).read_to_end(&mut body)
-                .context("could not read audit event page")?;
-            if body.len() as u64 > MAX_BYTES {
-                bail!("audit event page exceeds the read limit");
-            }
-            serde_json::from_slice(&body).context("host returned an invalid audit event page")
-        },
+        |query| client.get("/rpc/admin/audit/chain/events", query, 4 * 1024 * 1024),
         |event| {
             if args.json {
                 serde_json::to_writer(&mut out, event)?;
                 writeln!(out)?;
             } else {
                 // Debug string formatting also escapes control characters in host data.
-                writeln!(out, "{}  #{}  {:?}  actor={:?}  connector={:?}  operation={:?}",
-                    event.occurred_at_iso, event.seq, event.event_type, event.actor,
-                    event.connector_id.as_deref().unwrap_or("-"), event.operation_id.as_deref().unwrap_or("-"))?;
+                writeln!(
+                    out,
+                    "{}  #{}  {:?}  actor={:?}  connector={:?}  operation={:?}",
+                    event.occurred_at_iso,
+                    event.seq,
+                    event.event_type,
+                    event.actor,
+                    event.connector_id.as_deref().unwrap_or("-"),
+                    event.operation_id.as_deref().unwrap_or("-")
+                )?;
             }
             out.flush()?;
             Ok(())
         },
         || std::thread::sleep(std::time::Duration::from_millis(500)),
     )
+}
+
+/// Keep tail failures machine-readable even after earlier events were emitted.
+pub(super) fn tail_error_output(error: &anyhow::Error, json: bool) -> Result<String> {
+    let unreachable = error
+        .downcast_ref::<reqwest::Error>()
+        .is_some_and(reqwest::Error::is_connect);
+    let report = AuditTailError {
+        code: if unreachable {
+            "audit.tail.no_host"
+        } else {
+            "audit.tail.failed"
+        }
+        .to_owned(),
+        message: error.to_string(),
+        hints: if unreachable {
+            vec!["Check the selected fcp-host endpoint and listener.".to_owned()]
+        } else {
+            Vec::new()
+        },
+    };
+    if json {
+        Ok(format!("{}\n", serde_json::to_string(&report)?))
+    } else {
+        Ok(format!("{report}\n"))
+    }
 }
 
 fn stream_audit_tail(
@@ -396,11 +409,16 @@ fn stream_audit_tail(
         previous_id: None,
     };
     let mut initial_end = None;
+    let mut previous_end = 0;
     let mut emitted = 0usize;
     loop {
         let page = fetch(&query)?;
         validate_audit_page(&page, &query)?;
         let end = page.head_seq.map_or(0, |head| head + 1);
+        if end < previous_end {
+            bail!("audit chain head regressed during pagination");
+        }
+        previous_end = end;
         // For a live-only follow, read the current tip once as a cursor anchor.
         let anchor_only = initial_end.is_none() && args.since.is_none() && args.limit == 0;
         let stop = *initial_end.get_or_insert(end);
@@ -430,9 +448,11 @@ fn stream_audit_tail(
             };
             if filter.matches(&event) {
                 emit(&event)?;
-                emitted += 1;
-                if args.limit != 0 && emitted == args.limit {
-                    return Ok(());
+                if !follow {
+                    emitted += 1;
+                    if emitted == args.limit {
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -455,11 +475,14 @@ fn validate_audit_page(
         Some(seq) => seq.checked_add(1).context("invalid audit head sequence")?,
         None => 0,
     };
-    let start = query.since.unwrap_or_else(|| {
-        end.saturating_sub(query.tail.unwrap_or(query.limit) as u64)
-    });
+    let start = query
+        .since
+        .unwrap_or_else(|| end.saturating_sub(query.tail.unwrap_or(query.limit) as u64));
     let expected_len = end.saturating_sub(start).min(query.limit as u64);
-    if page.zone != query.zone || page.start_seq != start || page.entries.len() as u64 != expected_len {
+    if page.zone != query.zone
+        || page.start_seq != start
+        || page.entries.len() as u64 != expected_len
+    {
         bail!("audit event page does not match the requested zone or range");
     }
     if query.previous_id.is_some() && end < start {
@@ -467,8 +490,10 @@ fn validate_audit_page(
     }
     let mut previous = query.previous_id.as_deref();
     for (offset, entry) in page.entries.iter().enumerate() {
-        if entry.seq != start + offset as u64 || entry.id.is_empty()
-            || (entry.seq == 0 && entry.prev.is_some()) || (entry.seq > 0 && entry.prev.is_none())
+        if entry.seq != start + offset as u64
+            || entry.id.is_empty()
+            || (entry.seq == 0 && entry.prev.is_some())
+            || (entry.seq > 0 && entry.prev.is_none())
             || (previous.is_some() && entry.prev.as_deref() != previous)
         {
             bail!("audit event page has inconsistent sequence or hash links");
@@ -728,15 +753,6 @@ struct HostAuditChainStatusResponse {
 impl HostAuditChainStatusResponse {
     fn into_report(self) -> AuditChainStatusReport {
         let mut warnings = self.warnings;
-        if self.telemetry_state != "live-host" {
-            warnings.push(format!(
-                "host returned unexpected audit-chain telemetry_state `{}`",
-                self.telemetry_state
-            ));
-        }
-        if !self.source.live {
-            warnings.push("host audit-chain status source was not marked live".to_string());
-        }
 
         let mut status = self.status;
         if let Some(durability) = &self.durability {
@@ -801,42 +817,59 @@ impl HostAuditChainStatusResponse {
     }
 }
 
-#[derive(Debug)]
-struct AuditHostClient {
-    client: BlockingClient,
-    base_url: String,
-}
+struct AuditHostClient(crate::HostAdminClient);
 
 impl AuditHostClient {
-    fn new(endpoint: &str) -> Result<Self> {
-        let endpoint = normalize_audit_host_endpoint(endpoint)?;
-
-        #[cfg(unix)]
+    fn new(endpoint: &str, token_file: Option<&Path>, require_owner: bool) -> Result<Self> {
+        // Hosts serving a public status view can still be queried anonymously.
+        // Only send owner credentials over a protected connection.
+        let token = if require_owner
+            || token_file.is_some()
+            || std::env::var_os("FCP_HOST_ADMIN_BEARER_TOKEN").is_some()
         {
-            if endpoint.starts_with("unix://") || endpoint.starts_with('/') {
-                let socket_path = endpoint.strip_prefix("unix://").unwrap_or(&endpoint);
-                let client = BlockingClientBuilder::new()
-                    .unix_socket(socket_path)
-                    .build()
-                    .with_context(|| {
-                        format!(
-                            "failed to build Unix-socket client for host endpoint `{socket_path}`"
-                        )
-                    })?;
-                return Ok(Self {
-                    client,
-                    base_url: "http://localhost".to_owned(),
-                });
-            }
-        }
+            Some(crate::mesh_inventory_credential(token_file).map_err(|_| {
+                anyhow::anyhow!("live audit access requires a valid owner token in --admin-token-file or FCP_HOST_ADMIN_BEARER_TOKEN")
+            })?)
+        } else {
+            None
+        };
+        crate::HostAdminClient::new_with_transport(
+            endpoint,
+            token.as_ref().map(|value| value.as_str()),
+            token.is_some(),
+        )
+        .map(Self)
+        .map_err(|_| anyhow::anyhow!("invalid audit host endpoint or read deadline"))
+    }
 
-        let client = BlockingClientBuilder::new()
-            .build()
-            .context("failed to build HTTP host client")?;
-        Ok(Self {
-            client,
-            base_url: endpoint,
-        })
+    fn get<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &impl Serialize,
+        max_bytes: u64,
+    ) -> Result<T> {
+        let response = self
+            .0
+            .client
+            .get(format!("{}{path}", self.0.base_url))
+            .query(query)
+            .timeout(self.0.read_timeout)
+            .send()
+            .map_err(reqwest::Error::without_url)
+            .context("audit read failed on the selected host")?;
+        if !response.status().is_success() {
+            bail!("audit read refused (HTTP {})", response.status().as_u16());
+        }
+        let mut bytes = Vec::new();
+        response
+            .take(max_bytes + 1)
+            .read_to_end(&mut bytes)
+            .context("could not read audit response")?;
+        if bytes.len() as u64 > max_bytes {
+            bail!("audit response exceeds the read limit");
+        }
+        serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow::anyhow!("host returned an invalid audit response"))
     }
 
     fn chain_status(
@@ -845,76 +878,37 @@ impl AuditHostClient {
         max_age_seconds: u64,
         now_unix_secs: u64,
     ) -> Result<HostAuditChainStatusResponse> {
-        let mut query = url::form_urlencoded::Serializer::new(String::new());
-        if let Some(zone) = zone.map(str::trim).filter(|zone| !zone.is_empty()) {
-            query.append_pair("zone", zone);
+        #[derive(Serialize)]
+        struct StatusQuery<'a> {
+            zone: &'a str,
+            max_age_seconds: u64,
+            now_unix_secs: u64,
         }
-        query.append_pair("max_age_seconds", &max_age_seconds.to_string());
-        query.append_pair("now_unix_secs", &now_unix_secs.to_string());
-        let path = format!("/rpc/admin/audit/chain/status?{}", query.finish());
-        let response = self
-            .client
-            .get(format!("{}{}", self.base_url, path))
-            .send()
-            .with_context(|| format!("GET {path} from host admin API failed"))?;
-        let status = response.status();
-        let body = response
-            .text()
-            .with_context(|| format!("GET {path} returned an unreadable response body"))?;
-        if !status.is_success() {
-            bail!("GET {path} returned {status}: {body}");
+        let zone = zone
+            .map(str::trim)
+            .filter(|zone| !zone.is_empty())
+            .unwrap_or("z:work");
+        let status: HostAuditChainStatusResponse = self.get(
+            "/rpc/admin/audit/chain/status",
+            &StatusQuery {
+                zone,
+                max_age_seconds,
+                now_unix_secs,
+            },
+            1024 * 1024,
+        )?;
+        if status.zone_id != zone
+            || status.max_age_seconds != max_age_seconds
+            || status.telemetry_state != "live-host"
+            || status.source.kind != "host-invoke-audit-chain"
+            || !status.source.live
+        {
+            bail!(
+                "host audit status does not match the requested zone, freshness budget, or live source"
+            );
         }
-        serde_json::from_str(&body)
-            .with_context(|| format!("GET {path} returned invalid audit chain status JSON"))
+        Ok(status)
     }
-}
-
-fn normalize_audit_host_endpoint(endpoint: &str) -> Result<String> {
-    let endpoint = endpoint.trim();
-    if endpoint.is_empty() {
-        bail!("host endpoint cannot be empty");
-    }
-    if endpoint.contains("://")
-        && !(endpoint.starts_with("http://")
-            || endpoint.starts_with("https://")
-            || endpoint.starts_with("tcp://")
-            || endpoint.starts_with("unix://"))
-    {
-        bail!("host endpoint must use http, https, tcp, unix, or an absolute Unix socket path");
-    }
-
-    #[cfg(unix)]
-    if endpoint.starts_with("unix://") || endpoint.starts_with('/') {
-        let socket_path = endpoint.strip_prefix("unix://").unwrap_or(endpoint);
-        if socket_path.trim().is_empty() {
-            bail!("Unix host endpoint must include a socket path");
-        }
-        return Ok(endpoint.to_owned());
-    }
-
-    let normalized = if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
-        endpoint.to_owned()
-    } else {
-        let stripped = endpoint.strip_prefix("tcp://").unwrap_or(endpoint);
-        format!("http://{stripped}")
-    };
-
-    let url =
-        Url::parse(&normalized).with_context(|| format!("invalid host endpoint `{endpoint}`"))?;
-    if !matches!(url.scheme(), "http" | "https") {
-        bail!("host endpoint must use http, https, tcp, unix, or an absolute Unix socket path");
-    }
-    if url.host_str().is_none() {
-        bail!("host endpoint must include a host");
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        bail!("host endpoint must not include username or password components");
-    }
-    if url.query().is_some() || url.fragment().is_some() {
-        bail!("host endpoint must not include query or fragment components");
-    }
-
-    Ok(normalized.trim_end_matches('/').to_owned())
 }
 
 fn resolve_audit_chain_status_host(explicit_host: Option<&str>) -> Option<String> {
@@ -958,7 +952,7 @@ fn run_chain_status(args: &ChainStatusArgs, explicit_host: Option<&str>) -> Resu
             if args.head.is_none()
                 && let Some(host) = &host
             {
-                match AuditHostClient::new(host).and_then(|client| {
+                match AuditHostClient::new(host, args.admin_token_file.as_deref(), false).and_then(|client| {
                     client.chain_status(args.zone.as_deref(), args.max_age_seconds, now_unix_secs)
                 }) {
                     Ok(response) => {
@@ -1052,7 +1046,7 @@ fn build_chain_status_report_with_source(
     if args.head.is_none()
         && let Some(host) = host
     {
-        match AuditHostClient::new(host).and_then(|client| {
+        match AuditHostClient::new(host, args.admin_token_file.as_deref(), false).and_then(|client| {
             client.chain_status(args.zone.as_deref(), args.max_age_seconds, now_unix_secs)
         }) {
             Ok(response) => return Ok((response.into_report(), KnowledgeState::HostBacked)),
@@ -4218,22 +4212,49 @@ name = "Example"
 
     fn tail_fixture(limit: usize) -> TailArgs {
         TailArgs {
-            zone: "z:work".into(), since: Some(0), limit, follow: false, json: true,
-            connector: Some("github".into()), operation: None, correlation: None,
-            trace: None, event_type: None, actor: None, admin_token_file: None,
+            zone: "z:work".into(),
+            since: Some(0),
+            limit,
+            follow: false,
+            json: true,
+            connector: Some("github".into()),
+            operation: None,
+            correlation: None,
+            trace: None,
+            event_type: None,
+            actor: None,
+            admin_token_file: None,
         }
     }
 
-    fn audit_page_fixture(query: &fcp_host::InvokeAuditPageQuery, end: u64) -> fcp_host::InvokeAuditPage {
-        let start = query.since.unwrap_or_else(|| end.saturating_sub(query.tail.unwrap() as u64));
+    fn audit_page_fixture(
+        query: &fcp_host::InvokeAuditPageQuery,
+        end: u64,
+    ) -> fcp_host::InvokeAuditPage {
+        let start = query
+            .since
+            .unwrap_or_else(|| end.saturating_sub(query.tail.unwrap() as u64));
         fcp_host::InvokeAuditPage {
-            zone: query.zone.clone(), head_seq: end.checked_sub(1), start_seq: start,
-            entries: (start..end).take(query.limit).map(|seq| fcp_host::InvokeAuditEventSummary {
-                id: format!("id-{seq}"), prev: seq.checked_sub(1).map(|i| format!("id-{i}")),
-                seq, occurred_at: seq, event_type: "invoke.completed".into(), actor: "agent".into(),
-                connector_id: Some(if seq % 2 == 0 { "github" } else { "slack" }.into()),
-                operation_id: None, correlation_id: String::new(), trace_id: None, span_id: None,
-            }).collect(),
+            zone: query.zone.clone(),
+            head_seq: end.checked_sub(1),
+            start_seq: start,
+            entries: (start..end)
+                .take(query.limit)
+                .map(|seq| fcp_host::InvokeAuditEventSummary {
+                    id: format!("id-{seq}"),
+                    prev: seq.checked_sub(1).map(|i| format!("id-{i}")),
+                    seq,
+                    occurred_at: seq,
+                    event_type: "invoke.completed".into(),
+                    actor: "agent".into(),
+                    connector_id: Some(if seq % 2 == 0 { "github" } else { "slack" }.into()),
+                    operation_id: None,
+                    request_id: None,
+                    correlation_id: String::new(),
+                    trace_id: None,
+                    span_id: None,
+                })
+                .collect(),
         }
     }
 
@@ -4241,16 +4262,42 @@ name = "Example"
     fn audit_tail_filters_pages_and_stops_at_original_head() {
         let mut reads = 0;
         let mut events = Vec::new();
-        stream_audit_tail(&tail_fixture(100), |q| {
-            reads += 1;
-            if reads == 2 {
-                assert_eq!(q.previous_id.as_deref(), Some("id-63"));
-                assert_eq!(q.since, Some(64));
-            }
-            Ok(audit_page_fixture(q, if reads == 1 { 66 } else { 95 }))
-        }, |event| { events.push(event.seq); Ok(()) }, || panic!("finite read slept")).unwrap();
+        stream_audit_tail(
+            &tail_fixture(100),
+            |q| {
+                reads += 1;
+                if reads == 2 {
+                    assert_eq!(q.previous_id.as_deref(), Some("id-63"));
+                    assert_eq!(q.since, Some(64));
+                }
+                Ok(audit_page_fixture(q, if reads == 1 { 66 } else { 95 }))
+            },
+            |event| {
+                events.push(event.seq);
+                Ok(())
+            },
+            || panic!("finite read slept"),
+        )
+        .unwrap();
         assert_eq!(reads, 2);
         assert_eq!(events, (0..66).step_by(2).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn finite_audit_tail_refuses_a_shrinking_unread_suffix() {
+        let mut reads = 0;
+        let error = stream_audit_tail(
+            &tail_fixture(100),
+            |query| {
+                reads += 1;
+                Ok(audit_page_fixture(query, if reads == 1 { 90 } else { 66 }))
+            },
+            |_| Ok(()),
+            || panic!("a finite read should not wait for a lost suffix"),
+        )
+        .unwrap_err();
+        assert_eq!(reads, 2);
+        assert!(error.to_string().contains("head regressed"));
     }
 
     #[test]
@@ -4258,18 +4305,57 @@ name = "Example"
         let args = tail_fixture(20);
         let mut emitted = 0;
         for bad_zone in [true, false] {
-            let result = stream_audit_tail(&args, |q| {
-                let mut page = audit_page_fixture(q, 3);
-                if bad_zone {
-                    page.zone = "z:other".into();
-                } else {
-                    page.entries[2].prev = Some("wrong-link".into());
-                }
-                Ok(page)
-            }, |_| { emitted += 1; Ok(()) }, || panic!("invalid page slept"));
+            let result = stream_audit_tail(
+                &args,
+                |q| {
+                    let mut page = audit_page_fixture(q, 3);
+                    if bad_zone {
+                        page.zone = "z:other".into();
+                    } else {
+                        page.entries[2].prev = Some("wrong-link".into());
+                    }
+                    Ok(page)
+                },
+                |_| {
+                    emitted += 1;
+                    Ok(())
+                },
+                || panic!("invalid page slept"),
+            );
             assert!(result.is_err());
         }
         assert_eq!(emitted, 0);
+    }
+
+    #[test]
+    fn audit_tail_follow_continues_after_a_full_initial_window() {
+        let mut args = tail_fixture(2);
+        args.follow = true;
+        args.since = None;
+        args.connector = None;
+        let mut reads = 0;
+        let mut seen = Vec::new();
+        let result = stream_audit_tail(
+            &args,
+            |query| {
+                reads += 1;
+                match reads {
+                    1 => Ok(audit_page_fixture(query, 4)),
+                    2 => {
+                        assert_eq!(query.previous_id.as_deref(), Some("id-3"));
+                        Ok(audit_page_fixture(query, 5))
+                    }
+                    _ => anyhow::bail!("end test stream"),
+                }
+            },
+            |event| {
+                seen.push(event.seq);
+                Ok(())
+            },
+            || {},
+        );
+        assert_eq!(result.unwrap_err().to_string(), "end test stream");
+        assert_eq!(seen, vec![2, 3, 4]);
     }
 
     #[test]
@@ -4278,17 +4364,25 @@ name = "Example"
         args.since = None;
         let mut reads = 0;
         let mut seen = Vec::new();
-        let result = stream_audit_tail(&args, |q| {
-            reads += 1;
-            match reads {
-                1 => Ok(audit_page_fixture(q, 4)),
-                2 => {
-                    assert_eq!(q.previous_id.as_deref(), Some("id-3"));
-                    Ok(audit_page_fixture(q, 5))
+        let result = stream_audit_tail(
+            &args,
+            |q| {
+                reads += 1;
+                match reads {
+                    1 => Ok(audit_page_fixture(q, 4)),
+                    2 => {
+                        assert_eq!(q.previous_id.as_deref(), Some("id-3"));
+                        Ok(audit_page_fixture(q, 5))
+                    }
+                    _ => anyhow::bail!("end test stream"),
                 }
-                _ => anyhow::bail!("end test stream"),
-            }
-        }, |event| { seen.push(event.seq); Ok(()) }, || {});
+            },
+            |event| {
+                seen.push(event.seq);
+                Ok(())
+            },
+            || {},
+        );
         assert_eq!(result.unwrap_err().to_string(), "end test stream");
         assert_eq!(seen, vec![4]);
     }

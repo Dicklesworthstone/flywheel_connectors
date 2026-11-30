@@ -111,7 +111,10 @@ pub struct InvokeAuditEventSummary {
     pub event_type: String,
     pub actor: String,
     pub connector_id: Option<String>,
+    /// Connector operation name recorded at admission.
     pub operation_id: Option<String>,
+    /// Host-assigned identifier for this invocation.
+    pub request_id: Option<String>,
     pub correlation_id: String,
     pub trace_id: Option<String>,
     pub span_id: Option<String>,
@@ -1036,7 +1039,11 @@ impl InvokeAuditChain {
                 event_type: event.event_type.clone(),
                 actor: event.actor.clone(),
                 connector_id: event.connector_id.clone(),
-                operation_id: event.operation_id.clone(),
+                operation_id: event.metadata.get("operation")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|value| value.len() <= INVOKE_AUDIT_MAX_IDENTITY_BYTES)
+                    .map(str::to_owned),
+                request_id: event.operation_id.clone(),
                 correlation_id: event.correlation_id.clone(),
                 trace_id: event
                     .trace_context
@@ -1933,7 +1940,8 @@ mod tests {
         let page = chain.read_page(&query).unwrap();
         assert_eq!((page.start_seq, page.head_seq), (1, Some(2)));
         assert_eq!(page.entries.len(), 1);
-        assert_eq!(page.entries[0].operation_id.as_deref(), Some("b"));
+        assert_eq!(page.entries[0].operation_id.as_deref(), Some("list_repos"));
+        assert_eq!(page.entries[0].request_id.as_deref(), Some("b"));
         query.previous_id = Some(page.entries[0].id.clone());
         query.since = Some(2);
         query.tail = None;

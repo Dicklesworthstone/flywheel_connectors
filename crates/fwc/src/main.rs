@@ -3837,13 +3837,24 @@ fn execute_passthrough_command(prepared: &PreparedCli) -> Result<Option<Executio
             audit_chain::AuditCommands::Matrix(_) | audit_chain::AuditCommands::Gaps(_) => Ok(None),
             _ => {
                 let mut args = args.clone();
-                if let audit_chain::AuditCommands::Tail(tail) = &mut args.command {
+                let tail_json = if let audit_chain::AuditCommands::Tail(tail) = &mut args.command {
                     tail.json |= matches!(
                         prepared.format,
                         OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Ndjson
                     );
+                    Some(tail.json)
+                } else {
+                    None
+                };
+                if let Err(error) = audit_chain::run_with_host(args, prepared.cli.host.as_deref()) {
+                    if let Some(json) = tail_json {
+                        return Ok(Some(ExecutionOutcome {
+                            text: audit_chain::tail_error_output(&error, json)?,
+                            exit_code: ExitCode::from(2),
+                        }));
+                    }
+                    return Err(error);
                 }
-                audit_chain::run_with_host(args, prepared.cli.host.as_deref())?;
                 Ok(Some(ExecutionOutcome {
                     text: String::new(),
                     exit_code: ExitCode::SUCCESS,
@@ -17043,6 +17054,7 @@ fn doctor_audit_report(
         .audit_now_unix_secs
         .unwrap_or_else(|| u64::try_from(Utc::now().timestamp()).unwrap_or_default());
     let chain_args = audit_chain::ChainStatusArgs {
+        admin_token_file: None,
         head: args.audit_head.clone(),
         events: args.audit_events.clone(),
         zone: args.zone.clone(),
