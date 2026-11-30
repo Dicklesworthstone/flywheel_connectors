@@ -68,6 +68,62 @@ pub struct ApprovalState {
     /// Commits approval to the executable steps, bindings and snapshotted input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<TaskDestination>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskDestination {
+    pub host: String,
+    pub default_zone: String,
+}
+
+pub(crate) fn resolve_task_destination(
+    compiled: &CompiledIntent,
+    explicit_host: Option<&str>,
+) -> Result<Option<TaskDestination>> {
+    let Some(host) = crate::resolve_host_config(explicit_host)? else {
+        return Ok(None);
+    };
+    let default_zone = crate::resolved_zone(compiled.zone.as_deref(), &host);
+    default_zone
+        .parse::<fcp_core::ZoneId>()
+        .context("invalid workflow zone")?;
+    Ok(Some(TaskDestination {
+        host: crate::normalize_host_endpoint(&host.endpoint)?,
+        default_zone,
+    }))
+}
+
+fn validate_task_approval_destination(
+    compiled: &intent::CompiledIntent,
+    bindings: &BTreeMap<String, String>,
+    destination: &TaskDestination,
+) -> Result<(), TaskAccessError> {
+    let refusal = || {
+        TaskAccessError::ApprovalInput(
+            "A workflow step cannot be bound to the selected host and zone.".to_owned(),
+        )
+    };
+    for step in &compiled.steps {
+        let (argv, _) = crate::resolve_step_argv(step, Some(bindings));
+        let parsed = <crate::Cli as clap::Parser>::try_parse_from(argv).map_err(|_| refusal())?;
+        if let Some(host) = parsed.host
+            && crate::normalize_host_endpoint(&host).ok().as_deref() != Some(destination.host.as_str())
+        {
+            return Err(refusal());
+        }
+        if let crate::Commands::Invoke(request) | crate::Commands::Simulate(crate::SimulateArgs { request, .. }) =
+            parsed.command
+            && request
+                .zone
+                .as_deref()
+                .is_some_and(|zone| zone != destination.default_zone.as_str())
+        {
+            return Err(refusal());
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn approval_plan_digest(
@@ -955,7 +1011,11 @@ impl TaskStore {
         self.lock_task(task_id)?.approve()
     }
 
-    fn approve_locked(&self, task_id: &str) -> Result<Option<WorkflowTask>> {
+    fn approve_locked(
+        &self,
+        task_id: &str,
+        explicit_host: Option<&str>,
+    ) -> Result<Option<WorkflowTask>> {
         let Some(mut task) = self.load(task_id)? else {
             return Ok(None);
         };
@@ -967,6 +1027,13 @@ impl TaskStore {
         let bindings = effective_bindings(&task);
         let payload = crate::load_compiled_workflow_payload(Some(&bindings))
             .map_err(|error| TaskAccessError::ApprovalInput(error.message))?;
+        task.approval.destination = resolve_task_destination(&task.compiled, explicit_host)
+            .map_err(|_| TaskAccessError::ApprovalInput(
+                "The selected workflow host or default zone is invalid.".to_owned(),
+            ))?;
+        if let Some(destination) = &task.approval.destination {
+            validate_task_approval_destination(&task.compiled, &bindings, destination)?;
+        }
         task.approval.plan_digest = Some(approval_plan_digest(
             &task.compiled,
             &bindings,
@@ -1154,7 +1221,11 @@ impl TaskLease<'_> {
     }
 
     pub fn approve(&self) -> Result<Option<WorkflowTask>> {
-        self.store.approve_locked(&self.task_id)
+        self.store.approve_locked(&self.task_id, None)
+    }
+
+    pub(crate) fn approve_at_host(&self, host: &str) -> Result<Option<WorkflowTask>> {
+        self.store.approve_locked(&self.task_id, Some(host))
     }
 
     pub fn append_resolution(
@@ -5700,6 +5771,34 @@ mod tests {
 
         assert!(approved.approval.workflow);
         assert!(approved.approval.approved_at.is_some());
+    }
+
+    #[test]
+    fn selected_task_destination_is_persisted_and_rebinding_clears_it() {
+        let store = store();
+        let created = store
+            .create(WorkflowRequest {
+                intent: "restart the github connector".to_owned(),
+                connector_override: Some("github".to_owned()),
+                zone_override: Some("z:work".to_owned()),
+            })
+            .unwrap();
+        store
+            .lock_task(&created.id)
+            .unwrap()
+            .approve_at_host("tcp://127.0.0.1:8420")
+            .unwrap()
+            .unwrap();
+        let persisted = store.load(&created.id).unwrap().unwrap();
+        let target = persisted.approval.destination.unwrap();
+        assert_eq!(target.host, "http://127.0.0.1:8420");
+        assert_eq!(target.default_zone, "z:work");
+        let rebound = store
+            .bind(&created.id, [("zone".to_owned(), "z:other".to_owned())])
+            .unwrap()
+            .unwrap();
+        assert!(!rebound.approval.workflow);
+        assert!(rebound.approval.destination.is_none());
     }
 
     #[test]
