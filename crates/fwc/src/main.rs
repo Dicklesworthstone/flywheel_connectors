@@ -3836,7 +3836,14 @@ fn execute_passthrough_command(prepared: &PreparedCli) -> Result<Option<Executio
         Commands::Audit(args) => match &args.command {
             audit_chain::AuditCommands::Matrix(_) | audit_chain::AuditCommands::Gaps(_) => Ok(None),
             _ => {
-                audit_chain::run_with_host(args.clone(), prepared.cli.host.as_deref())?;
+                let mut args = args.clone();
+                if let audit_chain::AuditCommands::Tail(tail) = &mut args.command {
+                    tail.json |= matches!(
+                        prepared.format,
+                        OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Ndjson
+                    );
+                }
+                audit_chain::run_with_host(args, prepared.cli.host.as_deref())?;
                 Ok(Some(ExecutionOutcome {
                     text: String::new(),
                     exit_code: ExitCode::SUCCESS,

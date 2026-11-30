@@ -194,10 +194,12 @@ fwc serve-mcp --host http://127.0.0.1:8787 \
 
 # Audit + history
 fwc history --connector github --limit 20
-fwc audit tail --zone z:work
+fwc --host "$FCP_HOST" audit tail --zone z:work --admin-token-file owner.token
 fwc supply-chain verify github
 ```
 
+
+`fwc audit tail` reads committed invoke events from the selected host. The default reads the last 20 entries in the zone. Use `--since 0` to start at genesis, or `--follow --limit 0` to watch new entries as they arrive. `--json` writes one event per line. Connector, operation ID, correlation, trace, actor and event-type filters apply before the output limit. The host checks the previous event ID on each continuation. A changed chain stops the read. The owner credential can also come from `FCP_HOST_ADMIN_BEARER_TOKEN`.
 
 ### Replay an operation from history
 
@@ -1734,7 +1736,7 @@ fwc schema github issues.create --offline
 
 # History and audit
 fwc history --connector github --limit 20
-fwc audit tail --zone z:work
+fwc --host "$FCP_HOST" audit tail --zone z:work --admin-token-file owner.token
 ```
 
 ### Command Families

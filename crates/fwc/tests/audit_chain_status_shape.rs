@@ -37,6 +37,18 @@ fn write_json(path: &std::path::Path, value: &Value) {
 }
 
 fn spawn_mock_audit_status_host(response: &Value) -> (String, thread::JoinHandle<()>) {
+    spawn_mock_audit_host(response, |line, _headers| {
+        assert!(line.starts_with("GET /rpc/admin/audit/chain/status?"));
+        assert!(line.contains("zone=z%3Awork"));
+        assert!(line.contains("max_age_seconds=60"));
+        assert!(line.contains("now_unix_secs=1700000030"));
+    })
+}
+
+fn spawn_mock_audit_host(
+    response: &Value,
+    check: impl FnOnce(&str, &str) + Send + 'static,
+) -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("mock host should bind");
     listener
         .set_nonblocking(true)
@@ -68,13 +80,7 @@ fn spawn_mock_audit_status_host(response: &Value) -> (String, thread::JoinHandle
             reader
                 .read_line(&mut request_line)
                 .expect("mock host reads request line");
-            assert!(
-                request_line.starts_with("GET /rpc/admin/audit/chain/status?"),
-                "unexpected request line: {request_line}"
-            );
-            assert!(request_line.contains("zone=z%3Awork"));
-            assert!(request_line.contains("max_age_seconds=60"));
-            assert!(request_line.contains("now_unix_secs=1700000030"));
+            let mut headers = String::new();
 
             loop {
                 let mut header = String::new();
@@ -84,7 +90,9 @@ fn spawn_mock_audit_status_host(response: &Value) -> (String, thread::JoinHandle
                 if header == "\r\n" || header.is_empty() {
                     break;
                 }
+                headers.push_str(&header);
             }
+            check(&request_line, &headers.to_ascii_lowercase());
 
             let response = format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
@@ -99,6 +107,41 @@ fn spawn_mock_audit_status_host(response: &Value) -> (String, thread::JoinHandle
     });
 
     (endpoint, handle)
+}
+
+#[test]
+fn audit_tail_reads_filtered_events_from_the_selected_protected_host() {
+    let response = json!({
+        "zone": "z:work", "head_seq": 1, "start_seq": 0,
+        "entries": [
+            {"seq": 0, "id": "first", "prev": null, "occurred_at": 1, "event_type": "invoke.allowed",
+             "actor": "agent:a", "connector_id": "mail", "correlation_id": "one"},
+            {"seq": 1, "id": "second", "prev": "first", "occurred_at": 2, "event_type": "invoke.result",
+             "actor": "agent:b", "connector_id": "calendar", "correlation_id": "two"}
+        ]
+    });
+    let (host, server) = spawn_mock_audit_host(&response, |line, headers| {
+        assert!(line.starts_with("GET /rpc/admin/audit/chain/events?"));
+        assert!(line.contains("since=0"));
+        assert!(line.contains("zone=z%3Awork"));
+        assert!(headers.contains("authorization: bearer test-owner"));
+        assert!(headers.contains("x-fcp-zone: z:owner"));
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("owner-token");
+    std::fs::write(&token, "test-owner\n").unwrap();
+    let output = run_fwc(&[
+        "--host", &host, "--format", "jsonl", "audit", "tail", "--zone", "z:work", "--since", "0",
+        "--connector", "calendar", "--admin-token-file", token.to_str().unwrap(),
+    ]);
+    server.join().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let event = stdout_json(&output);
+    assert_eq!(event["seq"], 1);
+    assert_eq!(event["connector_id"], "calendar");
+    assert_eq!(event["zone_id"], "z:work");
+    assert_eq!(event["prev"], "first");
+    assert_eq!(event["correlation_id"], "two");
 }
 
 fn journal_durability() -> fcp_host::InvokeAuditDurabilityStatus {
