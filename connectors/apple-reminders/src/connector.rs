@@ -133,9 +133,9 @@ impl AppleRemindersConnector {
             }),
             OP_LIST_LISTS => client.list_lists().map_err(|error| error.to_fcp_error())?,
             OP_LIST_REMINDERS => {
-                let list_name = req.input.get("list_name").and_then(|value| value.as_str());
+                let (list_name, list_id) = list_selector(&req.input)?;
                 client
-                    .list_reminders(list_name)
+                    .list_reminders_in(list_name, list_id)
                     .map_err(|error| error.to_fcp_error())?
             }
             OP_CREATE_REMINDER => {
@@ -147,9 +147,9 @@ impl AppleRemindersConnector {
                         code: 1005,
                         message: "Missing title".into(),
                     })?;
-                let list_name = req.input.get("list_name").and_then(|value| value.as_str());
+                let (list_name, list_id) = list_selector(&req.input)?;
                 client
-                    .create_reminder(title, list_name)
+                    .create_reminder_in(title, list_name, list_id)
                     .map_err(|error| error.to_fcp_error())?
             }
             OP_COMPLETE_REMINDER => {
@@ -345,6 +345,11 @@ impl FcpConnector for AppleRemindersConnector {
             }
             return Ok(response);
         }
+        if matches!(req.operation.as_str(), OP_LIST_REMINDERS | OP_CREATE_REMINDER)
+            && let Err(error) = list_selector(&req.input)
+        {
+            return Ok(SimulateResponse::denied(req.id, error.to_string(), error.error_code()));
+        }
         Ok(SimulateResponse::allowed(req.id))
     }
 
@@ -354,6 +359,21 @@ impl FcpConnector for AppleRemindersConnector {
 
     async fn unsubscribe(&self, _req: UnsubscribeRequest) -> FcpResult<()> {
         Err(FcpError::StreamingNotSupported)
+    }
+}
+
+fn list_selector(input: &serde_json::Value) -> FcpResult<(Option<&str>, Option<&str>)> {
+    let invalid = || FcpError::InvalidRequest {
+        code: 1005,
+        message: "Select a list using one nonempty list_name or list_id".into(),
+    };
+    match (input.get("list_name"), input.get("list_id")) {
+        (None, None) => Ok((None, None)),
+        (Some(value), None) => value.as_str().filter(|s| !s.trim().is_empty())
+            .map(|name| (Some(name), None)).ok_or_else(invalid),
+        (None, Some(value)) => value.as_str().filter(|s| !s.trim().is_empty())
+            .map(|id| (None, Some(id))).ok_or_else(invalid),
+        (Some(_), Some(_)) => Err(invalid()),
     }
 }
 
@@ -504,6 +524,18 @@ mod tests {
                 .iter()
                 .any(|operation| operation.id.as_str() == OP_COMPLETE_REMINDER)
         );
+    }
+
+    #[test]
+    fn list_selection_never_falls_back_from_an_invalid_explicit_target() {
+        assert_eq!(list_selector(&json!({})).unwrap(), (None, None));
+        assert_eq!(list_selector(&json!({"list_id": "L2"})).unwrap(), (None, Some("L2")));
+        for invalid in [
+            json!({"list_name":"Work", "list_id":"L2"}),
+            json!({"list_id":""}), json!({"list_id":null}), json!({"list_name":7}),
+        ] {
+            assert!(list_selector(&invalid).is_err());
+        }
     }
 
     #[test]
