@@ -240,6 +240,42 @@ pub struct RequestBudget {
 }
 
 impl RequestBudget {
+    /// Read the optional relative invocation deadline from a stdio request.
+    /// Missing and null have the same meaning as `InvokeRequest::deadline_ms`.
+    pub fn parse_invocation_deadline(
+        params: &serde_json::Value,
+    ) -> Result<Option<u64>, OpenAiError> {
+        match params.get("deadline_ms") {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(value) => value.as_u64().map(Some).ok_or_else(Self::invalid_deadline),
+        }
+    }
+
+    fn invalid_deadline() -> OpenAiError {
+        OpenAiError::InvalidRequest {
+            message: "deadline_ms must be a positive integer".into(),
+            param: Some("deadline_ms".into()),
+            code: None,
+        }
+    }
+
+    /// Start the outer invocation budget before admission and request preparation.
+    pub fn for_invocation(
+        cx: &Cx,
+        configured_timeout: Duration,
+        deadline_ms: Option<u64>,
+    ) -> Result<Self, OpenAiError> {
+        if deadline_ms == Some(0) {
+            return Err(Self::invalid_deadline());
+        }
+        let timeout = deadline_ms.map_or(configured_timeout, |ms| {
+            configured_timeout.min(Duration::from_millis(ms))
+        });
+        let budget = Self::new(cx, timeout);
+        budget.checkpoint()?;
+        Ok(budget)
+    }
+
     /// Start a total operation budget, narrowed by the explicit caller context.
     pub fn new(cx: &Cx, timeout: Duration) -> Self {
         let timeout = cx.budget().deadline.map_or(timeout, |deadline| {
@@ -309,7 +345,10 @@ impl RequestBudget {
             if let Poll::Ready(error) = self.poll_interruption(task) {
                 return Poll::Ready(Err(error));
             }
-            future.as_mut().poll(task).map(Ok)
+            match future.as_mut().poll(task) {
+                Poll::Ready(output) => Poll::Ready(self.checkpoint().map(|()| output)),
+                Poll::Pending => Poll::Pending,
+            }
         })
         .await
     }
@@ -862,6 +901,41 @@ mod tests {
                 .iter()
                 .any(|(name, value)| name == CONTENT_TYPE_HEADER && value == JSON_CONTENT_TYPE)
         );
+    }
+
+    #[test]
+    fn invocation_deadline_is_optional_and_strictly_typed() {
+        use serde_json::json;
+
+        for params in [json!({}), json!({"deadline_ms": null})] {
+            assert_eq!(
+                RequestBudget::parse_invocation_deadline(&params).unwrap(),
+                None
+            );
+        }
+        assert_eq!(
+            RequestBudget::parse_invocation_deadline(&json!({"deadline_ms": 25})).unwrap(),
+            Some(25)
+        );
+        for value in [json!(-1), json!(0.5), json!("10"), json!(true)] {
+            assert!(
+                RequestBudget::parse_invocation_deadline(&json!({"deadline_ms": value})).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn invocation_deadline_only_narrows_the_configured_timeout() {
+        let cx = Cx::for_testing();
+        let configured = Duration::from_millis(500);
+        for (deadline_ms, expected) in [(None, 500), (Some(u64::MAX), 500), (Some(20), 20)] {
+            let budget = RequestBudget::for_invocation(&cx, configured, deadline_ms).unwrap();
+            assert_eq!(budget.timeout_ms, expected);
+        }
+        assert!(matches!(
+            RequestBudget::for_invocation(&cx, configured, Some(0)),
+            Err(OpenAiError::InvalidRequest { .. })
+        ));
     }
 
     #[test]

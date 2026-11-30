@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use fcp_manifest::{ConnectorManifest, ManifestApprovalMode, OperationSection};
-use fcp_openai_compat::RateLimitPolicy;
+use fcp_openai_compat::{RateLimitPolicy, RequestBudget};
 use fcp_prelude::{
     ApprovalMode, BaseConnector, CapabilityGrant, CapabilityId, CapabilityToken,
     CapabilityVerifier, ConnectorId, ConnectorMetrics, EventCaps, FcpConnector, FcpError,
@@ -292,6 +292,9 @@ impl VoyageConnector {
 
     async fn handle_invoke_internal(&self, params: Value) -> FcpResult<Value> {
         self.base.check_ready()?;
+        let deadline_ms = RequestBudget::parse_invocation_deadline(&params)
+            .map_err(|err| openai_error_to_fcp(&err))?;
+        let mut budget = self.invocation_budget(deadline_ms)?;
         let operation = params
             .get("operation_id")
             .or_else(|| params.get("operation"))
@@ -315,7 +318,20 @@ impl VoyageConnector {
                 message: format!("Invalid capability_token: {err}"),
             })?;
         self.verify_capability(operation, &input, capability_grant)?;
-        self.invoke_operation(operation, input).await
+        budget
+            .run(self.invoke_operation(operation, input))
+            .await
+            .map_err(|err| openai_error_to_fcp(&err))?
+    }
+
+    fn invocation_budget(&self, deadline_ms: Option<u64>) -> FcpResult<RequestBudget> {
+        let config = self.config.as_ref().ok_or(FcpError::NotConfigured)?;
+        RequestBudget::for_invocation(
+            &fcp_async_core::compatibility_cx(),
+            config.request_timeout,
+            deadline_ms,
+        )
+        .map_err(|err| openai_error_to_fcp(&err))
     }
 
     async fn invoke_operation(&self, operation: &str, input: Value) -> FcpResult<Value> {
@@ -527,11 +543,13 @@ impl FcpConnector for VoyageConnector {
     }
 
     async fn invoke(&self, req: InvokeRequest) -> FcpResult<InvokeResponse> {
+        let mut budget = self.invocation_budget(req.deadline_ms)?;
         let request_id = req.id;
         self.verify_capability(req.operation.as_str(), &req.input, req.capability_token)?;
-        match self
-            .invoke_operation(req.operation.as_str(), req.input)
+        match budget
+            .run(self.invoke_operation(req.operation.as_str(), req.input))
             .await
+            .unwrap_or_else(|err| Err(openai_error_to_fcp(&err)))
         {
             Ok(value) => Ok(InvokeResponse::ok(request_id, value)),
             Err(error) => Ok(InvokeResponse::error(request_id, error)),

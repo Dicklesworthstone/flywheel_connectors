@@ -392,6 +392,67 @@ async fn fcp_connector_trait_happy_path_and_catalogs() {
     );
 }
 
+#[fcp_async_core::runtime::test]
+async fn wire_and_typed_deadlines_interrupt_slow_embedding_responses() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(2))
+                .set_body_json(embedding_body(DEFAULT_EMBEDDING_MODEL, 2)),
+        )
+        .mount(&server)
+        .await;
+    let configured = configured_connector(
+        json!({
+            "api_key": "voyage-fixture-key",
+            "base_url": format!("{}/v1", server.uri()),
+            "request_timeout_ms": 10_000
+        }),
+        &[CAP_EMBEDDINGS],
+    )
+    .await;
+    for typed in [true, false] {
+        let grant = valid_token(
+            &configured.signing_key,
+            configured.connector.instance_id(),
+            CAP_EMBEDDINGS,
+            OP_EMBEDDINGS,
+        );
+        let mut request = test_invoke_request(
+            "deadline-test",
+            OP_EMBEDDINGS,
+            json!({"input": "deadline fixture"}),
+            grant,
+        );
+        request.deadline_ms = Some(100);
+        let error = if typed {
+            configured
+                .connector
+                .invoke(request)
+                .await
+                .unwrap()
+                .error
+                .unwrap()
+        } else {
+            configured
+                .connector
+                .handle_invoke(json!(request))
+                .await
+                .unwrap_err()
+        };
+        assert!(matches!(
+            error,
+            FcpError::External {
+                status_code: Some(504),
+                retryable: false,
+                ..
+            }
+        ));
+    }
+}
+
 fn embedding_body(model: &str, total_tokens: u32) -> Value {
     json!({
         "object": "list",
