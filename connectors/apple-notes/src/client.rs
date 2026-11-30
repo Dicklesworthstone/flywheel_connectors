@@ -26,6 +26,20 @@ const TEST_FAKE_ERRORS_OSASCRIPT: &str = "__fcp_apple_notes_fake_errors_osascrip
 #[cfg(test)]
 const TEST_FAKE_ERRORS_OSASCRIPT_PATH: &str = "/tmp/fcp-apple-notes-osascript-e2e-errors";
 
+// Encode Apple event results before osascript prints them. Text delimiters can
+// occur in titles, bodies and container names, and list-to-text coercion can
+// concatenate adjacent records.
+const JSON_PRELUDE: &str = r#"use framework "Foundation"
+use scripting additions
+
+on encodeResult(resultItems)
+  set resultData to current application's NSJSONSerialization's dataWithJSONObject:resultItems options:0 |error|:(missing value)
+  if resultData is missing value then error "Cannot encode application result"
+  set resultText to current application's NSString's alloc()'s initWithData:resultData encoding:(current application's NSUTF8StringEncoding)
+  return resultText as text
+end encodeResult
+"#;
+
 const LIST_NOTES_SCRIPT: &str = r#"
 on run argv
   set requestedFolder to ""
@@ -36,13 +50,13 @@ on run argv
       repeat with theFolder in folders of theAccount
         if requestedFolder is "" or (name of theFolder as text) is requestedFolder then
           repeat with theNote in notes of theFolder
-            set end of outputLines to ((id of theNote as text) & tab & (name of theNote as text) & tab & (name of theFolder as text))
+            set end of outputLines to {(id of theNote as text), (name of theNote as text), (name of theFolder as text)}
           end repeat
         end if
       end repeat
     end repeat
   end tell
-  return outputLines as text
+  return my encodeResult(outputLines)
 end run
 "#;
 
@@ -57,13 +71,13 @@ on run argv
           set noteName to (name of theNote as text)
           set noteBody to (body of theNote as text)
           if noteName contains queryText or noteBody contains queryText then
-            set end of outputLines to ((id of theNote as text) & tab & noteName & tab & (name of theFolder as text))
+            set end of outputLines to {(id of theNote as text), noteName, (name of theFolder as text)}
           end if
         end repeat
       end repeat
     end repeat
   end tell
-  return outputLines as text
+  return my encodeResult(outputLines)
 end run
 "#;
 
@@ -75,7 +89,7 @@ on run argv
       repeat with theFolder in folders of theAccount
         repeat with theNote in notes of theFolder
           if (id of theNote as text) is noteId then
-            return (id of theNote as text) & linefeed & (name of theNote as text) & linefeed & (name of theFolder as text) & linefeed & (body of theNote as text)
+            return my encodeResult({(id of theNote as text), (name of theNote as text), (name of theFolder as text), (body of theNote as text)})
           end if
         end repeat
       end repeat
@@ -99,7 +113,7 @@ on run argv
       set targetFolder to folder requestedFolder of targetAccount
     end if
     set createdNote to make new note at targetFolder with properties {name:noteTitle, body:noteBody}
-    return (id of createdNote as text) & tab & (name of createdNote as text) & tab & (name of targetFolder as text)
+    return my encodeResult({(id of createdNote as text), (name of createdNote as text), (name of targetFolder as text)})
   end tell
 end run
 "#;
@@ -201,7 +215,8 @@ impl AppleNotesClient {
                 String::from_utf8_lossy(&output.stderr).trim().to_string(),
             ));
         }
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        String::from_utf8(output.stdout)
+            .map_err(|_| AppleNotesError::Parse("Invalid UTF-8 from Notes".into()))
     }
 
     fn build_command(&self, invocation: ScriptInvocation) -> Command {
@@ -219,32 +234,33 @@ impl AppleNotesClient {
         };
         #[cfg(not(test))]
         let mut command = Command::new(crate::types::DEFAULT_OSASCRIPT_PATH);
-        command.arg("-e").arg(invocation.script).arg("--");
+        command
+            .arg("-e")
+            .arg(format!("{JSON_PRELUDE}\n{}", invocation.script))
+            .arg("--");
         for arg in invocation.args {
             command.arg(arg);
         }
         command
     }
 
-    fn parse_note_summaries(raw: &str) -> Value {
-        let notes: Vec<Value> = raw
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .filter_map(|line| {
-                let mut parts = line.split('\t');
-                Some(json!({
-                    "id": parts.next()?,
-                    "title": parts.next()?,
-                    "folder": parts.next()?,
-                }))
-            })
+    fn decode_result<T: serde::de::DeserializeOwned>(raw: &str) -> AppleNotesResult<T> {
+        serde_json::from_str(raw)
+            .map_err(|_| AppleNotesError::Parse("Invalid or incomplete Notes result".into()))
+    }
+
+    fn parse_note_summaries(raw: &str) -> AppleNotesResult<Value> {
+        let rows: Vec<[String; 3]> = Self::decode_result(raw)?;
+        let notes: Vec<_> = rows
+            .into_iter()
+            .map(|[id, title, folder]| json!({ "id": id, "title": title, "folder": folder }))
             .collect();
-        json!({ "notes": notes })
+        Ok(json!({ "notes": notes }))
     }
 
     pub fn list_notes(&self, folder: Option<&str>) -> AppleNotesResult<Value> {
         let raw = self.run_invocation(self.list_notes_invocation(folder))?;
-        Ok(Self::parse_note_summaries(&raw))
+        Self::parse_note_summaries(&raw)
     }
 
     pub fn search_notes(&self, query: &str) -> AppleNotesResult<Value> {
@@ -252,7 +268,7 @@ impl AppleNotesClient {
             return Err(AppleNotesError::Config("query must not be empty".into()));
         }
         let raw = self.run_invocation(self.search_notes_invocation(query))?;
-        Ok(Self::parse_note_summaries(&raw))
+        Self::parse_note_summaries(&raw)
     }
 
     pub fn get_note(&self, note_id: &str) -> AppleNotesResult<Value> {
@@ -260,17 +276,10 @@ impl AppleNotesClient {
             return Err(AppleNotesError::Config("note_id must not be empty".into()));
         }
         let raw = self.run_invocation(self.get_note_invocation(note_id))?;
-        let mut parts = raw.splitn(4, '\n');
-        let id = parts
-            .next()
-            .ok_or_else(|| AppleNotesError::Parse("Missing note id".into()))?;
-        let title = parts
-            .next()
-            .ok_or_else(|| AppleNotesError::Parse("Missing note title".into()))?;
-        let folder = parts
-            .next()
-            .ok_or_else(|| AppleNotesError::Parse("Missing note folder".into()))?;
-        let body = parts.next().unwrap_or("");
+        let [id, title, folder, body]: [String; 4] = Self::decode_result(&raw)?;
+        if id != note_id {
+            return Err(AppleNotesError::Parse("Notes returned a different note id".into()));
+        }
         Ok(json!({
             "id": id,
             "title": title,
@@ -289,12 +298,11 @@ impl AppleNotesClient {
             return Err(AppleNotesError::Config("title must not be empty".into()));
         }
         let raw = self.run_invocation(self.create_note_invocation(title, body, folder))?;
-        let mut parts = raw.split('\t');
-        Ok(json!({
-            "id": parts.next().ok_or_else(|| AppleNotesError::Parse("Missing note id".into()))?,
-            "title": parts.next().ok_or_else(|| AppleNotesError::Parse("Missing note title".into()))?,
-            "folder": parts.next().ok_or_else(|| AppleNotesError::Parse("Missing note folder".into()))?,
-        }))
+        let [id, title, folder]: [String; 3] = Self::decode_result(&raw)?;
+        if id.is_empty() {
+            return Err(AppleNotesError::Parse("Created note has no id".into()));
+        }
+        Ok(json!({ "id": id, "title": title, "folder": folder }))
     }
 }
 
@@ -430,7 +438,7 @@ case "$*" in
   *FCP_FAKE_NONZERO*) printf 'bounded stderr redacted\n' >&2; exit 7 ;;
   *FCP_FAKE_TIMEOUT*) exec /bin/sleep 30 ;;
   *FCP_FAKE_LARGE_STDERR*) dd if=/dev/zero bs=1024 count=1030 2>/dev/null | tr '\000' x >&2; exit 9 ;;
-  *) printf 'id-1\tFake Title\tInbox\n'; exit 0 ;;
+  *) printf '["id-1","Fake Title","Inbox"]\n'; exit 0 ;;
 esac
 "#,
             shell_quote(&argv_log)
@@ -633,7 +641,8 @@ esac
         let stdout = client
             .run_checked_invocation(client.create_note_invocation(title, body, Some(folder)))
             .expect("fake osascript should succeed");
-        assert!(stdout.contains("Fake Title"));
+        let summary: [String; 3] = AppleNotesClient::decode_result(&stdout).unwrap();
+        assert_eq!(summary[1], "Fake Title");
 
         let argv = fs::read_to_string(&argv_log).expect("read fake argv log");
         assert!(argv.contains("argv[0]=-e"));
@@ -649,7 +658,7 @@ esac
             "pass",
             &json!({
                 "argv_record_count": argv.lines().count(),
-                "stdout_shape": if stdout.contains('\t') { "tab-delimited-note-summary" } else { "unexpected" },
+                "stdout_shape": "json-note-summary",
                 "malicious_payload_inert": true,
             }),
         );
@@ -762,42 +771,33 @@ esac
     }
 
     #[test]
-    fn parse_note_summaries_single_line() {
-        let value = AppleNotesClient::parse_note_summaries("id-1\tTitle\tInbox\n");
-        let notes = note_array(&value);
-        assert_eq!(notes[0]["id"], "id-1");
-        assert_eq!(notes[0]["title"], "Title");
-        assert_eq!(notes[0]["folder"], "Inbox");
+    fn parse_note_summaries_preserves_every_field_and_record() {
+        let title = "Title\twith \"quotes\"\r\nnext line";
+        let folder = " 旅行 ";
+        let raw = json!([["1", title, folder], ["2", "", "Inbox"]]).to_string();
+        assert_eq!(AppleNotesClient::parse_note_summaries(&raw).unwrap(), json!({
+            "notes": [
+                {"id": "1", "title": title, "folder": folder},
+                {"id": "2", "title": "", "folder": "Inbox"}
+            ]
+        }));
+        assert_eq!(AppleNotesClient::parse_note_summaries("[]").unwrap(), json!({"notes": []}));
+        for raw in ["", r#"[["1","title","folder"],"#, r#"[["1","title"]]"#] {
+            assert!(AppleNotesClient::parse_note_summaries(raw).is_err());
+        }
     }
 
     #[test]
-    fn parse_note_summaries_multiple_lines() {
-        let value =
-            AppleNotesClient::parse_note_summaries("id-1\tNote A\tInbox\nid-2\tNote B\tWork\n");
-        let notes = note_array(&value);
-        assert_eq!(notes.len(), 2);
-        assert_eq!(notes[1]["title"], "Note B");
-    }
-
-    #[test]
-    fn parse_note_summaries_empty_input() {
-        let value = AppleNotesClient::parse_note_summaries("");
-        let notes = note_array(&value);
-        assert!(notes.is_empty());
-    }
-
-    #[test]
-    fn parse_note_summaries_skips_blank_lines() {
-        let value = AppleNotesClient::parse_note_summaries("id-1\tA\tB\n\n\nid-2\tC\tD\n");
-        let notes = note_array(&value);
-        assert_eq!(notes.len(), 2);
-    }
-
-    fn note_array(value: &Value) -> &[Value] {
-        value
-            .get("notes")
-            .and_then(Value::as_array)
-            .expect("parse_note_summaries should return a notes array")
+    #[cfg(target_os = "macos")]
+    fn real_osascript_preserves_note_body_without_opening_notes() {
+        let client = test_client_no_folder();
+        let body = "<div>旅行</div>\t\r\n ";
+        let raw = client.run_checked_invocation(ScriptInvocation {
+            script: "on run argv\nreturn my encodeResult({\"1\", \"Title\", \"Folder\", item 1 of argv})\nend run",
+            args: vec![body.into()],
+        }).unwrap();
+        let fields: [String; 4] = AppleNotesClient::decode_result(&raw).unwrap();
+        assert_eq!(fields[3], body);
     }
 
     #[test]
