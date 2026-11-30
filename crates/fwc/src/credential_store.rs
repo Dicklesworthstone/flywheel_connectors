@@ -456,10 +456,20 @@ impl CredentialStore {
 
     /// List all stored credentials (redacted).
     pub fn list(&self) -> Result<Vec<Value>, String> {
+        Ok(self
+            .all_credentials()?
+            .iter()
+            .map(Credential::redacted_view)
+            .collect())
+    }
+
+    /// Read each backend once. When both hold the same ID, match the
+    /// keychain-first precedence used by point lookups.
+    pub(crate) fn all_credentials(&self) -> Result<Vec<Credential>, String> {
+        let mut credentials = self.load_file_data()?.credentials;
         if self.prefers_keychain() {
             match self.list_from_keychain() {
-                Ok(credentials) if !credentials.is_empty() => return Ok(credentials),
-                Ok(_) => {}
+                Ok(entries) => credentials.extend(entries),
                 Err(KeychainError::Unavailable(error)) => self.log_keychain_fallback(&error),
                 Err(KeychainError::Other(error)) => {
                     return Err(format!(
@@ -469,15 +479,15 @@ impl CredentialStore {
                 Err(KeychainError::NoEntry) => {}
             }
         }
-        self.list_from_file()
+        Ok(credentials.into_values().collect())
     }
 
-    /// List all connector IDs that have stored credentials.
+    /// List the union of connector IDs without fetching secret values from the keychain.
     pub fn list_ids(&self) -> Result<Vec<String>, String> {
+        let mut ids: BTreeSet<_> = self.load_file_data()?.credentials.into_keys().collect();
         if self.prefers_keychain() {
-            match self.list_ids_from_keychain() {
-                Ok(ids) if !ids.is_empty() => return Ok(ids),
-                Ok(_) => {}
+            match self.load_keychain_index() {
+                Ok(entries) => ids.extend(entries),
                 Err(KeychainError::Unavailable(error)) => self.log_keychain_fallback(&error),
                 Err(KeychainError::Other(error)) => {
                     return Err(format!(
@@ -487,7 +497,7 @@ impl CredentialStore {
                 Err(KeychainError::NoEntry) => {}
             }
         }
-        self.list_ids_from_file()
+        Ok(ids.into_iter().collect())
     }
 
     /// Update specific fields in an existing credential.
@@ -552,11 +562,13 @@ impl CredentialStore {
     }
 
     fn load_file_data(&self) -> Result<StoreData, String> {
-        if !self.path.exists() {
-            return Ok(StoreData::default());
-        }
-        let encrypted = std::fs::read(&self.path)
-            .map_err(|e| format!("failed to read credential store: {e}"))?;
+        let encrypted = match std::fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(StoreData::default());
+            }
+            Err(error) => return Err(format!("failed to read credential store: {error}")),
+        };
         let key = self.key.resolve()?;
         let plaintext = Zeroizing::new(decrypt(&encrypted, &key)?);
         serde_json::from_slice(&plaintext).map_err(|e| format!("credential store corrupted: {e}"))
@@ -631,20 +643,6 @@ impl CredentialStore {
             self.save_file_data(&data)?;
         }
         Ok(existed)
-    }
-
-    fn list_from_file(&self) -> Result<Vec<Value>, String> {
-        let data = self.load_file_data()?;
-        Ok(data
-            .credentials
-            .values()
-            .map(Credential::redacted_view)
-            .collect())
-    }
-
-    fn list_ids_from_file(&self) -> Result<Vec<String>, String> {
-        let data = self.load_file_data()?;
-        Ok(data.credentials.keys().cloned().collect())
     }
 
     fn keychain_client(&self) -> Result<&dyn KeychainClient, KeychainError> {
@@ -744,31 +742,13 @@ impl CredentialStore {
         Ok(true)
     }
 
-    fn list_ids_from_keychain(&self) -> Result<Vec<String>, KeychainError> {
-        let ids = self.load_keychain_index()?;
-        Ok(ids)
-    }
-
-    fn list_from_keychain(&self) -> Result<Vec<Value>, KeychainError> {
-        let ids = self.load_keychain_index()?;
-        let original_len = ids.len();
-        let mut repaired_ids = Vec::new();
-        let mut credentials = Vec::new();
-        for connector_id in ids {
+    fn list_from_keychain(&self) -> Result<BTreeMap<String, Credential>, KeychainError> {
+        let mut credentials = BTreeMap::new();
+        for connector_id in self.load_keychain_index()? {
             if let Some(credential) = self.get_from_keychain(&connector_id)? {
-                repaired_ids.push(connector_id);
-                credentials.push(credential.redacted_view());
+                credentials.insert(connector_id, credential);
             }
         }
-
-        if repaired_ids.len() != original_len {
-            if repaired_ids.is_empty() {
-                self.clear_keychain_index()?;
-            } else {
-                self.save_keychain_index(&repaired_ids)?;
-            }
-        }
-
         Ok(credentials)
     }
 
@@ -1711,6 +1691,43 @@ mod tests {
         assert!(store.remove("github").unwrap());
         assert_eq!(store.list_ids().unwrap(), vec!["slack"]);
         assert_eq!(store.count().unwrap(), 1);
+    }
+
+    #[test]
+    fn mixed_inventory_includes_fallback_only_ids_and_prefers_keychain_duplicates() {
+        let store = temp_keychain_store(Arc::new(MockKeychainClient::available()));
+        let fallback = CredentialStore::new(store.path(), test_key());
+        for id in ["offline", "shared"] {
+            fallback
+                .add(Credential::new(id, sample_fields(), Some("file".into())))
+                .unwrap();
+        }
+        for id in ["online", "shared"] {
+            store
+                .add_to_keychain(&Credential::new(id, sample_basic_fields(), Some("os".into())))
+                .unwrap();
+        }
+
+        assert_eq!(store.list_ids().unwrap(), ["offline", "online", "shared"]);
+        let inventory = store.all_credentials().unwrap();
+        assert_eq!(inventory.len(), 3);
+        for credential in &inventory {
+            let point = store.get(&credential.connector_id).unwrap().unwrap();
+            assert_eq!(credential.fields, point.fields);
+        }
+        assert_eq!(inventory[2].label.as_deref(), Some("os"));
+        assert_eq!(store.count().unwrap(), 3);
+        let redacted = store.list().unwrap();
+        assert_eq!(redacted.len(), 3);
+        assert!(!serde_json::to_string(&redacted).unwrap().contains("s3cr3t_password"));
+
+        let locked = CredentialStore::new_with_keychain(
+            store.path(),
+            [0; KEY_LEN],
+            store.keychain_client.as_ref().unwrap().clone(),
+        );
+        assert!(locked.all_credentials().is_err());
+        assert!(locked.list_ids().is_err());
     }
 
     #[test]

@@ -20979,7 +20979,7 @@ fn auth_list_dispatch(
         return auth_provider_profile_read_dispatch(provider, None, "list", explicit_host);
     }
 
-    let credentials = match auth_load_all_credentials(store) {
+    let credentials = match store.all_credentials() {
         Ok(credentials) => credentials,
         Err(error) => return Ok(auth_store_error_dispatch("list", store, &error)),
     };
@@ -21406,7 +21406,7 @@ fn auth_status_dispatch(args: &AuthStatusArgs, store: &CredentialStore) -> Resul
             }
         }
     } else {
-        match auth_load_all_credentials(store) {
+        match store.all_credentials() {
             Ok(credentials) => credentials,
             Err(error) => return Ok(auth_store_error_dispatch("status", store, &error)),
         }
@@ -21566,20 +21566,6 @@ fn auth_load_credential(
         Ok(None) => Err(AuthLookupError::Missing),
         Err(error) => Err(AuthLookupError::Store(error)),
     }
-}
-
-fn auth_load_all_credentials(
-    store: &CredentialStore,
-) -> std::result::Result<Vec<Credential>, String> {
-    let mut credentials = Vec::new();
-    let mut ids = store.list_ids()?;
-    ids.sort();
-    for connector_id in ids {
-        if let Some(credential) = store.get(&connector_id)? {
-            credentials.push(credential);
-        }
-    }
-    Ok(credentials)
 }
 
 fn auth_fields_from_add_args(
