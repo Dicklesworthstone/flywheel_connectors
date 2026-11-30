@@ -3,9 +3,9 @@
 //! A mutation is appended and synchronized before the caller publishes it in
 //! memory. Checkpoints stream bounded records into a new encrypted file, sync
 //! it, replace the journal atomically, and sync its directory. A failed write
-//! fences the live handle until recovery. Recovery never discards a corrupt or
-//! incomplete tail: without an independent trusted commit frontier it cannot
-//! prove that such bytes were never acknowledged.
+//! fences the live handle until recovery. A separately synchronized authenticated
+//! identity records the committed journal head. Recovery checks both this head
+//! and the complete frame chain before publishing recovered state.
 //!
 //! This is local durable storage, not a canonical mesh replica or an external
 //! rollback anchor. Restoring a complete older valid directory cannot be
@@ -51,7 +51,7 @@ pub(crate) use native::DurableJournal;
 mod native {
     use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
     use std::io::{Read, Seek, SeekFrom, Write};
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
     use std::path::{Component, Path};
 
     use fcp_crypto::aead::{AeadKey, XChaCha20Nonce, XChaCha20Poly1305Cipher};
@@ -68,6 +68,8 @@ mod native {
     const IDENTITY_MAGIC: &[u8; 8] = b"FCPWHI01";
     const JOURNAL_MAGIC: &[u8; 8] = b"FCPWHJ01";
     const IDENTITY_BYTES: usize = 8 + 16 + 32;
+    const SEALED_IDENTITY_BYTES: usize = 8 + 16 + 32 + 32 + 32;
+    type Heads = [[u8; 32]; 2];
     const HEADER_BYTES: usize = 8 + 16 + 16 + 32;
     const NONCE_BYTES: usize = 24;
     const TAG_BYTES: usize = 16;
@@ -137,6 +139,7 @@ mod native {
         owner: u32,
         writer_lock: File,
         identity_file: File,
+        identity: Vec<u8>,
         file: File,
         key: AeadKey,
         store_id: [u8; 16],
@@ -190,7 +193,7 @@ mod native {
 
             let identity_path = config.directory.join(IDENTITY_NAME);
             let mut identity_file = open_private(&identity_path, owner, config.initialize)?;
-            let store_id = if config.initialize {
+            let (store_id, identity, required_heads) = if config.initialize {
                 let mut store_id = [0; 16];
                 rand::rngs::OsRng.fill_bytes(&mut store_id);
                 let bytes = identity_bytes(&master_key, &store_id, &scope);
@@ -201,29 +204,16 @@ mod native {
                 directory_file
                     .sync_all()
                     .map_err(|_| unavailable("cannot synchronize the store identity directory"))?;
-                store_id
+                (store_id, bytes.to_vec(), None)
             } else {
-                let mut bytes = [0; IDENTITY_BYTES];
-                if identity_file
-                    .metadata()
-                    .map_err(|_| unavailable("store identity metadata is unavailable"))?
-                    .len()
-                    != IDENTITY_BYTES as u64
-                {
-                    return Err(unavailable("store identity has an invalid length"));
-                }
-                identity_file
-                    .read_exact(&mut bytes)
-                    .map_err(|_| unavailable("cannot read the complete store identity"))?;
-                let mut store_id = [0; 16];
-                store_id.copy_from_slice(&bytes[8..24]);
-                let expected = identity_bytes(&master_key, &store_id, &scope);
-                if !bool::from(expected.ct_eq(&bytes)) {
-                    return Err(unavailable(
-                        "store key, zone, namespace or identity does not match",
-                    ));
-                }
-                store_id
+                let mut bytes = Vec::new();
+                (&identity_file)
+                    .take(SEALED_IDENTITY_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| unavailable("cannot read the store identity"))?;
+                let (store_id, heads) =
+                    authenticate_identity(&bytes, &master_key, &encryption_key, &scope)?;
+                (store_id, bytes, heads)
             };
 
             let file = open_private(
@@ -239,6 +229,7 @@ mod native {
                 owner,
                 writer_lock,
                 identity_file,
+                identity,
                 file,
                 key: encryption_key,
                 store_id,
@@ -270,9 +261,23 @@ mod native {
                     .map_err(|_| unavailable("cannot synchronize the initial checkpoint"))?;
                 journal.checkpoint_bytes = journal.frames.bytes;
             } else {
-                *store = journal.recover(public_base_url)?;
+                *store = journal.recover(public_base_url, required_heads)?;
             }
             journal.check_identity()?;
+            let head = journal.frames.previous_digest;
+            if required_heads != Some([head, head]) {
+                // Upgrade a legacy store or adopt a complete authenticated mutation
+                // whose acknowledgement was interrupted. Sync even on recovery:
+                // a process-only crash may leave complete, dirty journal pages.
+                journal.file.sync_all()
+                    .map_err(|_| unavailable("cannot synchronize recovered receiver state"))?;
+                journal.publish_heads([head, head])?;
+                journal.check_identity()?;
+            }
+            // A process may have exited after the atomic identity replacement
+            // but before its directory sync, even when the heads already match.
+            journal.directory_file.sync_all()
+                .map_err(|_| unavailable("cannot synchronize recovered receiver directory"))?;
             Ok(journal)
         }
 
@@ -328,6 +333,9 @@ mod native {
                     .sync_all()
                     .map_err(|_| unavailable("journal synchronization outcome is uncertain"))?;
                 self.check_identity()?;
+                let head = self.frames.previous_digest;
+                self.publish_heads([head, head])?;
+                self.check_identity()?;
                 self.mutations = self.mutations.saturating_add(1);
                 Ok(())
             })();
@@ -371,6 +379,11 @@ mod native {
                 .map_err(|_| unavailable("cannot synchronize the complete checkpoint"))?;
             self.check_identity()?;
             verify_named_file(&file, &staging, self.owner)?;
+            // Either journal names exactly the same in-memory state. Persist both
+            // head commitments before changing which complete checkpoint is named.
+            self.publish_heads([self.frames.previous_digest, frames.previous_digest])?;
+            self.check_identity()?;
+            verify_named_file(&file, &staging, self.owner)?;
             fs::rename(&staging, self.directory.join(JOURNAL_NAME))
                 .map_err(|_| unavailable("checkpoint publication outcome is uncertain"))?;
             // Install the new handle even if directory sync subsequently fails:
@@ -385,7 +398,27 @@ mod native {
             self.check_identity()
         }
 
-        fn recover(&mut self, public_base_url: &str) -> WebhookReceiverResult<WebhookStore> {
+        fn publish_heads(&mut self, heads: Heads) -> WebhookReceiverResult<()> {
+            let bytes = sealed_identity_bytes(&self.key, &self.store_id, &self.scope, heads);
+            let mut staging = tempfile::NamedTempFile::new_in(&self.directory)
+                .map_err(|_| unavailable("cannot stage the journal commit frontier"))?;
+            staging.write_all(&bytes)
+                .and_then(|()| staging.as_file().sync_all())
+                .map_err(|_| unavailable("cannot synchronize the journal commit frontier"))?;
+            verify_named_file(staging.as_file(), staging.path(), self.owner)?;
+            self.check_identity()?;
+            self.identity_file = staging.persist(self.directory.join(IDENTITY_NAME))
+                .map_err(|_| unavailable("commit frontier publication outcome is uncertain"))?;
+            self.identity = bytes.to_vec();
+            self.directory_file.sync_all()
+                .map_err(|_| unavailable("commit frontier synchronization outcome is uncertain"))
+        }
+
+        fn recover(
+            &mut self,
+            public_base_url: &str,
+            required_heads: Option<Heads>,
+        ) -> WebhookReceiverResult<WebhookStore> {
             let length = self
                 .file
                 .metadata()
@@ -410,6 +443,7 @@ mod native {
             let mut recovered = StoreRecovery::new(public_base_url);
             let mut checkpoint_bytes = 0;
             let mut mutations = 0_u64;
+            let mut committed_prefix = required_heads.is_none();
             while frames.bytes < length {
                 if length - frames.bytes < 4 {
                     return Err(unavailable("journal has an incomplete final frame"));
@@ -453,12 +487,18 @@ mod native {
                     unavailable("authenticated journal violates receiver state invariants")
                 })?;
                 frames.advance(ordinal, &prefix, &frame);
+                if required_heads.is_some_and(|heads| heads.contains(&frames.previous_digest)) {
+                    committed_prefix = true;
+                }
                 if completed_checkpoint {
                     checkpoint_bytes = frames.bytes;
                 }
                 if mutation {
                     mutations = mutations.saturating_add(1);
                 }
+            }
+            if !committed_prefix {
+                return Err(unavailable("journal lost its authenticated committed head"));
             }
             if checkpoint_bytes == 0 || checkpoint_bytes > MAX_CHECKPOINT_BYTES {
                 return Err(unavailable("journal has no complete bounded checkpoint"));
@@ -484,6 +524,16 @@ mod native {
                 &self.directory.join(IDENTITY_NAME),
                 self.owner,
             )?;
+            let mut identity = [0; SEALED_IDENTITY_BYTES];
+            let stored = &mut identity[..self.identity.len()];
+            if self.identity_file.metadata()
+                .map_err(|_| unavailable("store identity metadata is unavailable"))?.len()
+                != self.identity.len() as u64
+                || self.identity_file.read_exact_at(stored, 0).is_err()
+                || stored != self.identity.as_slice()
+            {
+                return Err(unavailable("store identity changed outside the owned writer"));
+            }
             verify_named_file(&self.file, &self.directory.join(JOURNAL_NAME), self.owner)?;
             if self
                 .file
@@ -576,6 +626,53 @@ mod native {
         bytes[8..24].copy_from_slice(store_id);
         bytes[24..].copy_from_slice(digest.finalize().as_bytes());
         bytes
+    }
+
+    fn sealed_identity_bytes(
+        key: &AeadKey,
+        store_id: &[u8; 16],
+        scope: &[u8; 32],
+        heads: Heads,
+    ) -> [u8; SEALED_IDENTITY_BYTES] {
+        let signing_key = Zeroizing::new(blake3::derive_key(
+            "fcp.webhook.persistence.commit-frontier.v2", key.as_bytes(),
+        ));
+        let mut bytes = [0; SEALED_IDENTITY_BYTES];
+        bytes[..8].copy_from_slice(b"FCPWHI02");
+        bytes[8..24].copy_from_slice(store_id);
+        bytes[24..56].copy_from_slice(&heads[0]);
+        bytes[56..88].copy_from_slice(&heads[1]);
+        let mut mac = blake3::Hasher::new_keyed(&signing_key);
+        mac.update(scope);
+        mac.update(&bytes[..88]);
+        bytes[88..].copy_from_slice(mac.finalize().as_bytes());
+        bytes
+    }
+
+    fn authenticate_identity(
+        bytes: &[u8],
+        master: &AeadKey,
+        key: &AeadKey,
+        scope: &[u8; 32],
+    ) -> WebhookReceiverResult<([u8; 16], Option<Heads>)> {
+        let invalid = || unavailable("store key, zone, namespace or identity does not match");
+        let mut store_id = [0; 16];
+        store_id.copy_from_slice(bytes.get(8..24).ok_or_else(invalid)?);
+        if bytes.len() == IDENTITY_BYTES {
+            let expected = identity_bytes(master, &store_id, scope);
+            if bool::from(expected.as_slice().ct_eq(bytes)) {
+                return Ok((store_id, None));
+            }
+        } else if bytes.len() == SEALED_IDENTITY_BYTES {
+            let mut heads = [[0; 32]; 2];
+            heads[0].copy_from_slice(&bytes[24..56]);
+            heads[1].copy_from_slice(&bytes[56..88]);
+            let expected = sealed_identity_bytes(key, &store_id, scope, heads);
+            if bool::from(expected.as_slice().ct_eq(bytes)) {
+                return Ok((store_id, Some(heads)));
+            }
+        }
+        Err(invalid())
     }
 
     fn read_key(path: &Path, owner: u32) -> WebhookReceiverResult<AeadKey> {
@@ -954,6 +1051,86 @@ mod native {
                 ),
                 Err(WebhookReceiverError::DuplicateEvent { .. })
             ));
+        }
+
+        #[test]
+        fn recovery_requires_every_acknowledged_delivery_even_at_an_exact_frame_boundary() {
+            let (_root, config) = fixture();
+            let mut store = WebhookStore::open_durable(&config, BASE).unwrap();
+            let endpoint = store.create_endpoint("/hooks/test".into(), SECRET.into(), vec![]).unwrap();
+            let path = config.directory.join(JOURNAL_NAME);
+            let marker = config.directory.join(IDENTITY_NAME);
+            let old_log = fs::read(&path).unwrap();
+            let old_marker = fs::read(&marker).unwrap();
+            store.record_authenticated_event(event(&endpoint.endpoint_id, "accepted"), [17; 32]).unwrap();
+            drop(store);
+            let full_log = fs::read(&path).unwrap();
+            fs::write(&path, &old_log).unwrap();
+            assert!(WebhookStore::open_durable(&reopen(&config), BASE).is_err());
+            assert_eq!(fs::read(&path).unwrap(), old_log);
+
+            // An interrupted commit may have synced its complete event but
+            // not published the new marker. Recovery may deliver it once.
+            fs::write(&path, full_log).unwrap();
+            fs::write(&marker, old_marker).unwrap();
+            let mut reopened = WebhookStore::open_durable(&reopen(&config), BASE).unwrap();
+            assert!(matches!(
+                reopened.record_authenticated_event(event(&endpoint.endpoint_id, "new-id"), [17; 32]),
+                Err(WebhookReceiverError::DuplicateEvent { .. })
+            ));
+            drop(reopened);
+            fs::write(&path, &old_log).unwrap();
+            assert!(WebhookStore::open_durable(&reopen(&config), BASE).is_err());
+        }
+
+        #[test]
+        fn interrupted_checkpoint_can_reopen_either_synced_representation() {
+            let (_root, config) = fixture();
+            let mut store = WebhookStore::new();
+            store.set_public_base_url(BASE).unwrap();
+            let mut journal = DurableJournal::open(&config, BASE, &mut store).unwrap();
+            let path = config.directory.join(JOURNAL_NAME);
+            let marker = config.directory.join(IDENTITY_NAME);
+            let previous = fs::read(&path).unwrap();
+            journal.checkpoint(&store).unwrap();
+            let next = fs::read(&path).unwrap();
+            let transition = fs::read(&marker).unwrap();
+            drop(journal);
+            assert_ne!(previous, next);
+            for version in [&previous, &next] {
+                fs::write(&path, version).unwrap();
+                fs::write(&marker, &transition).unwrap();
+                drop(WebhookStore::open_durable(&reopen(&config), BASE).unwrap());
+                assert_ne!(fs::read(&marker).unwrap(), transition);
+            }
+            fs::write(&path, previous).unwrap();
+            assert!(WebhookStore::open_durable(&reopen(&config), BASE).is_err());
+        }
+
+        #[test]
+        fn legacy_identity_upgrades_only_after_complete_authenticated_recovery() {
+            let (_root, config) = fixture();
+            drop(WebhookStore::open_durable(&config, BASE).unwrap());
+            let marker = config.directory.join(IDENTITY_NAME);
+            let sealed = fs::read(&marker).unwrap();
+            let store_id = sealed[8..24].try_into().unwrap();
+            let master = AeadKey::try_from_slice(&[81; 32]).unwrap();
+            let legacy = identity_bytes(&master, &store_id, &scope_digest(&config.zone, BASE));
+            fs::write(&marker, legacy).unwrap();
+
+            let path = config.directory.join(JOURNAL_NAME);
+            let valid = fs::read(&path).unwrap();
+            fs::write(&path, &valid[..valid.len() - 1]).unwrap();
+            assert!(WebhookStore::open_durable(&reopen(&config), BASE).is_err());
+            assert_eq!(fs::read(&marker).unwrap().as_slice(), legacy.as_slice());
+
+            fs::write(&path, valid).unwrap();
+            drop(WebhookStore::open_durable(&reopen(&config), BASE).unwrap());
+            assert_eq!(fs::read(&marker).unwrap(), sealed);
+            let mut invalid = sealed;
+            invalid[24] ^= 1;
+            fs::write(&marker, invalid).unwrap();
+            assert!(WebhookStore::open_durable(&reopen(&config), BASE).is_err());
         }
 
         #[test]
