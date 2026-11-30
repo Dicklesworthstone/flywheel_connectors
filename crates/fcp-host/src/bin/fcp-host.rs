@@ -50434,7 +50434,13 @@ while IFS= read -r request; do exit 2; done
             ..(*base).clone()
         });
         let app = event_page_test_app(state);
-        std::fs::create_dir(directory.path().join("events.json.tmp"))?;
+        // Publication owns a unique staging file, so an unrelated `.tmp`
+        // cannot obstruct it. Preserve the last snapshot and make the actual
+        // destination unreplaceable to exercise uncertain-persistence fencing.
+        let committed = std::fs::read(&path)?;
+        let preserved_path = directory.path().join("preserved-events.json");
+        std::fs::rename(&path, &preserved_path)?;
+        std::fs::create_dir(&path)?;
         let request = json!({ "event_ids": ["evt-1"] });
         let denied = send_json_request(
             app.clone(),
@@ -50450,10 +50456,7 @@ while IFS= read -r request; do exit 2; done
             ("Authorization", "Bearer topsecret"),
             (ADMIN_ZONE_HEADER, "z:owner"),
         ];
-        for expected_error in [
-            "could not create temporary admin state file",
-            "writes are fenced",
-        ] {
+        for expected_error in ["could not persist admin state file", "writes are fenced"] {
             let response = send_json_request(
                 app.clone(),
                 axum::http::Method::POST,
@@ -50468,6 +50471,7 @@ while IFS= read -r request; do exit 2; done
             assert!(body.contains(expected_error));
             assert!(!body.contains("acknowledged_count"));
         }
+        assert_eq!(std::fs::read(&preserved_path)?, committed);
 
         let response = send_json_request(
             app,
@@ -50484,7 +50488,7 @@ while IFS= read -r request; do exit 2; done
         assert_eq!(page.events[0].event_id, "evt-1");
         assert!(!page.events[0].acknowledged);
 
-        let reopened = HostAdminStateStore::with_state_path(path)?;
+        let reopened = HostAdminStateStore::with_state_path(preserved_path)?;
         let retained = reopened
             .query_events(&EventQueryRequest {
                 connector_id: None,

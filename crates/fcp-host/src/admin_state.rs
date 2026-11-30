@@ -7258,6 +7258,27 @@ fn persist_admin_state_snapshot(
         return Ok(());
     };
 
+    let payload =
+        serde_json::to_vec_pretty(snapshot).map_err(|err| LifecycleError::Persistence {
+            reason: format!(
+                "could not serialize admin state for '{}': {err}",
+                path.display()
+            ),
+        })?;
+    persist_admin_state_bytes(path, &payload).map_err(|err| LifecycleError::Persistence {
+        reason: format!(
+            "could not persist admin state file '{}': {err}",
+            path.display()
+        ),
+    })
+}
+
+/// Publish only a newly created private file, never a predictable staging path
+/// that may already name an unrelated inode. The temporary file stays in the
+/// destination directory so replacement is atomic on the same filesystem.
+/// A failure before replacement preserves the prior snapshot; a failure after
+/// replacement remains uncertain and the caller must keep its write fence.
+fn persist_admin_state_bytes(path: &Path, payload: &[u8]) -> std::io::Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -7267,12 +7288,7 @@ fn persist_admin_state_snapshot(
     #[cfg(unix)]
     {
         let mut directory = parent;
-        while !directory
-            .try_exists()
-            .map_err(|err| LifecycleError::Persistence {
-                reason: format!("could not inspect admin state directory: {err}"),
-            })?
-        {
+        while !directory.try_exists()? {
             new_directories.push(directory.to_path_buf());
             directory = directory
                 .parent()
@@ -7280,92 +7296,154 @@ fn persist_admin_state_snapshot(
                 .unwrap_or_else(|| Path::new("."));
         }
     }
-    std::fs::create_dir_all(parent).map_err(|err| LifecycleError::Persistence {
-        reason: format!(
-            "could not create admin state directory '{}': {err}",
-            parent.display()
-        ),
-    })?;
+    std::fs::create_dir_all(parent)?;
 
-    let payload =
-        serde_json::to_vec_pretty(snapshot).map_err(|err| LifecycleError::Persistence {
-            reason: format!(
-                "could not serialize admin state for '{}': {err}",
-                path.display()
-            ),
-        })?;
-    let temp_path = temporary_admin_state_path(path);
-    let write_result = (|| -> Result<(), LifecycleError> {
-        let mut file =
-            std::fs::File::create(&temp_path).map_err(|err| LifecycleError::Persistence {
-                reason: format!(
-                    "could not create temporary admin state file '{}': {err}",
-                    temp_path.display()
-                ),
-            })?;
-        file.write_all(&payload)
-            .and_then(|()| file.write_all(b"\n"))
-            .and_then(|()| file.sync_all())
-            .map_err(|err| LifecycleError::Persistence {
-                reason: format!(
-                    "could not write admin state file '{}': {err}",
-                    temp_path.display()
-                ),
-            })?;
-        replace_admin_state_file(&temp_path, path).map_err(|err| LifecycleError::Persistence {
-            reason: format!(
-                "could not replace admin state file '{}': {err}",
-                path.display()
-            ),
-        })?;
-        sync_admin_state_directory(parent)?;
-        #[cfg(unix)]
-        for directory in &new_directories {
-            let ancestor = directory
-                .parent()
-                .filter(|ancestor| !ancestor.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            sync_admin_state_directory(ancestor)?;
-        }
-        Ok(())
-    })();
-
-    if write_result.is_err() && temp_path.exists() {
-        let _ = std::fs::remove_file(&temp_path);
+    // tempfile uses exclusive creation, retries random-name collisions, and
+    // defaults to mode 0600 on Unix independently of a permissive process umask.
+    // Its owner cleans up only this attempt's staging file on failure. In
+    // particular, stale `<state>.tmp` files and aliases are never opened or
+    // removed, and an uncertain published snapshot is never rolled back.
+    let mut file = tempfile::Builder::new()
+        .prefix(".fcp-host-admin-state-")
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+    file.write_all(payload)?;
+    file.write_all(b"\n")?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|error| error.error)?;
+    sync_admin_state_directory(parent)?;
+    #[cfg(unix)]
+    for directory in &new_directories {
+        let ancestor = directory
+            .parent()
+            .filter(|ancestor| !ancestor.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        sync_admin_state_directory(ancestor)?;
     }
-
-    write_result
-}
-
-fn temporary_admin_state_path(path: &Path) -> PathBuf {
-    let mut temp = path.as_os_str().to_os_string();
-    temp.push(".tmp");
-    PathBuf::from(temp)
-}
-
-fn replace_admin_state_file(temp_path: &Path, path: &Path) -> std::io::Result<()> {
-    // std::fs::rename replaces an existing file on supported host platforms.
-    // Removing the destination first would lose the last committed snapshot if
-    // replacement fails or the process crashes between the two operations.
-    std::fs::rename(temp_path, path)
+    Ok(())
 }
 
 #[cfg(unix)]
-fn sync_admin_state_directory(directory: &Path) -> Result<(), LifecycleError> {
-    std::fs::File::open(directory)
-        .and_then(|file| file.sync_all())
-        .map_err(|err| LifecycleError::Persistence {
-            reason: format!(
-                "could not sync admin state directory '{}': {err}",
-                directory.display()
-            ),
-        })
+fn sync_admin_state_directory(directory: &Path) -> std::io::Result<()> {
+    std::fs::File::open(directory).and_then(|file| file.sync_all())
 }
 
 #[cfg(not(unix))]
-fn sync_admin_state_directory(_directory: &Path) -> Result<(), LifecycleError> {
+fn sync_admin_state_directory(_directory: &Path) -> std::io::Result<()> {
     // This platform does not advertise crash-durable invocation admission.
     Ok(())
+}
+
+#[cfg(test)]
+mod snapshot_publication_tests {
+    use super::persist_admin_state_bytes;
+
+    fn assert_no_staging_files(directory: &std::path::Path) {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            assert!(
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".fcp-host-admin-state-"),
+                "completed publication attempts must release their own staging files"
+            );
+        }
+    }
+
+    #[test]
+    fn snapshots_create_parent_directories_and_atomically_replace_contents() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("new/nested/state.json");
+        persist_admin_state_bytes(&path, br#"{"generation":1}"#).unwrap();
+        let mut prior = std::fs::File::open(&path).unwrap();
+        persist_admin_state_bytes(&path, br#"{"generation":2}"#).unwrap();
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"generation\":2}\n");
+        let mut previous = String::new();
+        std::io::Read::read_to_string(&mut prior, &mut previous).unwrap();
+        assert_eq!(previous, "{\"generation\":1}\n");
+        assert_no_staging_files(path.parent().unwrap());
+    }
+
+    #[test]
+    fn snapshots_preserve_stale_predictable_staging_files_and_directories() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.json");
+        let stale = directory.path().join("state.json.tmp");
+        std::fs::write(&stale, b"retained interrupted attempt").unwrap();
+        persist_admin_state_bytes(&path, br#"{"generation":1}"#).unwrap();
+        assert_eq!(std::fs::read(&stale).unwrap(), b"retained interrupted attempt");
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"generation\":1}\n");
+
+        let other = directory.path().join("other.json");
+        let obstruction = directory.path().join("other.json.tmp");
+        std::fs::create_dir(&obstruction).unwrap();
+        persist_admin_state_bytes(&other, br#"{"generation":2}"#).unwrap();
+        assert!(obstruction.is_dir());
+        assert_eq!(std::fs::read(&other).unwrap(), b"{\"generation\":2}\n");
+        assert_no_staging_files(directory.path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshots_never_follow_predictable_temporary_symlinks_or_hardlinks() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("unrelated-state");
+        std::fs::write(&target, b"must remain intact").unwrap();
+        let symlink_path = directory.path().join("symlink.json.tmp");
+        symlink(&target, &symlink_path).unwrap();
+        let hardlink_path = directory.path().join("hardlink.json.tmp");
+        std::fs::hard_link(&target, &hardlink_path).unwrap();
+        let inode = std::fs::metadata(&target).unwrap().ino();
+
+        for name in ["symlink.json", "hardlink.json"] {
+            let path = directory.path().join(name);
+            persist_admin_state_bytes(&path, br#"{"committed":true}"#).unwrap();
+            let metadata = std::fs::symlink_metadata(&path).unwrap();
+            assert!(metadata.file_type().is_file());
+            assert_ne!(metadata.ino(), inode);
+            assert_eq!(std::fs::read(&path).unwrap(), b"{\"committed\":true}\n");
+            assert_eq!(std::fs::read(&target).unwrap(), b"must remain intact");
+        }
+        assert_eq!(std::fs::read_link(&symlink_path).unwrap(), target);
+        assert_eq!(std::fs::metadata(&hardlink_path).unwrap().ino(), inode);
+        assert_no_staging_files(directory.path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshots_use_private_permissions_for_new_and_replaced_files() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.json");
+        persist_admin_state_bytes(&path, br#"{"generation":1}"#).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o077, 0);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        persist_admin_state_bytes(&path, br#"{"generation":2}"#).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o077, 0);
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"generation\":2}\n");
+    }
+
+    #[test]
+    fn failed_snapshot_replacement_preserves_destination_and_unrelated_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.json");
+        std::fs::create_dir(&path).unwrap();
+        let retained = path.join("retained");
+        std::fs::write(&retained, b"previous authority").unwrap();
+        let stale = directory.path().join("state.json.tmp");
+        std::fs::write(&stale, b"unrelated interrupted attempt").unwrap();
+
+        persist_admin_state_bytes(&path, br#"{"generation":2}"#).unwrap_err();
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read(&retained).unwrap(), b"previous authority");
+        assert_eq!(std::fs::read(&stale).unwrap(), b"unrelated interrupted attempt");
+        assert_no_staging_files(directory.path());
+    }
 }
 
 fn config_payload_digest(payload: &Value) -> Result<String, LifecycleError> {
@@ -11619,7 +11697,7 @@ mod tests {
     async fn acknowledge_events_persistence_failure_never_reports_success_or_lifts_fence() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("events.json");
-        let store = HostAdminStateStore::with_state_path(path.clone()).unwrap();
+        let mut store = HostAdminStateStore::with_state_path(path.clone()).unwrap();
         store
             .emit_event(
                 HostEventKind::HealthCheck,
@@ -11629,8 +11707,9 @@ mod tests {
             )
             .await;
         let committed = std::fs::read(&path).unwrap();
-        let blocked_temp_path = temporary_admin_state_path(&path);
-        std::fs::create_dir(&blocked_temp_path).unwrap();
+        let blocked_parent = directory.path().join("not-a-directory");
+        std::fs::write(&blocked_parent, b"preserved obstruction").unwrap();
+        store.state_path = Some(blocked_parent.join("events.json"));
         let request = EventAcknowledgeRequest {
             event_ids: vec!["evt-1".to_owned()],
         };
@@ -11642,26 +11721,26 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("could not create temporary admin state file")
+                .contains("could not persist admin state file")
         );
         let page = store.query_events_page(&event_page_request(10, None)).await;
         assert_eq!(page.events.len(), 1);
         assert!(!page.events[0].acknowledged);
         assert_eq!(std::fs::read(&path).unwrap(), committed);
 
-        // Remove the obstruction by preserving it under another name. A
-        // writable path does not make this store's uncertain state reusable.
-        std::fs::rename(
-            &blocked_temp_path,
-            directory.path().join("preserved-obstruction"),
-        )
-        .unwrap();
+        // Restoring a writable destination does not make an uncertain store
+        // reusable. Keep the unrelated obstruction intact throughout recovery.
+        store.state_path = Some(path.clone());
         let retry = store
             .acknowledge_events(&request)
             .await
             .expect_err("an uncertain store must remain fenced");
         assert!(retry.to_string().contains("writes are fenced"));
         assert_eq!(std::fs::read(&path).unwrap(), committed);
+        assert_eq!(
+            std::fs::read(&blocked_parent).unwrap(),
+            b"preserved obstruction"
+        );
         drop(store);
 
         let reopened = HostAdminStateStore::with_state_path(path.clone()).unwrap();
