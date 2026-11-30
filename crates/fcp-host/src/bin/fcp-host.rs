@@ -3804,9 +3804,15 @@ struct HostRateLimitBucketKey([u8; 32]);
 impl HostRateLimitBucketKey {
     fn new(request: &InvokeRequest, principal: &str, pool: &RateLimitPool) -> Self {
         let mut hasher = blake3::Hasher::new_derive_key("fcp.host.invoke-rate-limit-bucket.v1");
+        // Global is the connector's shared provider pool on this executor.
+        // Instance and credential pools retain their zone isolation.
+        let zone = match pool.scope {
+            RateLimitScope::Global => "",
+            RateLimitScope::Instance | RateLimitScope::Credential => request.zone_id.as_str(),
+        };
         for field in [
             request.connector_id.as_str(),
-            request.zone_id.as_str(),
+            zone,
             pool.id.as_str(),
             rate_limit_scope_label(pool.scope),
         ] {
@@ -22017,6 +22023,37 @@ deny_ptrace = true
             HostRateLimitBucketKey::new(&request, "bc", &left),
             HostRateLimitBucketKey::new(&request, "c", &right)
         );
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn global_pool_debt_follows_the_connector_across_zones_and_principals() {
+        let registry = SubprocessRegistry::from_configs(Vec::new(), None)
+            .await
+            .unwrap();
+        let mut pool = host_rate_limit_test_pool();
+        pool.scope = RateLimitScope::Global;
+        let mut request = operation_network_request("op.a");
+        registry
+            .enforce_declared_rate_limit_pool(&request, "alice", &pool, RateLimitMode::Consume)
+            .await
+            .unwrap();
+
+        request.zone_id = ZoneId::private();
+        request.operation = OperationId::from_static("op.b");
+        for mode in [RateLimitMode::Inspect, RateLimitMode::Consume] {
+            let error = registry
+                .enforce_declared_rate_limit_pool(&request, "bob", &pool, mode)
+                .await
+                .expect_err("another zone must observe the spent global token");
+            assert!(matches!(error, HostError::PreflightFailed(_)));
+        }
+
+        request.connector_id = ConnectorId::from_static("fcp.test:other:1.0.0");
+        registry
+            .enforce_declared_rate_limit_pool(&request, "bob", &pool, RateLimitMode::Consume)
+            .await
+            .expect("a pool name is local to its declaring connector");
+        assert_eq!(registry.rate_limiters.buckets.len(), 2);
     }
 
     #[fcp_async_core::runtime::test]
