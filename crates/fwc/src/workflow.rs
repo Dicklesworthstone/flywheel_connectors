@@ -1136,6 +1136,20 @@ impl TaskLease<'_> {
     /// mutations and new executions remain blocked until this exact attempt is
     /// finalized while the exclusive lease is held.
     pub fn begin_execution(&self, trigger: &str, mode: &str) -> Result<TaskExecutionTicket> {
+        self.begin_execution_with_context(trigger, mode, None)
+    }
+
+    /// Save the input/host contract and the first fence in the same atomic
+    /// write. A crash before the first primitive still has a resumable identity.
+    pub fn begin_execution_with_context(
+        &self,
+        trigger: &str,
+        mode: &str,
+        binding: Option<&TaskResumeBinding>,
+    ) -> Result<TaskExecutionTicket> {
+        if let Some(binding) = binding {
+            binding.validate()?;
+        }
         let mut task = self
             .load()?
             .context("workflow capsule disappeared before execution")?;
@@ -1170,7 +1184,7 @@ impl TaskLease<'_> {
             revision: task.revision,
             state: TaskExecutionState::Pending,
             resume_generation: 0,
-            resume_binding: None,
+            resume_binding: binding.cloned(),
             journal: Some(TaskExecutionJournal {
                 steps: task
                     .compiled
@@ -1277,8 +1291,9 @@ impl TaskLease<'_> {
             .take_while(|step| step.is_complete())
             .count();
         ensure!(
-            prefix_len > 0 && prefix_len < journal.steps.len(),
-            "workflow resume requires a completed prefix and unstarted remaining work"
+            prefix_len < journal.steps.len()
+                && (prefix_len > 0 || fence.state == TaskExecutionState::Pending),
+            "workflow resume requires unstarted remaining work and a pending or proven prefix"
         );
         ensure!(
             journal.steps[prefix_len..].iter().all(|step| {
@@ -3108,6 +3123,34 @@ mod tests {
             "z:work".to_owned(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn task_resume_after_initial_fence_never_replays_a_started_first_step() {
+        let store = store();
+        let task = ready_task(&store);
+        let binding = resume_binding(&task);
+        let lease = store.lock_task(&task.id).unwrap();
+        let original = lease
+            .begin_execution_with_context("run", "approve", Some(&binding))
+            .unwrap();
+        drop(lease);
+
+        let lease = store.lock_task(&task.id).unwrap();
+        let mut changed = binding.clone();
+        changed.host = "https://other.example.test".to_owned();
+        assert!(lease.resume_execution(&changed).is_err());
+        assert!(lease.begin_execution("run", "approve").is_err());
+        let resumed = lease.resume_execution(&binding).unwrap();
+        assert_eq!(resumed.attempt_id(), original.attempt_id());
+        assert!(resumed.completed_prefix().is_empty());
+        let first = task.compiled.steps[0].ordinal;
+        assert!(lease.record_step_started(&original, first).is_err());
+        lease.record_step_started(&resumed, first).unwrap();
+        drop(lease);
+
+        let lease = store.lock_task(&task.id).unwrap();
+        assert!(lease.resume_execution(&binding).is_err());
     }
 
     #[test]

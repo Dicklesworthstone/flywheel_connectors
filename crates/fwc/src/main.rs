@@ -1335,7 +1335,7 @@ enum TaskCommand {
     /// Execute the workflow capsule according to its current approvals and bindings.
     Run(TaskExecutionArgs),
 
-    /// Continue an unchanged approved task after its completed prefix, without replaying steps.
+    /// Continue an unchanged approved task from its first unstarted step.
     Resume(TaskExecutionArgs),
 
     /// Reconcile retained host completion evidence without invoking or replaying a step.
@@ -37130,19 +37130,8 @@ fn task_advance_dispatch(
     }
 
     let approve = !task.has_side_effects();
-    let bindings = workflow::effective_bindings(&task);
-    let ticket = lease.begin_execution("advance", if approve { "approve" } else { "simulate" })?;
-    let pending_task = lease
-        .load()?
-        .context("workflow capsule disappeared before dispatch")?;
-    let execution = materialize_compiled_steps(
-        &task.compiled,
-        approve,
-        Some(&bindings),
-        explicit_host,
-        Some(&args.auth),
-        Some((&lease, &ticket)),
-    );
+    let (ticket, pending_task, execution) =
+        begin_and_materialize_task(&lease, &task, "advance", approve, explicit_host, &args.auth)?;
     let task = match task_receipt_or_failure(
         lease.finish_execution(&ticket, execution.payload.clone()),
         &pending_task,
@@ -37230,20 +37219,9 @@ fn task_run_dispatch(
         ));
     }
 
-    let bindings = workflow::effective_bindings(&task);
     let approve = task.approval.workflow || !task.has_side_effects();
-    let ticket = lease.begin_execution("run", if approve { "approve" } else { "simulate" })?;
-    let pending_task = lease
-        .load()?
-        .context("workflow capsule disappeared before dispatch")?;
-    let execution = materialize_compiled_steps(
-        &task.compiled,
-        approve,
-        Some(&bindings),
-        explicit_host,
-        Some(&args.auth),
-        Some((&lease, &ticket)),
-    );
+    let (ticket, pending_task, execution) =
+        begin_and_materialize_task(&lease, &task, "run", approve, explicit_host, &args.auth)?;
     let task = match task_receipt_or_failure(
         lease.finish_execution(&ticket, execution.payload.clone()),
         &pending_task,
@@ -37275,6 +37253,48 @@ fn task_run_dispatch(
         payload,
         exit_code: execution.exit_code,
     })
+}
+
+/// Snapshot mutable inputs once. Once the initial fence is durable, recovery
+/// has the same plan and destination binding as the original executor.
+fn begin_and_materialize_task(
+    lease: &workflow::TaskLease<'_>,
+    task: &workflow::WorkflowTask,
+    trigger: &str,
+    approve: bool,
+    explicit_host: Option<&str>,
+    auth: &LiveAuthArgs,
+) -> Result<(
+    workflow::TaskExecutionTicket,
+    workflow::WorkflowTask,
+    DispatchOutcome,
+)> {
+    let bindings = workflow::effective_bindings(task);
+    let prepared = prepare_compiled_input(&task.compiled, Some(&bindings), explicit_host, true);
+    let ticket = lease.begin_execution_with_context(
+        trigger,
+        if approve { "approve" } else { "simulate" },
+        prepared
+            .as_ref()
+            .ok()
+            .and_then(|input| input.task_binding.as_ref()),
+    )?;
+    let pending = lease
+        .load()?
+        .context("workflow capsule disappeared before dispatch")?;
+    let execution = match prepared {
+        Ok(input) => materialize_prepared_compiled_steps(
+            &task.compiled,
+            approve,
+            Some(&bindings),
+            explicit_host,
+            Some(auth),
+            Some((lease, &ticket)),
+            input,
+        ),
+        Err(error) => compiled_workflow_input_error("workflow", error),
+    };
+    Ok((ticket, pending, execution))
 }
 
 fn task_resume_dispatch(
@@ -37354,7 +37374,7 @@ fn task_resume_dispatch(
         "command": "task",
         "subcommand": "resume",
         "message": if execution.exit_code.is_success() {
-            "Continued the unchanged task after its completed prefix. Previously completed primitives were not dispatched again."
+            "Continued the unchanged task from its first unstarted primitive."
         } else {
             "Task continuation stopped. Original evidence and newly dispatched work remain in the same fenced attempt."
         },
@@ -37380,7 +37400,7 @@ fn task_resume_refusal(task: &workflow::WorkflowTask) -> DispatchOutcome {
             "automatic_retry_allowed": false,
             "error": {
                 "type": "task-resume-refused",
-                "message": "Continuation requires the original approved plan, unchanged payload, host and zone, a confirmed completed prefix, and entirely unstarted remaining steps. Legacy, completed, failed or unresolved attempts remain fenced.",
+                "message": "Continuation requires the original approved plan, unchanged payload, host and zone, confirmed completion for every started step, and entirely unstarted remaining steps. Legacy, completed, failed or unresolved attempts remain fenced.",
                 "recoverable": false,
             },
             "next_actions": [
