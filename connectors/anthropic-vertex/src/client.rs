@@ -14,7 +14,7 @@ use tracing::debug;
 use crate::error::{VertexError, VertexResult, extract_retry_after, vertex_error_from_status};
 use crate::types::{
     PreparedVertexRequest, VertexStreamResponse, default_base_url_for_location, model_catalog,
-    parse_sse_events, prepare_vertex_request, validate_path_component, vertex_messages_path,
+    decode_prediction_stream, prepare_vertex_request, validate_path_component, vertex_messages_path,
 };
 
 // Both Vertex prediction operations have this manifest network cap.
@@ -138,10 +138,8 @@ impl AnthropicVertexClient {
         input: &Value,
     ) -> VertexResult<VertexStreamResponse> {
         let prepared = prepare_vertex_request(input, true)?;
-        self.post_prediction(ctx, prepared, true, |bytes| {
-            Ok(parse_sse_events(&String::from_utf8_lossy(bytes)))
-        })
-        .await
+        self.post_prediction(ctx, prepared, true, decode_prediction_stream)
+            .await
     }
 
     fn endpoint_url(&self, model: &str, stream: bool) -> VertexResult<String> {

@@ -403,37 +403,41 @@ pub struct VertexStreamResponse {
     pub total_payload_bytes: usize,
 }
 
-pub fn parse_sse_events(input: &str) -> VertexStreamResponse {
-    let mut events = Vec::new();
+/// Yield SSE data blocks in wire order. The raw decoding utility can flush
+/// an unfinished final block. Live prediction completion requires the blank
+/// line that actually dispatches the event.
+fn sse_data_blocks(
+    input: &str,
+    flush_eof: bool,
+) -> impl Iterator<Item = (Option<String>, String)> + '_ {
+    let mut rest = input.strip_prefix('\u{feff}').unwrap_or(input);
     let mut event_type = None;
     let mut data = String::new();
     let mut has_data = false;
-    // Each CR ends a line. Consume a following LF as part of that same
-    // delimiter, and split any remaining LF-only lines within each block.
-    let input = input.strip_prefix('\u{feff}').unwrap_or(input);
-    let lines = input.split('\r').enumerate().flat_map(|(index, block)| {
-        let block = if index == 0 {
-            block
+    std::iter::from_fn(move || loop {
+        let line = if let Some(end) = rest.find(['\r', '\n']) {
+            let line = &rest[..end];
+            let suffix = &rest[end..];
+            rest = if let Some(next) = suffix.strip_prefix("\r\n") {
+                next
+            } else {
+                &suffix[1..]
+            };
+            line
+        } else if flush_eof && !rest.is_empty() {
+            std::mem::take(&mut rest)
+        } else if flush_eof && has_data {
+            ""
         } else {
-            block.strip_prefix('\n').unwrap_or(block)
+            return None;
         };
-        block.split('\n')
-    });
-    // Preserve the connector's acceptance of a final unterminated event.
-    for line in lines.chain(std::iter::once("")) {
+
         if line.is_empty() {
-            if has_data && data != "[DONE]" {
-                let payload_utf8 = std::mem::take(&mut data);
-                events.push(VertexStreamEvent {
-                    event_type: event_type.take(),
-                    payload_bytes: payload_utf8.len(),
-                    payload_json: serde_json::from_str(&payload_utf8).ok(),
-                    payload_utf8,
-                });
+            let name = event_type.take();
+            if has_data {
+                has_data = false;
+                return Some((name, std::mem::take(&mut data)));
             }
-            data.clear();
-            event_type = None;
-            has_data = false;
             continue;
         }
         let (field, value) = line.split_once(':').unwrap_or((line, ""));
@@ -449,14 +453,105 @@ pub fn parse_sse_events(input: &str) -> VertexStreamResponse {
             }
             _ => {}
         }
+    })
+}
+
+impl VertexStreamEvent {
+    fn from_data(event_type: Option<String>, payload_utf8: String) -> Self {
+        Self {
+            event_type,
+            payload_bytes: payload_utf8.len(),
+            payload_json: serde_json::from_str(&payload_utf8).ok(),
+            payload_utf8,
+        }
     }
-    let total_payload_bytes = events.iter().map(|event| event.payload_bytes).sum();
-    let event_count = events.len();
-    VertexStreamResponse {
-        events,
-        event_count,
-        total_payload_bytes,
+}
+
+impl VertexStreamResponse {
+    fn from_events(events: Vec<VertexStreamEvent>) -> Self {
+        Self {
+            event_count: events.len(),
+            total_payload_bytes: events.iter().map(|event| event.payload_bytes).sum(),
+            events,
+        }
     }
+}
+
+pub fn parse_sse_events(input: &str) -> VertexStreamResponse {
+    let events = sse_data_blocks(input, true)
+        .filter(|(_, data)| data != "[DONE]")
+        .map(|(name, data)| VertexStreamEvent::from_data(name, data))
+        .collect();
+    VertexStreamResponse::from_events(events)
+}
+
+/// Decode one billed prediction. A clean HTTP EOF alone does not prove that
+/// the model completed, and an in-band error can arrive under HTTP 200.
+pub(crate) fn decode_prediction_stream(bytes: &[u8]) -> VertexResult<VertexStreamResponse> {
+    let input = std::str::from_utf8(bytes)
+        .map_err(|_| VertexError::ResponseBody("prediction stream contains invalid UTF-8"))?;
+    let mut events = Vec::new();
+    let mut started = false;
+    for (name, data) in sse_data_blocks(input, false) {
+        if name.as_deref() == Some("error") {
+            return Err(VertexError::ResponseBody(
+                "provider reported a streaming prediction error",
+            ));
+        }
+        if data == "[DONE]" && name.as_deref().is_none_or(|name| name == "message") {
+            if started {
+                return Ok(VertexStreamResponse::from_events(events));
+            }
+            break;
+        }
+        // Bound record overhead independently of the transport byte limit,
+        // following the shared chat stream collector's 65,536 chunk limit.
+        if events.len() >= 65_536 {
+            return Err(VertexError::ResponseBody(
+                "prediction stream event limit exceeded",
+            ));
+        }
+        let event = VertexStreamEvent::from_data(name, data);
+        let kind = event
+            .payload_json
+            .as_ref()
+            .and_then(|payload| payload.get("type"))
+            .and_then(Value::as_str)
+            .ok_or(VertexError::ResponseBody("invalid streaming prediction event"))?;
+        if kind == "error" {
+            return Err(VertexError::ResponseBody(
+                "provider reported a streaming prediction error",
+            ));
+        }
+        if event
+            .event_type
+            .as_deref()
+            .is_some_and(|name| name != kind)
+        {
+            return Err(VertexError::ResponseBody(
+                "streaming prediction event type mismatch",
+            ));
+        }
+        if kind == "message_start" {
+            if started {
+                return Err(VertexError::ResponseBody(
+                    "duplicate streaming prediction start",
+                ));
+            }
+            started = true;
+        }
+        let complete = kind == "message_stop";
+        events.push(event);
+        if complete {
+            if started {
+                return Ok(VertexStreamResponse::from_events(events));
+            }
+            break;
+        }
+    }
+    Err(VertexError::ResponseBody(
+        "prediction stream incomplete; provider outcome may be unknown",
+    ))
 }
 
 pub fn auth_policy_report() -> Value {

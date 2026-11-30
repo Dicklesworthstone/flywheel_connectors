@@ -744,3 +744,44 @@ async fn provider_retry_floors_survive_repeated_fields_without_resubmitting() {
         assert_eq!(server.join().len(), 1);
     }
 }
+
+#[fcp_async_core::test]
+async fn live_prediction_streams_require_dispatched_completion_and_propagate_provider_errors() {
+    const START: &str = "event: message_start\ndata: {\"type\":\"message_start\"}\n\n";
+    let key = Ed25519SigningKey::generate();
+    for (suffix, expected_error) in [
+        ("", Some("incomplete")),
+        ("data: [DONE]\n", Some("incomplete")),
+        ("event: error\ndata: {\"secret\":\"private-provider-detail\"}\n\n", Some("provider reported")),
+        ("data: {\"type\":\"error\"}\n\ndata: [DONE]\n\n", Some("provider reported")),
+        ("event: message_stop\ndata: {\"type\":\"ping\"}\n\n", Some("mismatch")),
+        ("event: message_stop\ndata: invalid JSON\n\n", Some("invalid streaming")),
+        ("event: message_stop\r\ndata: {\"type\":\"message_stop\"}\r\n\r\n", None),
+        ("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\ndata: ignored suffix\n\n", None),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let provider = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            drop(read_http_message(&mut stream));
+            let body = format!("{START}{suffix}");
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let mut connector = AnthropicVertexConnector::new();
+        setup_connector(&mut connector, &key, &url, 2).await;
+        let result = invoke(&connector, &key, OP_MESSAGES_STREAM, json!({
+            "model": "sonnet-4.6",
+            "messages": [{"role": "user", "content": "local prompt"}],
+            "max_tokens": 8
+        })).await;
+        if let Some(reason) = expected_error {
+            assert!(matches!(result, Err(FcpError::External { retryable: false, message, .. })
+                if message.contains(reason) && !message.contains("private-provider-detail")));
+        } else {
+            let value = result.expect("a dispatched message_stop completes the prediction");
+            assert_eq!(value["event_count"], 2);
+            assert_eq!(value["events"][1]["event_type"], "message_stop");
+        }
+        provider.join().expect("provider completed");
+    }
+}
