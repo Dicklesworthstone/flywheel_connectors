@@ -65,6 +65,7 @@ mod native {
     const JOURNAL_NAME: &str = "state.journal";
     const IDENTITY_NAME: &str = "identity.bin";
     const LOCK_NAME: &str = "writer.lock";
+    const INTERRUPTED_APPEND_NAME: &str = "last-interrupted-append.bin";
     const IDENTITY_MAGIC: &[u8; 8] = b"FCPWHI01";
     const JOURNAL_MAGIC: &[u8; 8] = b"FCPWHJ01";
     const IDENTITY_BYTES: usize = 8 + 16 + 32;
@@ -446,19 +447,18 @@ mod native {
             let mut committed_prefix = required_heads.is_none();
             while frames.bytes < length {
                 if length - frames.bytes < 4 {
-                    return Err(unavailable("journal has an incomplete final frame"));
+                    break;
                 }
                 let mut prefix = [0; 4];
                 self.file
                     .read_exact(&mut prefix)
                     .map_err(|_| unavailable("journal frame length is unavailable"))?;
                 let frame_length = u32::from_be_bytes(prefix) as usize;
-                if !(NONCE_BYTES + TAG_BYTES..=MAX_FRAME_BYTES).contains(&frame_length)
-                    || frame_length as u64 > length - frames.bytes - 4
-                {
-                    return Err(unavailable(
-                        "journal frame is incomplete or exceeds its bound",
-                    ));
+                if !(NONCE_BYTES + TAG_BYTES..=MAX_FRAME_BYTES).contains(&frame_length) {
+                    return Err(unavailable("journal frame length exceeds its format bounds"));
+                }
+                if frame_length as u64 > length - frames.bytes - 4 {
+                    break;
                 }
                 let mut frame = vec![0; frame_length];
                 self.file
@@ -506,13 +506,62 @@ mod native {
             let store = recovered.finish().map_err(|_| {
                 unavailable("journal cannot recover a complete valid receiver state")
             })?;
+            if frames.bytes < length {
+                // Only a single torn append immediately following the sealed
+                // state is provably unacknowledged. Legacy markers, missing
+                // committed bytes and malformed complete frames must fail closed.
+                if !required_heads.is_some_and(|heads| heads.contains(&frames.previous_digest)) {
+                    return Err(unavailable("journal has an unproven incomplete tail"));
+                }
+                self.preserve_interrupted_append(&frames, length)?;
+            }
             self.frames = frames;
             self.checkpoint_bytes = checkpoint_bytes;
             self.mutations = mutations;
             Ok(store)
         }
 
+        fn preserve_interrupted_append(
+            &mut self,
+            frames: &FrameState,
+            length: u64,
+        ) -> WebhookReceiverResult<()> {
+            self.check_identity_at(length)?;
+            let mut evidence = tempfile::NamedTempFile::new_in(&self.directory)
+                .map_err(|_| unavailable("cannot stage interrupted append evidence"))?;
+            self.file.seek(SeekFrom::Start(frames.bytes))
+                .map_err(|_| unavailable("cannot locate the interrupted append"))?;
+            evidence.write_all(b"FCPWHT01")
+                .and_then(|()| evidence.write_all(&frames.header))
+                .and_then(|()| evidence.write_all(&frames.bytes.to_be_bytes()))
+                .map_err(|_| unavailable("cannot write interrupted append metadata"))?;
+            let tail_bytes = length - frames.bytes;
+            let copied = std::io::copy(&mut (&self.file).take(tail_bytes), &mut evidence)
+                .map_err(|_| unavailable("cannot preserve the interrupted append"))?;
+            if copied != tail_bytes {
+                return Err(unavailable("interrupted append changed during recovery"));
+            }
+            evidence.as_file().sync_all()
+                .map_err(|_| unavailable("cannot synchronize interrupted append evidence"))?;
+            verify_named_file(evidence.as_file(), evidence.path(), self.owner)?;
+            self.check_identity_at(length)?;
+            let evidence_path = self.directory.join(INTERRUPTED_APPEND_NAME);
+            let evidence = evidence.persist(&evidence_path)
+                .map_err(|_| unavailable("cannot publish interrupted append evidence"))?;
+            self.directory_file.sync_all()
+                .map_err(|_| unavailable("cannot synchronize interrupted append directory"))?;
+            verify_named_file(&evidence, &evidence_path, self.owner)?;
+            self.check_identity_at(length)?;
+            self.file.set_len(frames.bytes)
+                .and_then(|()| self.file.sync_all())
+                .map_err(|_| unavailable("cannot durably remove the unacknowledged partial append"))
+        }
+
         fn check_identity(&self) -> WebhookReceiverResult<()> {
+            self.check_identity_at(self.frames.bytes)
+        }
+
+        fn check_identity_at(&self, expected_length: u64) -> WebhookReceiverResult<()> {
             recheck_directories(&self.ancestors)?;
             verify_named_file(
                 &self.writer_lock,
@@ -540,7 +589,7 @@ mod native {
                 .metadata()
                 .map_err(|_| unavailable("journal metadata is unavailable"))?
                 .len()
-                != self.frames.bytes
+                != expected_length
             {
                 return Err(unavailable(
                     "journal length changed outside the owned writer",
@@ -1179,7 +1228,7 @@ mod native {
         }
 
         #[test]
-        fn durable_journal_corrupt_and_partial_frames_fail_without_repair() {
+        fn durable_journal_corrupt_or_truncated_committed_frames_fail_without_repair() {
             let (_root, config) = fixture();
             let mut store = WebhookStore::open_durable(&config, BASE).unwrap();
             store
@@ -1192,11 +1241,9 @@ mod native {
             *tampered.last_mut().unwrap() ^= 1;
             let mut truncated = original.clone();
             truncated.pop();
-            let mut partial_length = original.clone();
-            partial_length.extend_from_slice(&[0, 0, 0]);
             let mut oversized = original.clone();
             oversized[HEADER_BYTES..HEADER_BYTES + 4].copy_from_slice(&u32::MAX.to_be_bytes());
-            for bad in [tampered, truncated, partial_length, oversized] {
+            for bad in [tampered, truncated, oversized] {
                 fs::write(&path, &bad).unwrap();
                 assert!(WebhookStore::open_durable(&reopen(&config), BASE).is_err());
                 assert_eq!(
@@ -1207,6 +1254,42 @@ mod native {
             }
             fs::write(&path, &original).unwrap();
             assert!(WebhookStore::open_durable(&reopen(&config), BASE).is_ok());
+        }
+
+        #[test]
+        fn torn_unacknowledged_append_reopens_without_losing_accepted_deliveries() {
+            let (_root, config) = fixture();
+            let mut store = WebhookStore::open_durable(&config, BASE).unwrap();
+            let endpoint = store
+                .create_endpoint("/hooks/test".into(), SECRET.into(), vec![])
+                .unwrap();
+            store
+                .record_authenticated_event(event(&endpoint.endpoint_id, "original"), [19; 32])
+                .unwrap();
+            drop(store);
+            let path = config.directory.join(JOURNAL_NAME);
+            let original = fs::read(&path).unwrap();
+            for suffix in [&[0_u8, 0][..], &[0, 0, 0, 100, 8, 12][..]] {
+                let mut torn = original.clone();
+                torn.extend_from_slice(suffix);
+                fs::write(&path, torn).unwrap();
+                let mut reopened = WebhookStore::open_durable(&reopen(&config), BASE).unwrap();
+                assert_eq!(fs::read(&path).unwrap(), original);
+                let evidence = fs::read(config.directory.join(INTERRUPTED_APPEND_NAME)).unwrap();
+                assert_eq!(&evidence[..8], b"FCPWHT01");
+                assert_eq!(&evidence[8..8 + HEADER_BYTES], &original[..HEADER_BYTES]);
+                assert_eq!(&evidence[8 + HEADER_BYTES..16 + HEADER_BYTES], &(original.len() as u64).to_be_bytes());
+                assert_eq!(&evidence[16 + HEADER_BYTES..], suffix);
+                assert!(matches!(
+                    reopened.record_authenticated_event(event(&endpoint.endpoint_id, "retry"), [19; 32]),
+                    Err(WebhookReceiverError::DuplicateEvent { .. })
+                ));
+            }
+            let mut reopened = WebhookStore::open_durable(&reopen(&config), BASE).unwrap();
+            reopened.record_authenticated_event(event(&endpoint.endpoint_id, "next"), [20; 32]).unwrap();
+            drop(reopened);
+            let recovered = WebhookStore::open_durable(&reopen(&config), BASE).unwrap();
+            assert_eq!(recovered.replay_event_count(), 2);
         }
 
         #[test]
