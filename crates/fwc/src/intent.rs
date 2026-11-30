@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use crate::catalog::{CommandTruthSource, classify_command};
 use crate::readiness::{CommandAvailability, DiscoveryCatalog, normalize_operation_selector};
 
+pub(crate) const CONFIG_SET_INPUT_REQUIRED: &str =
+    "Extract the specific config key path and concrete value or secret reference before real execution.";
 const EXECUTION_NOTICE: &str = "The plan compiler emits concrete `fwc` primitives. A step only succeeds if that primitive is actually implemented and the live host or local state it needs is configured; `fwc` does not fabricate success.";
 const WORKFLOW_TRUTH_COMPILER_SOURCE: &str = "local-intent-compiler";
 
@@ -1137,6 +1139,8 @@ fn build_config_plan(
     let purpose = if action.verb == "get" {
         "Read the current config state to confirm what is already set.".to_owned()
     } else {
+        // Bound keys and values are positional data, including values such as "--host".
+        mutation_argv.push("--".to_owned());
         mutation_argv.push("<key>".to_owned());
         mutation_argv.push(payload_literal.map_or_else(|| "<value>".to_owned(), str::to_owned));
         mutation_notes.push(
@@ -1184,10 +1188,7 @@ fn build_config_plan(
     ));
 
     if action.verb != "get" {
-        plan.missing_information.push(
-            "Extract the specific config key path and concrete value or secret reference before real execution."
-                .to_owned(),
-        );
+        plan.missing_information.push(CONFIG_SET_INPUT_REQUIRED.to_owned());
     }
 
     if zone.is_some() {
@@ -2296,7 +2297,7 @@ fn lookup_literal(literals: &ParsedLiterals, action: &ActionSignals) -> Option<S
     None
 }
 
-fn compiled_workflow_truth(
+pub(crate) fn compiled_workflow_truth(
     status: &str,
     steps: &[CompiledStep],
     missing_information: &[String],
@@ -3830,6 +3831,29 @@ mod tests {
         let plan = compile(&request("set credentials for the github connector"));
         assert_eq!(plan.template, "config");
         assert!(plan.steps.iter().any(|s| s.command_line.contains("config")));
+    }
+
+    #[test]
+    fn compiled_config_values_are_passed_to_the_cli_as_literal_positionals() {
+        let plan = compile(&request_with_connector("configure the webhook for github", "github"));
+        let step = plan.steps.iter().find(|step| step.side_effecting).unwrap();
+        for literal in ["--host", "-1", "two words"] {
+            let bindings = BTreeMap::from([
+                ("key".to_owned(), "setting".to_owned()),
+                ("value".to_owned(), literal.to_owned()),
+            ]);
+            let (argv, _) = crate::resolve_step_argv(step, Some(&bindings));
+            let parsed = <crate::Cli as clap::Parser>::try_parse_from(argv).unwrap();
+            assert!(parsed.host.is_none());
+            let crate::Commands::Config(crate::ConfigArgs {
+                command: crate::ConfigCommand::Set(args),
+                ..
+            }) = parsed.command else {
+                panic!("expected a config set primitive");
+            };
+            assert_eq!(args.key, "setting");
+            assert_eq!(args.value, literal);
+        }
     }
 
     #[test]
