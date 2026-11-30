@@ -716,3 +716,31 @@ async fn dropped_connection_after_prediction_upload_reports_unknown_outcome_once
         assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     }
 }
+
+#[fcp_async_core::test]
+async fn provider_retry_floors_survive_repeated_fields_without_resubmitting() {
+    for op in [OP_MESSAGES_CREATE, OP_MESSAGES_STREAM] {
+        let server = LoopbackServer::start(vec![ResponseSpec::with_headers(
+            429,
+            &[("retry-after", "0"), ("Retry-After", "86400")],
+            RATE_LIMIT_BODY,
+        )]);
+        let key = Ed25519SigningKey::generate();
+        let mut connector = AnthropicVertexConnector::new();
+        setup_connector(&mut connector, &key, server.base_url(), 2).await;
+        let error = invoke(
+            &connector,
+            &key,
+            op,
+            json!({
+                "model": "sonnet-4.6",
+                "messages": [{"role": "user", "content": "local prompt"}],
+                "max_tokens": 8
+            }),
+        )
+        .await
+        .expect_err("provider floor exceeds retry policy");
+        assert!(matches!(error, FcpError::RateLimited { retry_after_ms: 86_400_000, .. }));
+        assert_eq!(server.join().len(), 1);
+    }
+}

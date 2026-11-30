@@ -160,22 +160,14 @@ impl ConnectorErrorMapping for VertexError {
     }
 }
 
-const MAX_RETRY_AFTER_MS: u64 = 60 * 60 * 1000;
-
-pub(crate) fn parse_retry_after_header_value(value: &str) -> Option<u64> {
-    value
-        .trim()
-        .parse::<u64>()
-        .ok()
-        .map(|secs| secs.saturating_mul(1000).min(MAX_RETRY_AFTER_MS))
-}
-
 pub(crate) fn extract_retry_after(response: &Response) -> Option<u64> {
-    response
-        .headers()
-        .get("retry-after")
-        .and_then(|value| value.to_str().ok())
-        .and_then(parse_retry_after_header_value)
+    fcp_google_discovery::executor::retry_after_ms(
+        response
+            .headers()
+            .get_all(reqwest::header::RETRY_AFTER)
+            .iter()
+            .filter_map(|value| value.to_str().ok()),
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -266,14 +258,7 @@ mod tests {
     use bytes::Bytes;
     use reqwest::StatusCode;
 
-    use super::{VertexError, parse_retry_after_header_value, vertex_error_from_status};
-
-    #[test]
-    fn retry_after_is_capped_and_seconds_based() {
-        assert_eq!(parse_retry_after_header_value("2"), Some(2_000));
-        assert_eq!(parse_retry_after_header_value("999999"), Some(3_600_000));
-        assert_eq!(parse_retry_after_header_value("soon"), None);
-    }
+    use super::{VertexError, vertex_error_from_status};
 
     #[test]
     fn google_error_body_maps_auth_denial() {
