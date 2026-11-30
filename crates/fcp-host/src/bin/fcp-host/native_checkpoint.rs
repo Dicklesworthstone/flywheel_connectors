@@ -7,7 +7,8 @@
 
 use fcp_core::{
     CONNECTOR_HANDOFF_DEPLOYMENT_DIGEST_ENV, CONNECTOR_HANDOFF_RESTORE_ID_ENV, ConnectorCheckpoint,
-    ConnectorCheckpointBinding, ConnectorRestoreReceipt, ConnectorRestoreRequest,
+    ConnectorCheckpointBinding, ConnectorCheckpointRequest, ConnectorRestoreReceipt,
+    ConnectorRestoreRequest,
 };
 use fcp_host::{
     DesiredRuntimeState, LifecycleAction, NativeCheckpointCustody, ObservedRuntimeState,
@@ -263,15 +264,97 @@ fn validate_admission(
     Ok((binding, admitted))
 }
 
+/// The lifecycle controller selects the exact native actor before using this
+/// closed control scope. Ordinary health, invocation and arbitrary RPC methods
+/// cannot select the transport-only path.
+enum CheckpointControl<'a> {
+    Health,
+    Checkpoint(&'a ConnectorCheckpointRequest),
+    Restore(&'a ConnectorRestoreRequest),
+}
+
+impl CheckpointControl<'_> {
+    fn into_request(self) -> HostResult<(&'static str, Value)> {
+        match self {
+            Self::Health => Ok(("health", json!({}))),
+            Self::Checkpoint(request) => {
+                request
+                    .validate()
+                    .map_err(|_| unavailable("native checkpoint control request is invalid"))?;
+                serde_json::to_value(request)
+                    .map(|params| ("checkpoint", params))
+                    .map_err(|_| unavailable("native checkpoint request cannot be encoded"))
+            }
+            Self::Restore(request) => {
+                request
+                    .validate()
+                    .map_err(|_| unavailable("native checkpoint restore request is invalid"))?;
+                serde_json::to_value(request)
+                    .map(|params| ("restore", params))
+                    .map_err(|_| unavailable("native checkpoint restore cannot be encoded"))
+            }
+        }
+    }
+}
+
+async fn control_rpc(
+    native: &SubprocessConnector,
+    zone: &ZoneId,
+    control: CheckpointControl<'_>,
+    termination: &NativeInvocationTermination,
+) -> HostResult<Value> {
+    if native.capability_verifying_key.is_none() {
+        return Err(unavailable(
+            "native checkpoint control requires an authenticated session",
+        ));
+    }
+    let (method, params) = control.into_request()?;
+    let rpc = termination.register_rpc_for_method(method);
+    let _waiter = rpc.waiter();
+    if rpc.is_cancelled() {
+        return Err(unavailable(
+            "native checkpoint control was cancelled before admission",
+        ));
+    }
+    let result = async {
+        let mut handshaken_zone =
+            fcp_async_core::time::timeout(rpc.remaining(), native.handshaken_zone.lock())
+                .await
+                .map_err(|_| {
+                    unavailable("native checkpoint session lock exceeded its RPC deadline")
+                })?;
+        let _lock_hold_monitor = HandshakenZoneLockHoldMonitor {
+            connector_id: native.summary.id.as_str(),
+            acquired_at: Instant::now(),
+            threshold: HANDSHAKEN_ZONE_LOCK_HOLD_WARN_THRESHOLD,
+        };
+        // An existing authenticated session may quiesce a local actor even
+        // when its provider is unavailable. Missing/changed sessions still
+        // require the ordinary capability negotiation and its validations.
+        native
+            .handshake_if_needed(zone, &mut handshaken_zone, Some(termination))
+            .await?;
+        if rpc.is_cancelled() {
+            return Err(unavailable(
+                "native checkpoint control expired before queue admission",
+            ));
+        }
+        native.queue_native_rpc(method, params, &rpc).await
+    }
+    .await;
+    // Provider failures must neither block local quiescence nor be erased by
+    // a successful local control exchange. Physical ownership and cancellation
+    // retain exactly the same queue ticket and settlement rules as normal RPCs.
+    SubprocessConnector::finish_native_rpc(&rpc, result)
+}
+
 async fn ready_instance(
     connector_id: &ConnectorId,
     native: &SubprocessConnector,
     zone: &ZoneId,
     termination: &NativeInvocationTermination,
 ) -> HostResult<InstanceId> {
-    let health = native
-        .rpc_in_handshaken_zone_with_termination(zone, "health", json!({}), Some(termination))
-        .await?;
+    let health = control_rpc(native, zone, CheckpointControl::Health, termination).await?;
     session::prepared_from_health(connector_id.clone(), zone.clone(), health)
         .map(|prepared| prepared.instance_id)
         .map_err(|_| unavailable("native checkpoint session did not prove a ready instance"))
@@ -445,16 +528,13 @@ pub(super) async fn transition_selected(
         } else if !custody.source_exited {
             if custody.checkpoint.is_none() {
                 let checkpoint_request = custody.request(remaining_ms(deadline)?);
-                let value = native
-                    .rpc_in_handshaken_zone_with_termination(
-                        &zone,
-                        "checkpoint",
-                        serde_json::to_value(&checkpoint_request).map_err(|_| {
-                            unavailable("native checkpoint request cannot be encoded")
-                        })?,
-                        Some(&termination),
-                    )
-                    .await?;
+                let value = control_rpc(
+                    native,
+                    &zone,
+                    CheckpointControl::Checkpoint(&checkpoint_request),
+                    &termination,
+                )
+                .await?;
                 let checkpoint = ConnectorCheckpoint::from_value(value)
                     .and_then(|checkpoint| {
                         checkpoint.validate_for(&checkpoint_request)?;
@@ -575,15 +655,13 @@ pub(super) async fn transition_selected(
         restore_request.validate().map_err(|_| {
             unavailable("native checkpoint replacement did not prove a fresh instance")
         })?;
-        let value = native
-            .rpc_in_handshaken_zone_with_termination(
-                &zone,
-                "restore",
-                serde_json::to_value(&restore_request)
-                    .map_err(|_| unavailable("native checkpoint restore cannot be encoded"))?,
-                Some(&termination),
-            )
-            .await?;
+        let value = control_rpc(
+            native,
+            &zone,
+            CheckpointControl::Restore(&restore_request),
+            &termination,
+        )
+        .await?;
         let receipt = ConnectorRestoreReceipt::from_value(value)
             .map_err(|_| unavailable("native checkpoint restore receipt is invalid"))?;
         receipt.validate_for(&restore_request).map_err(|_| {
@@ -672,6 +750,7 @@ pub(super) async fn transition_selected(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use fcp_crypto::ed25519::Ed25519SigningKey;
+    use fcp_host::{CircuitBreakerConfig, CircuitState, HealthRouterConfig, ResilienceConfig};
     use sha2::{Digest, Sha256};
 
     use super::*;
@@ -696,6 +775,14 @@ mod tests {
     }
 
     async fn fixture(fault: Option<&str>, block_restore: bool) -> Fixture {
+        fixture_with_resilience(fault, block_restore, None).await
+    }
+
+    async fn fixture_with_resilience(
+        fault: Option<&str>,
+        block_restore: bool,
+        source_resilience: Option<Arc<ResilienceLayer>>,
+    ) -> Fixture {
         let connector_id = ConnectorId::from_static(CONNECTOR);
         let eligible_nodes = vec![
             TailscaleNodeId::new("native-checkpoint-a"),
@@ -775,6 +862,16 @@ mod tests {
             .await
             .unwrap(),
         );
+        if let Some(resilience) = source_resilience {
+            let mut inventory = registry.state.write().await;
+            let entry = inventory.connectors.get_mut(&connector_id).unwrap();
+            let ConnectorRuntime::Native(native) = &mut entry.connector else {
+                panic!("checkpoint fixture must own a native source");
+            };
+            Arc::get_mut(native)
+                .expect("fixture owns the only source handle before exposure")
+                .resilience = resilience;
+        }
         lifecycle
             .reconcile_registered_connectors(&registry.list().await)
             .await
@@ -904,6 +1001,74 @@ mod tests {
                 .native_checkpoint
                 .is_none()
         );
+        state
+            .registry
+            .shutdown(Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap();
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn checkpoint_restart_reaches_prepared_source_with_open_provider_admission() {
+        let resilience = Arc::new(ResilienceLayer::new(ResilienceConfig {
+            circuit_breaker: CircuitBreakerConfig {
+                failure_threshold: 1,
+                open_duration: Duration::from_secs(300),
+                ..CircuitBreakerConfig::default()
+            },
+            health: HealthRouterConfig {
+                unhealthy_threshold: 1,
+                probe_interval: Duration::from_secs(300),
+                ..HealthRouterConfig::default()
+            },
+            ..ResilienceConfig::default()
+        }));
+        let (_directory, state, source, _key, _routing) =
+            fixture_with_resilience(None, false, Some(Arc::clone(&resilience))).await;
+        let connector = ConnectorId::from_static(CONNECTOR);
+        let original =
+            session::prepared_from_health(connector.clone(), ZoneId::work(), health(&source).await)
+                .unwrap();
+        let failure = resilience
+            .execute(&connector, RequestPriority::Critical, "invoke", async {
+                Err::<(), _>("provider unavailable")
+            })
+            .await;
+        assert!(matches!(
+            failure,
+            Err(ResilienceError::Inner("provider unavailable"))
+        ));
+        assert_eq!(resilience.circuit_state(&connector), CircuitState::Open);
+        assert!(matches!(
+            resilience.connector_health(&connector),
+            ConnectorHealth::Unavailable { .. }
+        ));
+        // Ordinary health still obeys provider admission. Local handoff must
+        // not make that public path bypass or reset the failed provider gates.
+        assert!(
+            source
+                .rpc_in_handshaken_zone(&ZoneId::work(), "health", json!({}))
+                .await
+                .is_err()
+        );
+        let before_control = resilience.metrics(&connector);
+
+        lifecycle_runtime::transition(&state, &connector, &request(LifecycleAction::Restart))
+            .await
+            .unwrap();
+        assert!(source.runtime_retirement.is_exited());
+        assert_eq!(resilience.circuit_state(&connector), CircuitState::Open);
+        assert!(matches!(
+            resilience.connector_health(&connector),
+            ConnectorHealth::Unavailable { .. }
+        ));
+        assert_eq!(resilience.metrics(&connector), before_control);
+        let replacement = selected_native(&state).await;
+        assert!(!Arc::ptr_eq(&source, &replacement));
+        let observed = health(&replacement).await;
+        assert_eq!(observed["details"]["checkpoint_state"]["cursor"], 41);
+        let prepared = session::prepared_from_health(connector, ZoneId::work(), observed).unwrap();
+        assert_ne!(prepared.instance_id, original.instance_id);
         state
             .registry
             .shutdown(Instant::now() + Duration::from_secs(5))

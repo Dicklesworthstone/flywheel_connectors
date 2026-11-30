@@ -807,52 +807,69 @@ impl SubprocessConnector {
         let connector_id = self.summary.id.clone();
         let result = self
             .resilience
-            .execute(&connector_id, operation_priority(method), method, async {
-                let (response_tx, response_rx) = oneshot::channel();
-                fcp_async_core::time::timeout(
-                    rpc.remaining(),
-                    self.runner_tx.send(ConnectorRpcRequest {
-                        method: method.to_string(),
-                        params,
-                        response_tx,
-                        rpc: rpc.clone(),
-                    }),
-                )
-                .await
-                .map_err(|_| {
-                    HostError::RegistryError(
-                        "connector dispatcher queue timed out before the RPC deadline".to_string(),
-                    )
-                })?
-                .map_err(|_| {
-                    HostError::RegistryError("connector dispatcher unavailable".to_string())
-                })?;
-                // The queue and response share one deadline. Dropping this
-                // waiter on timeout also revokes its exact queued/active ticket.
-                let response = fcp_async_core::time::timeout(rpc.remaining(), response_rx)
-                    .await
-                    .map_err(|_| {
-                        HostError::RegistryError(
-                            "connector dispatcher response exceeded the RPC deadline".to_string(),
-                        )
-                    })?
-                    .map_err(|_| {
-                        HostError::RegistryError(
-                            "connector dispatcher stopped before replying".to_string(),
-                        )
-                    })?;
-                let response = response.map_err(|err| {
-                    HostError::RegistryError(format!("connector IO error: {err}"))
-                })?;
-                if let Some(error) = response.get("error") {
-                    return Err(HostError::RegistryError(format!(
-                        "{CONNECTOR_JSON_RPC_ERROR_PREFIX}{error}"
-                    )));
-                }
-                Ok(response.get("result").cloned().unwrap_or(json!({})))
-            })
+            .execute(
+                &connector_id,
+                operation_priority(method),
+                method,
+                self.queue_native_rpc(method, params, &rpc),
+            )
             .await
             .map_err(|error| map_resilience_error(&connector_id, method, error));
+        Self::finish_native_rpc(&rpc, result)
+    }
+
+    // Transport only: the caller retains the ticket's waiter and establishes
+    // provider admission or the closed, admin-only checkpoint control scope.
+    // Both paths use the same bounded FIFO, deadline and exact-process ticket.
+    async fn queue_native_rpc(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        rpc: &NativeRpc,
+    ) -> HostResult<serde_json::Value> {
+        let (response_tx, response_rx) = oneshot::channel();
+        fcp_async_core::time::timeout(
+            rpc.remaining(),
+            self.runner_tx.send(ConnectorRpcRequest {
+                method: method.to_string(),
+                params,
+                response_tx,
+                rpc: rpc.clone(),
+            }),
+        )
+        .await
+        .map_err(|_| {
+            HostError::RegistryError(
+                "connector dispatcher queue timed out before the RPC deadline".to_string(),
+            )
+        })?
+        .map_err(|_| HostError::RegistryError("connector dispatcher unavailable".to_string()))?;
+        // The queue and response share one deadline. Dropping this
+        // waiter on timeout also revokes its exact queued/active ticket.
+        let response = fcp_async_core::time::timeout(rpc.remaining(), response_rx)
+            .await
+            .map_err(|_| {
+                HostError::RegistryError(
+                    "connector dispatcher response exceeded the RPC deadline".to_string(),
+                )
+            })?
+            .map_err(|_| {
+                HostError::RegistryError("connector dispatcher stopped before replying".to_string())
+            })?;
+        let response = response
+            .map_err(|err| HostError::RegistryError(format!("connector IO error: {err}")))?;
+        if let Some(error) = response.get("error") {
+            return Err(HostError::RegistryError(format!(
+                "{CONNECTOR_JSON_RPC_ERROR_PREFIX}{error}"
+            )));
+        }
+        Ok(response.get("result").cloned().unwrap_or(json!({})))
+    }
+
+    fn finish_native_rpc(
+        rpc: &NativeRpc,
+        result: HostResult<serde_json::Value>,
+    ) -> HostResult<serde_json::Value> {
         if let Err(error) = result {
             if rpc.authority_rejected() {
                 return Err(HostError::PreflightFailed(
