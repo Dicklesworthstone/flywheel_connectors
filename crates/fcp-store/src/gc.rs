@@ -21,15 +21,11 @@ struct SweepCandidate {
 
 #[derive(Debug)]
 struct SweepPlan {
+    generation: Option<u64>,
     live_count: usize,
     skipped_pinned_count: usize,
     candidates: Vec<SweepCandidate>,
     transcript: GcTranscript,
-}
-
-#[derive(Debug)]
-struct ObjectSnapshot {
-    object: StoredObject,
 }
 
 /// Action taken for an object during a GC sweep.
@@ -334,24 +330,18 @@ impl GarbageCollector {
         let mut evicted = 0;
         let mut expired_leases = 0;
 
+        let mut generation = plan.generation;
         for candidate in &plan.candidates {
-            let object_snapshot = load_object_snapshot(store, &candidate.object_id).await?;
+            let object_snapshot = store.get(&candidate.object_id).await?;
 
             // Delete the object before pruning symbols so concurrent readers do
             // not observe a live object with a missing coverage index.
-            match store.delete(&candidate.object_id).await {
-                Ok(()) | Err(ObjectStoreError::NotFound(_)) => {}
-                Err(err) => {
-                    return Err(GcError::ObjectStore(err));
-                }
-            }
+            evict_candidate(store, &candidate.object_id, &mut generation).await?;
             if let Err(err) = symbol_store.delete_object(&candidate.object_id).await {
                 if matches!(err, SymbolStoreError::ObjectNotFound(_)) {
                     // No symbol-side state to prune.
                 } else {
-                    if let Some(snapshot) = object_snapshot {
-                        restore_object_snapshot(store, snapshot).await?;
-                    }
+                    restore_object_snapshot(store, object_snapshot).await?;
                     return Err(GcError::SymbolStore(err));
                 }
             }
@@ -373,6 +363,9 @@ impl GarbageCollector {
         store: &dyn ObjectStore,
         current_time: u64,
     ) -> Result<SweepPlan, GcError> {
+        // Capture before any inventory or header reads. A new retained parent
+        // can change a candidate's liveness without changing the candidate.
+        let generation = store.gc_generation();
         let mut all_objects = store.list_zone(zone_id).await;
         all_objects.sort_unstable();
         let mut inventory = Vec::with_capacity(all_objects.len());
@@ -501,7 +494,11 @@ impl GarbageCollector {
             });
         }
 
+        if store.gc_generation() != generation {
+            return Err(GcError::StoreChanged);
+        }
         Ok(SweepPlan {
+            generation,
             live_count: live.len(),
             skipped_pinned_count,
             candidates,
@@ -517,11 +514,9 @@ impl GarbageCollector {
         let mut evicted = 0;
         let mut expired_leases = 0;
 
+        let mut generation = plan.generation;
         for candidate in &plan.candidates {
-            match store.delete(&candidate.object_id).await {
-                Ok(()) | Err(ObjectStoreError::NotFound(_)) => {}
-                Err(err) => return Err(GcError::ObjectStore(err)),
-            }
+            evict_candidate(store, &candidate.object_id, &mut generation).await?;
             evicted += 1;
             if candidate.expired_lease {
                 expired_leases += 1;
@@ -578,22 +573,27 @@ impl GarbageCollector {
     }
 }
 
-async fn load_object_snapshot(
+async fn evict_candidate(
     store: &dyn ObjectStore,
-    object_id: &ObjectId,
-) -> Result<Option<ObjectSnapshot>, ObjectStoreError> {
-    match store.get(object_id).await {
-        Ok(object) => Ok(Some(ObjectSnapshot { object })),
-        Err(ObjectStoreError::NotFound(_)) => Ok(None),
-        Err(err) => Err(err),
-    }
+    id: &ObjectId,
+    generation: &mut Option<u64>,
+) -> Result<(), GcError> {
+    let expected = (*generation).ok_or(GcError::UnversionedStore)?;
+    let next = store
+        .delete_for_gc(id, expected)
+        .await?
+        .ok_or(GcError::StoreChanged)?;
+    // Use the revision returned by our own deletion. A fresh sample here
+    // could absorb somebody else's interleaved write into the old mark.
+    *generation = Some(next);
+    Ok(())
 }
 
 async fn restore_object_snapshot(
     store: &dyn ObjectStore,
-    snapshot: ObjectSnapshot,
+    snapshot: StoredObject,
 ) -> Result<(), ObjectStoreError> {
-    match store.put(snapshot.object).await {
+    match store.put(snapshot).await {
         Ok(()) | Err(ObjectStoreError::AlreadyExists(_)) => Ok(()),
         Err(err) => Err(err),
     }
@@ -623,6 +623,7 @@ mod tests {
         inner: MemoryObjectStore,
         fail_header_io: Option<ObjectId>,
         fail_storage_meta_io: Option<ObjectId>,
+        pin_before_gc_delete: Option<ObjectId>,
         fail_delete_io: Option<ObjectId>,
         list_zone_override: Option<Vec<ObjectId>>,
     }
@@ -633,6 +634,7 @@ mod tests {
                 inner,
                 fail_header_io: None,
                 fail_storage_meta_io: None,
+                pin_before_gc_delete: None,
                 fail_delete_io: None,
                 list_zone_override: None,
             }
@@ -678,6 +680,26 @@ mod tests {
                 return Err(ObjectStoreError::Io("delete unavailable".to_owned()));
             }
             self.inner.delete(id).await
+        }
+
+        fn gc_generation(&self) -> Option<u64> {
+            self.inner.gc_generation()
+        }
+
+        async fn delete_for_gc(
+            &self,
+            id: &ObjectId,
+            expected: u64,
+        ) -> Result<Option<u64>, ObjectStoreError> {
+            if self.fail_delete_io == Some(*id) {
+                return Err(ObjectStoreError::Io("delete unavailable".to_owned()));
+            }
+            if let Some(parent) = self.pin_before_gc_delete {
+                self.inner
+                    .ensure_retention(&parent, RetentionClass::Pinned)
+                    .await?;
+            }
+            self.inner.delete_for_gc(id, expected).await
         }
 
         async fn get_header(&self, id: &ObjectId) -> Result<ObjectHeader, ObjectStoreError> {
@@ -999,6 +1021,57 @@ mod tests {
                 Err(SymbolStoreError::ObjectNotFound(_))
             ));
             assert!(store.exists(&id(3)).await);
+        })
+        .expect("runtime");
+    }
+
+    #[test]
+    fn gc_replans_after_a_new_pin_protects_an_already_marked_child() {
+        fcp_async_core::runtime::block_on_sync(async {
+            for prune_symbols in [false, true] {
+                let inner = MemoryObjectStore::new(MemoryObjectStoreConfig::default());
+                let child = test_object(1, vec![], RetentionClass::Ephemeral);
+                let child_id = child.object_id;
+                let parent = test_object(2, vec![1], RetentionClass::Ephemeral);
+                let parent_id = parent.object_id;
+                inner.put(child).await.unwrap();
+                inner.put(parent).await.unwrap();
+                let mut store = FaultInjectingObjectStore::new(inner);
+                store.pin_before_gc_delete = Some(parent_id);
+                let gc = GarbageCollector::new(GcConfig::default());
+                let symbols = MemorySymbolStore::new(MemorySymbolStoreConfig::default());
+                let zone = test_zone();
+                symbols
+                    .put_object_meta(ObjectSymbolMeta {
+                        object_id: child_id,
+                        zone_id: zone.clone(),
+                        oti: ObjectTransmissionInfo {
+                            transfer_length: 64,
+                            symbol_size: 64,
+                            source_blocks: 1,
+                            sub_blocks: 1,
+                            alignment: 8,
+                            payload_hash: None,
+                        },
+                        source_symbols: 1,
+                        first_symbol_at: 1,
+                    })
+                    .await
+                    .unwrap();
+
+                let roots = GcRoots::new();
+                let result = if prune_symbols {
+                    gc.collect_and_prune_symbols(&zone, &roots, &store, &symbols, 0)
+                        .await
+                } else {
+                    gc.collect(&zone, &roots, &store, 0).await
+                };
+                assert!(matches!(result, Err(GcError::StoreChanged)));
+                assert!(store.exists(&child_id).await);
+                assert!(store.exists(&parent_id).await);
+                assert!(symbols.get_object_meta(&child_id).await.is_ok());
+                assert_eq!(gc.collect(&zone, &roots, &store, 0).await.unwrap().evicted, 0);
+            }
         })
         .expect("runtime");
     }

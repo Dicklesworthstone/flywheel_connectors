@@ -133,6 +133,12 @@ pub enum LifecycleSnapshotError {
 /// Errors for garbage collection.
 #[derive(Debug, Error)]
 pub enum GcError {
+    #[error("object store changed during GC; recompute reachability before continuing")]
+    StoreChanged,
+
+    #[error("object store does not support revision-checked garbage collection")]
+    UnversionedStore,
+
     #[error("GC in progress")]
     InProgress,
 
