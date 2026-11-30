@@ -11154,9 +11154,13 @@ async fn async_main(telemetry_config: TelemetryConfig) -> HostResult<()> {
         Arc::clone(&registry),
         Arc::clone(&budget),
     ));
-    let startup_reconciliation = lifecycle_readiness::full(&registry, &lifecycle)
-        .await
-        .map_err(map_lifecycle_host_error)?;
+    let startup_reconciliation = reconcile_loaded_inventory(
+        &registry,
+        &lifecycle,
+        loaded_configs.connectors_file.is_some(),
+    )
+    .await
+    .map_err(map_lifecycle_host_error)?;
     log_startup_reconciliation(&startup_reconciliation);
     let rollout = Arc::new(RolloutController::new(
         Arc::clone(&registry),
@@ -11869,9 +11873,13 @@ async fn reload_connectors(state: &AppState, published: &AtomicBool) -> Result<u
     );
 
     // Preserve runtime custody and deliberately observe admitted active readiness.
-    let reconciliation = lifecycle_readiness::full(&state.registry, &state.lifecycle)
-        .await
-        .map_err(|e| HostError::Internal(format!("reconciliation failed: {e}")))?;
+    let reconciliation = reconcile_loaded_inventory(
+        &state.registry,
+        &state.lifecycle,
+        loaded.connectors_file.is_some(),
+    )
+    .await
+    .map_err(|e| HostError::Internal(format!("reconciliation failed: {e}")))?;
     log_startup_reconciliation(&reconciliation);
 
     Ok(count)
@@ -14657,7 +14665,7 @@ async fn connector_inventory_apply_handler(
                 ))));
             }
         };
-        let admin_state = match lifecycle_readiness::full(&state.registry, &state.lifecycle).await {
+        let admin_state = match reconcile_loaded_inventory(&state.registry, &state.lifecycle, true).await {
             Ok(report) => report,
             Err(err) => {
                 let rollback_note = rollback_connector_inventory(
@@ -14751,6 +14759,27 @@ fn find_connector_inventory_entry<'a>(
     inventory
         .iter()
         .find(|entry| entry.id == connector_id.as_str())
+}
+
+/// Called before serving or under the inventory transaction. A managed file can
+/// survive a crash between the live publication and the revision journal write.
+/// Recover what the admitted registry actually owns, including dormant entries.
+async fn reconcile_loaded_inventory(
+    registry: &SubprocessRegistry,
+    lifecycle: &HostAdminStateStore,
+    managed: bool,
+) -> Result<StartupReconciliationReport, LifecycleError> {
+    let report = lifecycle_readiness::full(registry, lifecycle).await?;
+    if managed {
+        let configs = {
+            let state = registry.state.read().await;
+            state.connectors.iter().map(|(id, entry)| {
+                (id.clone(), connector_config_payload(&entry.config))
+            }).collect()
+        };
+        lifecycle.reconcile_managed_config_revisions(configs).await?;
+    }
+    Ok(report)
 }
 
 async fn load_connector_config_context(
@@ -41487,6 +41516,24 @@ done"#;
             &state, &id, json!({"timeout": 30}), Some(old_revision), None, None,
         ).await.is_err());
         assert_eq!(read_connector_configs_file(path).unwrap(), after);
+
+        // Boot and SIGHUP use this same recovery pass. It observes the
+        // published configuration without starting this disabled connector.
+        reconcile_loaded_inventory(&state.registry, &state.lifecycle, true)
+            .await
+            .unwrap();
+        let recovered = load_connector_config_context(&state, &id).await.unwrap();
+        let revision = current_config_revision(&recovered).unwrap();
+        assert_eq!(revision.previous_revision_id, Some(old_revision));
+        assert_eq!(revision.payload, json!({"timeout": 20}));
+        assert_eq!(revision.created_by.as_deref(), Some("managed-inventory"));
+        let revision_count = recovered.connector_state.as_ref().unwrap().config_revisions.len();
+        reconcile_loaded_inventory(&state.registry, &state.lifecycle, true)
+            .await
+            .unwrap();
+        let again = load_connector_config_context(&state, &id).await.unwrap();
+        assert_eq!(current_config_revision_id(&again), Some(revision.revision_id));
+        assert_eq!(again.connector_state.unwrap().config_revisions.len(), revision_count);
     }
 
     #[fcp_async_core::runtime::test]
