@@ -182,6 +182,17 @@ pub struct TaskExecutionJournal {
     pub steps: Vec<TaskStepExecution>,
 }
 
+impl TaskExecutionJournal {
+    fn matches_plan(&self, plan: &CompiledIntent) -> bool {
+        self.steps.len() == plan.steps.len()
+            && self.steps.iter().zip(&plan.steps).all(|(saved, planned)| {
+                saved.ordinal == planned.ordinal
+                    && saved.command == planned.command
+                    && saved.side_effecting == planned.side_effecting
+            })
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TaskStepExecution {
     pub ordinal: usize,
@@ -1239,6 +1250,93 @@ impl TaskLease<'_> {
         self.store.save(&task)
     }
 
+    /// Recover the aggregate after the last safe simulation receipt was saved.
+    /// The effect and its entire suffix must still be unstarted.
+    pub fn finish_interrupted_simulation(
+        &self,
+        binding: &TaskResumeBinding,
+    ) -> Result<WorkflowTask> {
+        binding.validate()?;
+        let mut task = self.load()?.context("workflow capsule disappeared")?;
+        let fence = task
+            .execution_fence
+            .as_ref()
+            .context("missing simulation fence")?;
+        ensure!(
+            fence.mode == "simulate"
+                && fence.trigger == "advance"
+                && fence.state == TaskExecutionState::Pending
+                && fence.resume_generation == 0
+                && fence.resume_binding.as_ref() == Some(binding)
+                && task.execution_history.iter().all(|receipt| {
+                    execution_fence_after(&receipt.execution).is_none()
+                }),
+            "simulation recovery requires the unchanged original pending attempt"
+        );
+        let journal = fence
+            .journal
+            .as_ref()
+            .context("missing simulation journal")?;
+        ensure!(
+            journal.matches_plan(&task.compiled),
+            "simulation recovery requires the original primitive plan"
+        );
+        let first_effect = journal
+            .steps
+            .iter()
+            .position(|step| step.side_effecting)
+            .context("simulation has no withheld effect")?;
+        let (prefix, withheld) = journal.steps.split_at(first_effect);
+        ensure!(
+            prefix.iter().all(|step| {
+                matches!(
+                    step.command.as_str(),
+                    "list" | "search" | "show" | "ops" | "schema" | "examples" | "simulate"
+                ) && step.invocation.is_none()
+                    && step_succeeded(step)
+            }) && withheld.iter().all(|step| step.started_at.is_none()),
+            "simulation recovery requires every safe prefix receipt and an untouched effect suffix"
+        );
+        let receipts = prefix
+            .iter()
+            .filter_map(|step| step.receipt.as_ref())
+            .collect::<Vec<_>>();
+        let withheld_steps = withheld
+            .iter()
+            .map(|step| {
+                json!({
+                    "ordinal": step.ordinal,
+                    "command": step.command,
+                    "side_effecting": step.side_effecting,
+                    "status": "withheld",
+                })
+            })
+            .collect::<Vec<_>>();
+        let execution = json!({
+            "status": "simulated",
+            "attempt_id": fence.attempt_id,
+            "exit_code": 0,
+            "executed_steps": receipts,
+            "executed_count": prefix.len(),
+            "withheld_steps": withheld_steps,
+            "withheld_count": withheld.len(),
+            "stopped_before_side_effect": true,
+            "recovered_simulation": true,
+            "newly_executed_count": 0,
+            "automatic_retry_allowed": false,
+        });
+        ensure!(
+            journal_matches_execution(journal, &execution)
+                && execution_fence_after(&execution).is_none(),
+            "simulation receipts contain uncertain effects"
+        );
+        task.execution_fence = None;
+        append_execution_receipt(&mut task, "resume", "simulate", execution);
+        recompute_task(&mut task, true);
+        self.store.save(&task)?;
+        Ok(task)
+    }
+
     /// Continue only the untouched suffix after a proven successful prefix.
     /// The task lease, original attempt and immutable plan remain in force.
     /// No started primitive, including a known failure, is ever sent again.
@@ -1273,16 +1371,7 @@ impl TaskLease<'_> {
             .as_ref()
             .context("legacy workflow execution cannot resume")?;
         ensure!(
-            journal.steps.len() == task.compiled.steps.len()
-                && journal
-                    .steps
-                    .iter()
-                    .zip(&task.compiled.steps)
-                    .all(|(saved, planned)| {
-                        saved.ordinal == planned.ordinal
-                            && saved.command == planned.command
-                            && saved.side_effecting == planned.side_effecting
-                    }),
+            journal.matches_plan(&task.compiled),
             "workflow continuation no longer matches its retained primitive plan"
         );
         let prefix_len = journal
@@ -2457,6 +2546,19 @@ fn derive_capsule_status(task: &WorkflowTask) -> String {
 
 fn build_task_next_actions(task: &WorkflowTask) -> Vec<String> {
     if let Some(state) = task.execution_blocker() {
+        if state == TaskExecutionState::Pending
+            && task.execution_fence.as_ref().is_some_and(|fence| {
+                fence.mode == "simulate" && fence.journal.is_some() && fence.resume_binding.is_some()
+            })
+        {
+            return vec![
+                format!("Inspect the saved simulation receipts with `fwc task show {}`.", task.id),
+                format!(
+                    "If the read-only prefix finished and every effect was withheld, recover its receipt with `fwc task resume {}` using the original input, host and zone. This requires no runtime credentials.",
+                    task.id
+                ),
+            ];
+        }
         let mut actions = vec![
             format!(
                 "Inspect the retained execution evidence with `fwc task show {}`.",
@@ -2482,7 +2584,7 @@ fn build_task_next_actions(task: &WorkflowTask) -> Vec<String> {
             if task
                 .execution_fence
                 .as_ref()
-                .is_some_and(|fence| fence.resume_binding.is_some())
+                .is_some_and(|fence| fence.mode == "approve" && fence.resume_binding.is_some())
             {
                 actions.push(format!(
                     "After every started primitive is confirmed successful, continue only unstarted work with `fwc task resume {}` and fresh runtime credentials. Keep the original payload, selected host/context and zone unchanged; use --host only if it preserves the original zone selection.",
@@ -3151,6 +3253,82 @@ mod tests {
 
         let lease = store.lock_task(&task.id).unwrap();
         assert!(lease.resume_execution(&binding).is_err());
+    }
+
+    #[test]
+    fn resume_recovers_only_a_finished_simulation_without_promoting_approval() {
+        for start_effect in [false, true] {
+            let store = store();
+            let task = store
+                .create(WorkflowRequest {
+                    intent: "create a GitHub issue titled \"test\"".to_owned(),
+                    connector_override: Some("github".to_owned()),
+                    zone_override: Some("z:work".to_owned()),
+                })
+                .unwrap();
+            let task = store
+                .bind(
+                    &task.id,
+                    [(
+                        "payload_json".to_owned(),
+                        json!({"title": "test"}).to_string(),
+                    )],
+                )
+                .unwrap()
+                .unwrap();
+            assert!(ready_for_execution(&task));
+            let binding = resume_binding(&task);
+            let lease = store.lock_task(&task.id).unwrap();
+            let ticket = lease
+                .begin_execution_with_context("advance", "simulate", Some(&binding))
+                .unwrap();
+            let steps = lease
+                .load()
+                .unwrap()
+                .unwrap()
+                .execution_fence
+                .unwrap()
+                .journal
+                .unwrap()
+                .steps;
+            let first_effect = steps.iter().position(|step| step.side_effecting).unwrap();
+            assert!(first_effect > 0);
+            assert!(lease.finish_interrupted_simulation(&binding).is_err());
+            for step in &steps[..first_effect] {
+                lease.record_step_started(&ticket, step.ordinal).unwrap();
+                assert!(lease.finish_interrupted_simulation(&binding).is_err());
+                lease
+                    .record_step_finished(&ticket, step.ordinal, successful_step_receipt(step))
+                    .unwrap();
+            }
+            if start_effect {
+                lease
+                    .record_step_started(&ticket, steps[first_effect].ordinal)
+                    .unwrap();
+            }
+            drop(lease);
+
+            let lease = store.lock_task(&task.id).unwrap();
+            let mut changed = binding.clone();
+            changed.plan_digest = "a".repeat(64);
+            assert!(lease.finish_interrupted_simulation(&changed).is_err());
+            if start_effect {
+                assert!(lease.finish_interrupted_simulation(&binding).is_err());
+                assert!(lease.approve().is_err());
+                continue;
+            }
+            let saved = lease.finish_interrupted_simulation(&binding).unwrap();
+            assert_eq!(saved.capsule_status, "ready-to-approve");
+            assert!(saved.execution_fence.is_none());
+            assert!(!saved.approval.workflow);
+            let receipt = &saved.last_execution().unwrap().execution;
+            assert_eq!(receipt["attempt_id"], ticket.attempt_id());
+            assert_eq!(receipt["executed_count"], first_effect);
+            assert_eq!(receipt["withheld_count"], steps.len() - first_effect);
+            assert_eq!(receipt["newly_executed_count"], 0);
+            assert!(lease.begin_execution("run", "approve").is_err());
+            assert!(lease.approve().unwrap().unwrap().approval.workflow);
+        }
     }
 
     #[test]

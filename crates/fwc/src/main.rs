@@ -1335,7 +1335,7 @@ enum TaskCommand {
     /// Execute the workflow capsule according to its current approvals and bindings.
     Run(TaskExecutionArgs),
 
-    /// Continue an unchanged approved task from its first unstarted step.
+    /// Continue an unchanged approved task or recover its finished simulation receipt.
     Resume(TaskExecutionArgs),
 
     /// Reconcile retained host completion evidence without invoking or replaying a step.
@@ -37317,6 +37317,31 @@ fn task_resume_dispatch(
     let Some(binding) = prepared.task_binding.as_ref() else {
         return Ok(task_resume_refusal(&task));
     };
+    if task
+        .execution_fence
+        .as_ref()
+        .is_some_and(|fence| fence.mode == "simulate")
+    {
+        let saved = match lease.finish_interrupted_simulation(binding) {
+            Ok(saved) => saved,
+            Err(error) if error.downcast_ref::<std::io::Error>().is_some() => return Err(error),
+            Err(_) => return Ok(task_resume_refusal(&task)),
+        };
+        let mut payload = json!({
+            "status": saved.capsule_status,
+            "command": "task",
+            "subcommand": "resume",
+            "message": "Recovered the simulation receipt. All side-effecting steps remain withheld.",
+            "execution": saved.last_execution().map(|receipt| &receipt.execution),
+            "invoke_attempted": false,
+            "task": task_payload_view(&saved),
+        });
+        CommandEnvelope::new(CommandAvailability::OfflineArtifact, "task").inject_into(&mut payload);
+        return Ok(DispatchOutcome {
+            payload,
+            exit_code: CliExitCode::Success,
+        });
+    }
     let ticket = match lease.resume_execution(binding) {
         Ok(ticket) => ticket,
         Err(_) => return Ok(task_resume_refusal(&task)),
@@ -37400,12 +37425,12 @@ fn task_resume_refusal(task: &workflow::WorkflowTask) -> DispatchOutcome {
             "automatic_retry_allowed": false,
             "error": {
                 "type": "task-resume-refused",
-                "message": "Continuation requires the original approved plan, unchanged payload, host and zone, confirmed completion for every started step, and entirely unstarted remaining steps. Legacy, completed, failed or unresolved attempts remain fenced.",
+                "message": "Continuation requires the original plan, payload, host and zone. Approved attempts need confirmed completion for every started step and untouched remaining steps. Simulation recovery requires receipts for the entire read-only prefix and an untouched effect suffix.",
                 "recoverable": false,
             },
             "next_actions": [
                 format!("Inspect `fwc task show {}` and reconcile any uncertain invocation against its original host before continuing.", task.id),
-                "Keep the original payload, selected host/context and zone unchanged; explicit --host must preserve that zone selection. Supply fresh runtime capability, holder and approval credentials. Resume never repeats a started primitive.".to_owned(),
+                "Keep the original input, host and zone. Continuing an approved execution requires fresh runtime credentials. Recovering a finished simulation requires none.".to_owned(),
             ],
         }),
         exit_code: CliExitCode::Validation,
@@ -47478,6 +47503,74 @@ deny_ptrace = true
             ]);
         }
         routes
+    }
+
+    #[test]
+    fn execute_task_resume_recovers_finished_simulation_without_host_requests() {
+        let store = super::workflow::TaskStore::discover().unwrap();
+        let task = store
+            .create(super::workflow::WorkflowRequest {
+                intent: "create a GitHub issue titled \"test\"".to_owned(),
+                connector_override: Some("github".to_owned()),
+                zone_override: Some("z:work".to_owned()),
+            })
+            .unwrap();
+        let task = store
+            .bind(
+                &task.id,
+                [(
+                    "payload_json".to_owned(),
+                    json!({"title": "test"}).to_string(),
+                )],
+            )
+            .unwrap()
+            .unwrap();
+        let (host, server, requests, stop) =
+            spawn_mock_host_sequence_with_observer(Vec::new(), |_, _| {});
+        let bindings = super::workflow::effective_bindings(&task);
+        let prepared =
+            super::prepare_compiled_input(&task.compiled, Some(&bindings), Some(&host), true)
+                .unwrap();
+        let binding = prepared.task_binding.unwrap();
+        let lease = store.lock_task(&task.id).unwrap();
+        let ticket = lease
+            .begin_execution_with_context("advance", "simulate", Some(&binding))
+            .unwrap();
+        for step in task
+            .compiled
+            .steps
+            .iter()
+            .take_while(|step| !step.side_effecting)
+        {
+            lease.record_step_started(&ticket, step.ordinal).unwrap();
+            lease
+                .record_step_finished(
+                    &ticket,
+                    step.ordinal,
+                    json!({
+                        "ordinal": step.ordinal,
+                        "command": step.command,
+                        "side_effecting": false,
+                        "primitive_dispatched": true,
+                        "status": "executed",
+                        "exit_code": 0,
+                        "result": {"status": "ok"},
+                    }),
+                )
+                .unwrap();
+        }
+        drop(lease);
+
+        let (exit, payload) =
+            execute_json(&["fwc", "--json", "--host", &host, "task", "resume", &task.id]);
+        let _ = stop.send(());
+        server.join().unwrap();
+        assert!(requests.lock().unwrap().is_empty());
+        assert_eq!(exit, CliExitCode::Success.into(), "{payload}");
+        assert_eq!(payload["status"], "ready-to-approve");
+        assert_eq!(payload["execution"]["newly_executed_count"], 0);
+        assert_eq!(payload["invoke_attempted"], false);
+        assert!(!store.load(&task.id).unwrap().unwrap().approval.workflow);
     }
 
     #[test]
