@@ -36,6 +36,9 @@ const MANIFEST_TOML: &str = include_str!("../manifest.toml");
 const DEFAULT_EXECUTION_LIMIT: u64 = 50;
 /// Maximum number of executions returned.
 const MAX_EXECUTION_LIMIT: u64 = 100;
+/// Bound each explicitly requested page to the manifest's 1 MiB size setting.
+const MAX_SCHEDULE_PAGE_BYTES: u64 = 1024 * 1024;
+const MAX_SCHEDULE_PAGE_ROWS: usize = 100;
 /// Upper bound for configured schedule capacity.
 const MAX_CONFIGURED_SCHEDULES: usize = 100_000;
 /// Upper bound for configured execution history capacity.
@@ -729,6 +732,7 @@ impl CronCatalog {
         &self,
         operation: &str,
         input: &serde_json::Value,
+        list_room: usize,
     ) -> Result<(serde_json::Value, CatalogEdit), CronError> {
         Ok(match operation {
             "cron.schedules.create" => {
@@ -749,7 +753,7 @@ impl CronCatalog {
                 )
             }
             "cron.schedules.occurrences" => (self.occurrences(input)?, CatalogEdit::None),
-            "cron.schedules.list" => (self.invoke_schedules_list()?, CatalogEdit::None),
+            "cron.schedules.list" => (self.list_schedules(input, list_room)?, CatalogEdit::None),
             "cron.executions.list" => (self.invoke_executions_list(input)?, CatalogEdit::None),
             _ => {
                 return Err(CronError::Internal {
@@ -761,6 +765,7 @@ impl CronCatalog {
 
     fn validate_operation(&self, operation: &str, input: &serde_json::Value) -> FcpResult<()> {
         match operation {
+            "cron.schedules.list" => self.schedule_page(input).map(|_| ()),
             "cron.schedules.create" => self.validate_create(
                 input["expression"].as_str().unwrap_or_default(),
                 input["name"].as_str().unwrap_or_default(),
@@ -773,14 +778,69 @@ impl CronCatalog {
         .map_err(|error| error.to_fcp_error())
     }
 
-    #[allow(clippy::unnecessary_wraps)]
-    fn invoke_schedules_list(&self) -> Result<serde_json::Value, CronError> {
-        let schedules: Vec<serde_json::Value> = self
-            .schedules
-            .iter()
-            .map(|s| serde_json::to_value(s).unwrap_or(serde_json::Value::Null))
-            .collect();
-        Ok(json!({ "schedules": schedules }))
+    fn schedule_page(
+        &self,
+        input: &serde_json::Value,
+    ) -> Result<(&[Schedule], Option<usize>, ScheduleView), CronError> {
+        let query = ScheduleListQuery::parse(input)?;
+        if query.limit.is_some_and(|n| !(1..=MAX_SCHEDULE_PAGE_ROWS).contains(&n)) {
+            return Err(CronError::InvalidSchedulePage("Schedule list limit must be 1 to 100"));
+        }
+        let start = match query.cursor {
+            None => 0,
+            Some(id) => self.schedules.iter().position(|s| s.id == id)
+                .map(|index| index + 1)
+                .ok_or(CronError::InvalidSchedulePage(
+                    "Schedule list cursor no longer identifies a schedule; restart from the first page",
+                ))?,
+        };
+        let paged = query.is_paged();
+        Ok((&self.schedules[start..], paged.then_some(query.limit.unwrap_or(MAX_SCHEDULE_PAGE_ROWS)), query.view))
+    }
+
+    fn list_schedules(&self, input: &serde_json::Value, room: usize) -> Result<serde_json::Value, CronError> {
+        let (records, limit, view) = self.schedule_page(input)?;
+        let mut room = JsonRoom(room);
+        let mut rows = Vec::new();
+        let mut resumable = 0;
+        for (i, schedule) in records.iter().take(limit.unwrap_or(records.len())).enumerate() {
+            let row = match view {
+                ScheduleView::Full => ScheduleRow::Full(schedule),
+                ScheduleView::Ids => ScheduleRow::Id { id: &schedule.id },
+            };
+            let mut trial = room;
+            if !trial.take(usize::from(i > 0)) || !trial.fits(&row) {
+                break;
+            }
+            if limit.is_some() && i + 1 < records.len() {
+                // Track the longest prefix that can be resumed. Continue
+                // measuring rows: the final page needs no cursor, and a
+                // short last row can be smaller than the continuation field.
+                let mut with_cursor = trial;
+                if with_cursor.take(br#","next_cursor":"#.len()) && with_cursor.fits(&schedule.id) {
+                    resumable = i + 1;
+                }
+            }
+            room = trial;
+            rows.push(serde_json::to_value(row).map_err(|_| CronError::Internal {
+                message: "Cannot encode schedule list entry".into(),
+            })?);
+        }
+        let mut result = serde_json::Map::new();
+        if rows.len() < records.len() {
+            if limit.is_none() {
+                return Err(CronError::SchedulePageCapacity(
+                    "Complete schedule list exceeds response allowance; specify a limit to page the catalog",
+                ));
+            }
+            rows.truncate(resumable);
+            let last = rows.len().checked_sub(1).ok_or(CronError::SchedulePageCapacity(
+                "Schedule page cannot fit its first row and cursor; use view=ids or a larger response allowance",
+            ))?;
+            result.insert("next_cursor".into(), serde_json::Value::String(records[last].id.clone()));
+        }
+        result.insert("schedules".into(), serde_json::Value::Array(rows));
+        Ok(serde_json::Value::Object(result))
     }
 
     fn occurrences(&self, input: &serde_json::Value) -> Result<serde_json::Value, CronError> {
@@ -939,6 +999,75 @@ impl CronCatalog {
     }
 }
 
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ScheduleView {
+    #[default]
+    Full,
+    Ids,
+}
+
+#[derive(Deserialize)]
+struct ScheduleListQuery<'a> {
+    #[serde(borrow)]
+    cursor: Option<&'a str>,
+    limit: Option<usize>,
+    #[serde(default)]
+    view: ScheduleView,
+}
+
+impl<'a> ScheduleListQuery<'a> {
+    fn parse(input: &'a serde_json::Value) -> Result<Self, CronError> {
+        Self::deserialize(input)
+            .map_err(|_| CronError::InvalidSchedulePage("Invalid schedule list options"))
+    }
+
+    fn is_paged(&self) -> bool {
+        self.limit.is_some() || self.cursor.is_some() || self.view == ScheduleView::Ids
+    }
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ScheduleRow<'a> {
+    Full(&'a Schedule),
+    Id { id: &'a str },
+}
+
+/// Measures compact JSON against a remaining allowance without buffering a
+/// potentially oversized payload. Only accepted rows are materialized.
+#[derive(Clone, Copy)]
+struct JsonRoom(usize);
+
+impl JsonRoom {
+    fn take(&mut self, bytes: usize) -> bool {
+        if let Some(remaining) = self.0.checked_sub(bytes) {
+            self.0 = remaining;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn fits(&mut self, value: &impl Serialize) -> bool {
+        serde_json::to_writer(self, value).is_ok()
+    }
+}
+
+impl std::io::Write for JsonRoom {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.take(bytes.len()) {
+            Ok(bytes.len())
+        } else {
+            Err(std::io::Error::other("schedule page byte limit"))
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 struct OccurrenceWindow {
     after: chrono::DateTime<Utc>,
     through: Option<chrono::DateTime<Utc>>,
@@ -1009,18 +1138,24 @@ fn operations_info() -> Vec<OperationInfo> {
         op_info(
             "cron.schedules.list",
             "List configured cron schedules",
-            json!({"type": "object", "required": [], "properties": {}}),
-            json!({"type": "object", "required": ["schedules"], "properties": {"schedules": {"type": "array"}}}),
+            json!({"type": "object", "required": [], "properties": {
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                "cursor": {"type": "string", "minLength": 1},
+                "view": {"type": "string", "enum": ["full", "ids"]}
+            }}),
+            json!({"type": "object", "required": ["schedules"], "properties": {
+                "schedules": {"type": "array"}, "next_cursor": {"type": "string", "minLength": 1}
+            }}),
             "cron.schedules.read",
             RiskLevel::Low,
             SafetyTier::Safe,
             IdempotencyClass::Strict,
             AgentHint {
-                when_to_use: "List all configured cron schedules.".into(),
+                when_to_use: "Read schedules in insertion order; specify a limit for resumable pages.".into(),
                 common_mistakes: vec![
-                    "Assuming the list includes disabled schedules by default — all schedules are returned regardless of enabled state.".into(),
+                    "Follow next_cursor until it is absent; a byte-limited page may contain fewer than limit rows.".into(),
                 ],
-                examples: vec!["{}".into()],
+                examples: vec!["{}".into(), r#"{"limit":50,"view":"ids"}"#.into()],
                 related: vec![
                     CapabilityId::from_static("cron.schedules.create"),
                     CapabilityId::from_static("cron.schedules.delete"),
@@ -1333,19 +1468,40 @@ impl CronConnector {
                 reason: "Stale cron catalog lease sequence".into(),
             });
         }
+        let response_limit = if operation == "cron.schedules.list"
+            && ScheduleListQuery::parse(&req.input).map_err(|error| error.to_fcp_error())?.is_paged()
+        {
+            MAX_SCHEDULE_PAGE_BYTES
+        } else {
+            16 * 1024 * 1024
+        };
         let witness = self
             .authority
             .as_ref()
             .ok_or(FcpError::NotHandshaken)?
-            .admit_bounded(req, &resources, 16 * 1024 * 1024)?;
+            .admit_bounded(req, &resources, response_limit)?;
         // A verified lease handoff fences older callers even if the operation
         // is refused later or the process exits during response preparation.
         catalog.advance_lease(sequence)?;
-        let (output, edit) = catalog
-            .prepare_result(operation, &req.input)
-            .map_err(|e| e.to_fcp_error())?;
-        let mut response = InvokeResponse::ok(req.id.clone(), output);
+        let mut response = InvokeResponse::ok(req.id.clone(), serde_json::Value::Null);
         response.resource_uris = resources;
+        let list_room = if operation == "cron.schedules.list" {
+            response.result = Some(json!({"schedules":[]}));
+            let limit = witness.response_byte_limit().unwrap_or(response_limit);
+            let mut room = JsonRoom(usize::try_from(limit).unwrap_or(0));
+            if !room.fits(&response) {
+                return Err(CronError::SchedulePageCapacity(
+                    "Signed response allowance cannot hold an empty correlated schedule list",
+                ).to_fcp_error());
+            }
+            room.0
+        } else {
+            0
+        };
+        let (output, edit) = catalog
+            .prepare_result(operation, &req.input, list_room)
+            .map_err(|e| e.to_fcp_error())?;
+        response.result = Some(output);
         contracts()?.validate_response(&req.operation, &req.id, &response)?;
         witness.finish_response(&response)?;
         // Keep storage, reservations, and the cache serialized through commit.
@@ -1365,13 +1521,39 @@ mod tests {
             operation: &str,
             input: &serde_json::Value,
         ) -> Result<serde_json::Value, CronError> {
-            let (output, edit) = self.prepare_result(operation, input)?;
+            let (output, edit) = self.prepare_result(operation, input, MAX_SCHEDULE_PAGE_BYTES as usize)?;
             edit.apply(self);
             Ok(output)
         }
     }
 
     // -- Constructor / Default --
+
+    #[test]
+    fn schedule_page_accounts_for_the_cursor_at_the_exact_byte_boundary() {
+        let mut catalog = CronCatalog::default();
+        for name in ["a", "b"] {
+            catalog.apply_operation("cron.schedules.create", &json!({
+                "name": name, "expression": "* * * * *", "target_operation": "example.run",
+            })).unwrap();
+        }
+        let query = json!({"view":"ids", "limit":1});
+        let expected = catalog.list_schedules(&query, 1024).unwrap();
+        let bytes = serde_json::to_vec(&expected).unwrap().len() - br#"{"schedules":[]}"#.len();
+        assert!(expected["next_cursor"].is_string());
+        assert_eq!(catalog.list_schedules(&query, bytes).unwrap(), expected);
+        assert!(matches!(
+            catalog.list_schedules(&query, bytes - 1),
+            Err(CronError::SchedulePageCapacity(_))
+        ));
+
+        // A short final ID row can cost less than the proposed next_cursor.
+        let last_page = json!({"view":"ids", "limit":2});
+        let complete = catalog.list_schedules(&last_page, 1024).unwrap();
+        let final_room = serde_json::to_vec(&complete).unwrap().len() - br#"{"schedules":[]}"#.len();
+        assert!(final_room < bytes);
+        assert_eq!(catalog.list_schedules(&last_page, final_room).unwrap(), complete);
+    }
 
     #[test]
     fn connector_new() {
@@ -1836,7 +2018,7 @@ mod tests {
     #[test]
     fn list_schedules_empty() {
         let c = CronConnector::new();
-        let result = c.catalog.lock().invoke_schedules_list().unwrap();
+        let result = c.catalog.lock().list_schedules(&json!({}), MAX_SCHEDULE_PAGE_BYTES as usize).unwrap();
         assert_eq!(result["schedules"].as_array().unwrap().len(), 0);
     }
 
@@ -1937,7 +2119,7 @@ mod tests {
                 }),
             )
             .unwrap();
-        let result = c.catalog.lock().invoke_schedules_list().unwrap();
+        let result = c.catalog.lock().list_schedules(&json!({}), MAX_SCHEDULE_PAGE_BYTES as usize).unwrap();
         assert_eq!(result["schedules"].as_array().unwrap().len(), 2);
     }
 
@@ -2652,7 +2834,7 @@ mod tests {
             .lock()
             .apply_operation("cron.schedules.delete", &json!({ "schedule_id": sid }))
             .unwrap();
-        let list = c.catalog.lock().invoke_schedules_list().unwrap();
+        let list = c.catalog.lock().list_schedules(&json!({}), MAX_SCHEDULE_PAGE_BYTES as usize).unwrap();
         assert_eq!(list["schedules"].as_array().unwrap().len(), 0);
     }
 

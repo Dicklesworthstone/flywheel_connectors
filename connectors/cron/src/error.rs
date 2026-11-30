@@ -21,6 +21,14 @@ pub enum CronError {
     #[error("Invalid cron occurrence query: {0}")]
     InvalidOccurrenceQuery(&'static str),
 
+    /// Invalid pagination options or an unavailable cursor.
+    #[error("Invalid schedule page: {0}")]
+    InvalidSchedulePage(&'static str),
+
+    /// The response budget cannot hold the requested list or its first row.
+    #[error("Schedule list exceeds available capacity: {0}")]
+    SchedulePageCapacity(&'static str),
+
     /// Schedule not found
     #[error("Schedule not found: {schedule_id}")]
     ScheduleNotFound { schedule_id: String },
@@ -47,9 +55,12 @@ impl CronError {
                 code: 1003,
                 message: format!("Invalid cron expression: {expression}"),
             },
-            Self::InvalidOccurrenceQuery(reason) => FcpError::InvalidRequest {
+            Self::InvalidOccurrenceQuery(reason) | Self::InvalidSchedulePage(reason) => FcpError::InvalidRequest {
                 code: 1003,
                 message: (*reason).into(),
+            },
+            Self::SchedulePageCapacity(reason) => FcpError::ResourceExhausted {
+                resource: (*reason).into(),
             },
             Self::ScheduleNotFound { schedule_id } => FcpError::ResourceNotFound {
                 resource: format!("schedule:{schedule_id}"),

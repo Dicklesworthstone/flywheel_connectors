@@ -5,7 +5,7 @@ min_mesh_version = "2.0.0"
 min_protocol = "fcp2-sym/2.0"
 protocol_features = []
 max_datagram_bytes = 65000
-interface_hash = "blake3-256:fcp.interface.v2:8593f8e3fce1e2cb1de0ec00d84d50fcd328fc0c0df9d824b9e0d87ee4b9169b"
+interface_hash = "blake3-256:fcp.interface.v2:83c4a677f2d75bbafe642afb1a70682ca2c484706be393de9cb682f0d0e5fa4d"
 
 [connector]
 id = "fcp.cron"
@@ -231,12 +231,29 @@ idempotency = "strict"
 required = []
 type = "object"
 
+[provides.operations."cron.schedules.list".input_schema.properties.limit]
+type = "integer"
+minimum = 1
+maximum = 100
+
+[provides.operations."cron.schedules.list".input_schema.properties.cursor]
+type = "string"
+minLength = 1
+
+[provides.operations."cron.schedules.list".input_schema.properties.view]
+type = "string"
+enum = ["full", "ids"]
+
 [provides.operations."cron.schedules.list".output_schema]
 required = ["schedules"]
 type = "object"
 
 [provides.operations."cron.schedules.list".output_schema.properties.schedules]
 type = "array"
+
+[provides.operations."cron.schedules.list".output_schema.properties.next_cursor]
+type = "string"
+minLength = 1
 
 [provides.operations."cron.schedules.list".network_constraints]
 host_allow = ["localhost.localdomain"]
@@ -257,11 +274,11 @@ total_timeout_ms = 10000
 max_response_bytes = 1048576
 
 [provides.operations."cron.schedules.list".ai_hints]
-when_to_use = "List all configured cron schedules."
+when_to_use = "Read schedules in insertion order; specify a limit for resumable pages."
 common_mistakes = [
-    "Assuming the list includes disabled schedules by default — all schedules are returned regardless of enabled state.",
+    "Follow next_cursor until it is absent; a byte-limited page may contain fewer than limit rows.",
 ]
-examples = ["{}"]
+examples = ["{}", '{"limit":50,"view":"ids"}']
 related = [
     "cron.schedules.create",
     "cron.schedules.delete",

@@ -1503,6 +1503,8 @@ fn native_sqlite_refused_settlement_and_reconfiguration_preserve_committed_state
     let schedules = owner.invoke(&first, 1, "cron.schedules.list", json!({})).unwrap();
     assert_eq!(schedules["schedules"].as_array().unwrap().len(), 2);
     assert_eq!(history["executions"].as_array().unwrap().len(), 3);
+    let first_page = owner.invoke(&first, 1, "cron.schedules.list", json!({"limit":1})).unwrap();
+    assert_eq!(first_page["next_cursor"], schedules["schedules"][0]["id"]);
     // Admission of a newer writer fences the old one even when settlement
     // refuses the response; the proposed third schedule must never appear.
     let unpaid = unsettled_create(&first, 29);
@@ -1514,6 +1516,10 @@ fn native_sqlite_refused_settlement_and_reconfiguration_preserve_committed_state
     let mut reopened = NativeCron::spawn(Some(root.path()));
     let second = reopened.ready(config.clone());
     assert!(reopened.invoke(&second, 28, "cron.trigger", target).is_err());
+    let resumed = reopened.invoke(&second, 29, "cron.schedules.list", json!({
+        "cursor": first_page["next_cursor"], "limit": 1,
+    })).unwrap();
+    assert_eq!(resumed, json!({"schedules": [schedules["schedules"][1]]}));
     assert_eq!(reopened.invoke(&second, 29, "cron.schedules.list", json!({})).unwrap(), schedules);
     assert_eq!(reopened.invoke(&second, 29, "cron.executions.list", json!({})).unwrap(), history);
     let third = reopened.ready(sqlite_config(3, 1));
@@ -1593,4 +1599,100 @@ async fn occurrence_queries_bind_the_resource_and_page_utc_times_without_trigger
         }
     }
     assert_eq!(c.execution_count(), 0);
+}
+
+#[fcp_async_core::runtime::test]
+async fn schedule_pages_preserve_complete_legacy_lists_and_bound_explicit_pages() {
+    let mut connector = setup_connector().await;
+    for i in 0..6 {
+        let mut input = schedule_input(&format!("job-{i}"));
+        // Escaped bytes on the wire count even when the in-memory string is shorter.
+        input["payload"] = json!({"body": "\"".repeat(110_000)});
+        invoke(&mut connector, json!({"operation": "cron.schedules.create", "input": input})).await.unwrap();
+    }
+    let op = "cron.schedules.list";
+    let all = invoke(&mut connector, json!({"operation": op, "input": {}})).await.unwrap();
+    let expected = all["schedules"].as_array().unwrap();
+    assert_eq!(expected.len(), 6);
+    assert!(all.get("next_cursor").is_none());
+    assert!(serde_json::to_vec(&all).unwrap().len() > 1024 * 1024);
+
+    let request = signed(connector.instance_id().as_str(), op, json!({"limit": 100}), CapabilityConstraints::default());
+    let envelope = connector.handle_invoke(request).await.unwrap();
+    assert!(serde_json::to_vec(&envelope).unwrap().len() <= 1024 * 1024);
+    let first = envelope["result"]["schedules"].as_array().unwrap();
+    assert_eq!(first.len(), 4);
+    assert_eq!(first.as_slice(), &expected[..4]);
+    let cursor = &envelope["result"]["next_cursor"];
+    assert_eq!(cursor, &expected[3]["id"]);
+    let last = invoke(&mut connector, json!({"operation": op, "input": {"cursor": cursor}})).await.unwrap();
+    assert_eq!(last["schedules"].as_array().unwrap().as_slice(), &expected[4..]);
+    assert!(last.get("next_cursor").is_none());
+
+    invoke(&mut connector, json!({"operation": "cron.schedules.delete", "input": {"schedule_id": cursor}})).await.unwrap();
+    assert!(invoke(&mut connector, json!({"operation": op, "input": {"cursor": cursor}})).await.is_err());
+    assert_eq!(simulate(&connector, op, json!({"cursor": cursor})).await.unwrap()["would_succeed"], false);
+}
+
+#[fcp_async_core::runtime::test]
+async fn schedule_page_uses_the_signed_byte_allowance_and_keeps_catalog_scope() {
+    let mut connector = setup_connector().await;
+    let mut ids = Vec::new();
+    for i in 0..6 {
+        let mut input = schedule_input(&format!("small-{i}"));
+        input["payload"] = json!({"body": "x".repeat(3000)});
+        let created = invoke(&mut connector, json!({"operation": "cron.schedules.create", "input": input})).await.unwrap();
+        ids.push(created["schedule_id"].clone());
+    }
+    let op = "cron.schedules.list";
+    let grant = 10_000;
+    let unpaged = signed(connector.instance_id().as_str(), op, json!({}), CapabilityConstraints {
+        max_bytes: Some(grant), ..Default::default()
+    });
+    let refusal = connector.handle_invoke(unpaged).await.unwrap_err();
+    assert!(refusal.to_string().contains("specify a limit"));
+    let request = signed(connector.instance_id().as_str(), op, json!({"limit": 100}), CapabilityConstraints {
+        max_bytes: Some(grant), ..Default::default()
+    });
+    let typed: fcp_core::InvokeRequest = serde_json::from_value(request.clone()).unwrap();
+    let request_bytes = serde_json::to_vec(&typed).unwrap().len();
+    let response = connector.handle_invoke(request).await.unwrap();
+    let charged = request_bytes + serde_json::to_vec(&response).unwrap().len();
+    assert!(u64::try_from(charged).unwrap() <= grant);
+    let count = response["result"]["schedules"].as_array().unwrap().len();
+    assert!((1..ids.len()).contains(&count));
+    assert_eq!(response["result"]["next_cursor"], ids[count - 1]);
+    assert_eq!(response["resource_uris"], json!(["cron:schedules"]));
+
+    let ids_page = invoke(&mut connector, json!({"operation": op, "input": {
+        "limit": 2, "view": "ids", "cursor": ids[2],
+    }})).await.unwrap();
+    assert_eq!(ids_page, json!({
+        "schedules": [{"id": ids[3]}, {"id": ids[4]}], "next_cursor": ids[4],
+    }));
+    let last = invoke(&mut connector, json!({"operation": op, "input": {
+        "view": "ids", "cursor": ids[5],
+    }})).await.unwrap();
+    assert_eq!(last, json!({"schedules":[]}));
+
+    let denied = signed(connector.instance_id().as_str(), op, json!({"cursor": ids[0]}), CapabilityConstraints {
+        resource_allow: vec![format!("cron:schedule:{}", ids[0].as_str().unwrap())], ..Default::default()
+    });
+    assert!(connector.handle_invoke(denied).await.is_err());
+    for invalid in [json!({"limit":0}), json!({"limit":101}), json!({"view":"unknown"}), json!({"cursor":""})] {
+        assert!(invoke(&mut connector, json!({"operation":op,"input":invalid})).await.is_err());
+    }
+}
+
+#[fcp_async_core::runtime::test]
+async fn ids_view_can_enumerate_a_row_larger_than_a_page() {
+    let mut connector = setup_connector().await;
+    let mut input = schedule_input("oversize");
+    input["payload"] = json!({"body":"x".repeat(1024 * 1024)});
+    let created = invoke(&mut connector, json!({"operation":"cron.schedules.create","input":input})).await.unwrap();
+    let op = "cron.schedules.list";
+    let error = invoke(&mut connector, json!({"operation":op,"input":{"limit":1}})).await.unwrap_err();
+    assert!(error.to_string().contains("view=ids"));
+    let ids = invoke(&mut connector, json!({"operation":op,"input":{"view":"ids"}})).await.unwrap();
+    assert_eq!(ids, json!({"schedules":[{"id":created["schedule_id"]}]}));
 }

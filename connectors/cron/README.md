@@ -157,11 +157,29 @@ The current Cron README slice documents the existing runtime surface:
 
 | Operation | Runtime shape | Capability metadata | SafetyTier | RiskLevel | Idempotency | Rationale |
 |-----------|---------------|---------------------|------------|-----------|-------------|-----------|
-| `cron.schedules.list` | local read | `cron.schedules.read` | `Safe` | `Low` | `Strict` | Returns all configured schedules, including disabled schedules. |
+| `cron.schedules.list` | local read | `cron.schedules.read` | `Safe` | `Low` | `Strict` | Returns configured schedules in insertion order, including disabled schedules. Supports bounded pages and an ID-only view. |
 | `cron.schedules.create` | local write | `cron.schedules.write` | `Risky` | `Medium` | `Strict` | Adds a catalog schedule with `name`, `expression`, `target_operation`, optional `payload`, and optional `enabled`. |
 | `cron.schedules.delete` | local write | `cron.schedules.write` | `Dangerous` | `High` | `Strict` | Removes one schedule by `schedule_id`. |
 | `cron.trigger` | local write | `cron.schedules.write` | `Risky` | `Medium` | `None` | Appends an execution record with status `triggered`; it does not dispatch the target operation. |
 | `cron.executions.list` | local read | `cron.executions.read` | `Safe` | `Low` | `Strict` | Lists execution records, optionally filtered by `schedule_id`, most recent first. |
+
+## Paging through schedules
+
+`cron.schedules.list` with `{}` returns the existing `{"schedules":[...]}` result, including full payloads, when the complete response fits the signed allowance and the connector's 16 MiB limit. To enumerate a larger catalog, request a page.
+
+```json
+{"limit": 50, "view": "full"}
+```
+
+Follow the returned `next_cursor` with the same view until the field is absent. A page may end before the requested row count to keep its complete correlated FCP response within 1 MiB and the remaining signed byte allowance.
+
+```json
+{"limit": 50, "view": "full", "cursor": "sched_<last-returned-id>"}
+```
+
+The row limit is 1–100. A cursor or `"view":"ids"` without a limit uses 100. Each ID-only row has the shape `{"id":"sched_..."}`, so callers can enumerate schedules even when one full payload exceeds a page. A small `max_bytes` grant also pays for the request, response ID, and resource URI. If the first row and its continuation cannot fit, request the ID-only view or use a grant with more bytes; reducing the row count alone cannot make that row smaller.
+
+The cursor is the ID of the last included schedule. A subsequent page starts immediately after that record in the live catalog. Inserts appear at the end, including between requests. Deleted rows disappear. If the cursor itself was deleted or is unknown, the connector returns a validation error and the caller can restart from the first page. All pages require the catalog-wide `cron:schedules` resource.
 
 ## Resource URIs
 
