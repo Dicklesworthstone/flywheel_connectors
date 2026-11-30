@@ -980,8 +980,6 @@ impl WasiRuntime {
     ///
     /// Returns an error if the runtime cannot be initialized.
     pub fn new(config: WasiConfig) -> WasiResult<Self> {
-        validate_preopened_paths(&config)?;
-
         // Configure wasmtime engine
         let mut engine_config = Config::new();
         engine_config.wasm_component_model(true);
@@ -994,7 +992,12 @@ impl WasiRuntime {
         let engine =
             Engine::new(&engine_config).map_err(|e| WasiError::EngineCreation(e.to_string()))?;
 
-        // Create linker with WASI bindings
+        Self::with_engine(config, engine)
+    }
+
+    fn with_engine(config: WasiConfig, engine: Engine) -> WasiResult<Self> {
+        validate_preopened_paths(&config)?;
+        // WASI permissions and limits belong to the new Store and its linker.
         let mut linker: Linker<WasiHostState> = Linker::new(&engine);
         wasmtime_wasi::p2::add_to_linker_async(&mut linker)
             .map_err(|e| WasiError::EngineCreation(format!("failed to add WASI: {e}")))?;
@@ -1540,6 +1543,19 @@ pub struct ValidatedComponent {
     pub has_manifest: bool,
 }
 
+impl ValidatedComponent {
+    /// Create a runner for this compiled image with a fresh sandbox policy.
+    /// Only the execution engine is shared. Each session receives its own
+    /// guest Store, preopens, network permissions and resource limits.
+    ///
+    /// # Errors
+    /// Returns an error if the policy or WASI bindings cannot be initialized.
+    pub fn runner(&self, config: WasiConfig) -> WasiResult<WasiConnectorRunner> {
+        let runtime = WasiRuntime::with_engine(config, self.component.engine().clone())?;
+        Ok(WasiConnectorRunner::from_runtime(runtime))
+    }
+}
+
 impl WasiConnectorRunner {
     /// Create a connector runner from a compiled sandbox policy.
     ///
@@ -1557,6 +1573,11 @@ impl WasiConnectorRunner {
     ///
     /// Returns an error if the runtime cannot be initialized.
     pub fn new(config: WasiConfig) -> WasiResult<Self> {
+        Ok(Self::from_runtime(WasiRuntime::new(config)?))
+    }
+
+    fn from_runtime(runtime: WasiRuntime) -> Self {
+        let config = &runtime.config;
         let fs_gate = Arc::new(FsCapabilityGate::new(
             config.readonly_paths.clone(),
             config.writable_paths.clone(),
@@ -1565,12 +1586,11 @@ impl WasiConnectorRunner {
             config.network_constraints.clone(),
             config.block_direct_network,
         ));
-        let runtime = WasiRuntime::new(config)?;
-        Ok(Self {
+        Self {
             runtime,
             fs_gate,
             net_gate,
-        })
+        }
     }
 
     /// Load a component and validate it has the expected structure.

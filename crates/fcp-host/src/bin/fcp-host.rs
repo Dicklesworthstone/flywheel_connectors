@@ -2444,7 +2444,7 @@ impl WasiConnector {
         zone_id: &ZoneId,
     ) -> HostResult<(WasiConnectorRunner, WasiConfig)> {
         let config = self.wasi_config_for_operation(operation, request_id, zone_id)?;
-        let runner = WasiConnectorRunner::new(config.clone()).map_err(|err| {
+        let runner = self.component.compiled.runner(config.clone()).map_err(|err| {
             HostError::RegistryError(format!(
                 "WASI runtime initialization failed for connector `{}` operation `{}`: {err}",
                 self.summary.id, operation

@@ -483,6 +483,10 @@ fn pinned_wasi_admission_verifies_exact_bytes_and_retained_lifecycle_snapshot() 
         &connector.component.bytes,
         &restarted.component.bytes
     ));
+    assert!(Arc::ptr_eq(
+        &connector.component.compiled,
+        &restarted.component.compiled
+    ));
     assert!(
         WasiConnector::new(
             config.clone(),
@@ -2273,6 +2277,26 @@ async fn abandoned_wasi_disable_preserves_durable_denial_and_enable_finishes_ret
         .await
         .unwrap();
     assert_eq!(response.result.unwrap()["calls"], 1);
+}
+
+#[fcp_async_core::runtime::test(flavor = "multi_thread")]
+async fn shared_wasi_image_instantiates_with_each_guests_own_memory_limit() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = write_fixture(directory.path(), CONNECTOR);
+    let image = AdmittedWasiComponent::capture(&config).unwrap();
+    // The fixture requires eight pages. Creating a second runner on the same
+    // engine must neither inherit nor relax another guest's Store limits.
+    for (pages, allowed) in [(8, true), (7, false), (8, true)] {
+        let runner = image
+            .compiled
+            .runner(WasiConfig {
+                memory_limit_bytes: pages * 65_536,
+                ..WasiConfig::default()
+            })
+            .unwrap();
+        let result = runner.instantiate_session(&image.compiled.component).await;
+        assert_eq!(result.is_ok(), allowed);
+    }
 }
 
 #[test]

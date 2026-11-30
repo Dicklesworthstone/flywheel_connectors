@@ -22,6 +22,7 @@ const MAX_COMPONENT_BYTES: u64 = 64 * 1024 * 1024;
 pub(super) struct AdmittedWasiComponent {
     bytes: Arc<Vec<u8>>,
     digest: [u8; 32],
+    pub(super) compiled: Arc<fcp_sandbox::ValidatedComponent>,
 }
 
 impl fmt::Debug for AdmittedWasiComponent {
@@ -50,34 +51,37 @@ impl AdmittedWasiComponent {
         if bytes.is_empty() || bytes.len() as u64 > MAX_COMPONENT_BYTES {
             return Err(component_source_error(config));
         }
-        let component = Self {
-            digest: *blake3::hash(&bytes).as_bytes(),
-            bytes: Arc::new(bytes),
-        };
-        component.require_pin(config)?;
+        Self::verify_bytes(config, &bytes)?;
         let runner = WasiConnectorRunner::new(WasiConfig::default()).map_err(|error| {
             HostError::RegistryError(format!(
                 "WASI connector '{}' admission could not initialize executable validation: {error}",
                 config.id
             ))
         })?;
-        runner
-            .load_fcp_component(component.bytes.as_ref())
+        let compiled = runner
+            .load_fcp_component(&bytes)
             .map_err(|error| {
                 HostError::RegistryError(format!(
                     "WASI connector '{}' failed executable admission before inventory publication: {error}",
                     config.id
                 ))
             })?;
-        Ok(component)
+        Ok(Self {
+            digest: *blake3::hash(&bytes).as_bytes(),
+            bytes: Arc::new(bytes),
+            compiled: Arc::new(compiled),
+        })
     }
 
-    /// Check the bytes that guest compilation will consume, including retained
-    /// lifecycle snapshots. Never authorize a second read of the source path.
+    /// Check the exact bytes from which the retained executable was compiled.
     pub(super) fn require_pin(&self, config: &ConnectorConfig) -> HostResult<()> {
+        Self::verify_bytes(config, self.bytes.as_ref())
+    }
+
+    fn verify_bytes(config: &ConnectorConfig, bytes: &[u8]) -> HostResult<()> {
         if let Some(pin) = config.binary_sha256.as_deref() {
             ExecutableDigest::parse(pin)
-                .and_then(|digest| digest.verify_bytes(self.bytes.as_ref()))
+                .and_then(|digest| digest.verify_bytes(bytes))
                 .map_err(|error| {
                     HostError::RegistryError(format!(
                         "WASI connector '{}' pinned component admission failed: {error}",
@@ -422,13 +426,10 @@ impl WasiConnector {
                 .min(verified_rollback::ROLLBACK_TIMEOUT),
             ..WasiConfig::default()
         };
-        let runner = WasiConnectorRunner::new(probe)
+        let runner = self.component.compiled.runner(probe)
             .map_err(|_| unavailable("verified WASI rollback could not initialize its probe"))?;
-        let component = runner
-            .load_fcp_component(self.component.bytes.as_ref())
-            .map_err(|_| unavailable("verified WASI rollback could not load the admitted image"))?;
         let mut guest = runner
-            .instantiate_session(&component.component)
+            .instantiate_session(&self.component.compiled.component)
             .await
             .map_err(|_| unavailable("verified WASI rollback could not instantiate its probe"))?;
         let empty = json!({});
@@ -536,13 +537,8 @@ impl WasiConnector {
             guest
         } else {
             let (runner, _) = self.runner_for_operation(operation, "", zone)?;
-            let validated = runner
-                .load_and_validate(self.component.bytes.as_ref())
-                .map_err(|_| {
-                    unavailable("WASI component cannot be loaded for session preparation")
-                })?;
             let mut runtime = runner
-                .instantiate_session(&validated.component)
+                .instantiate_session(&self.component.compiled.component)
                 .await
                 .map_err(|_| {
                     unavailable("WASI component does not provide the required FCP dispatch ABI")
