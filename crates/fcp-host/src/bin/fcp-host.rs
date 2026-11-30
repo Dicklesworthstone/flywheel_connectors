@@ -14581,7 +14581,9 @@ async fn connector_inventory_apply_handler(
     })?;
 
     let _transaction = state.registry.inventory_transaction.lock().await;
-    let previous_configs = read_connector_configs_file(&connectors_file).map_err(map_host_error)?;
+    let previous_configs = admitted_managed_inventory(&state.registry, &connectors_file)
+        .await
+        .map_err(map_host_error)?;
     let mut next_configs = previous_configs.clone();
     let previous = previous_configs
         .iter()
@@ -14957,10 +14959,17 @@ async fn apply_connector_config_payload_locked(
             current_config_revision_id(&current_context),
         )?;
     }
-    let patch_inventory = if expected_payload_digest.is_some() {
-        Some(current_managed_config_patch_inventory(state).await?)
-    } else {
-        None
+    // A full replacement and even a no-op response must observe the same
+    // admitted base as a patch. An unrelated disk edit belongs to reload.
+    let managed = match state.connectors_file.as_deref() {
+        Some(path) => Some((path, admitted_managed_inventory(&state.registry, path).await?)),
+        None if expected_payload_digest.is_some() => {
+            return Err(HostError::Unavailable(
+                "live connector config mutation requires FCP_HOST_CONNECTORS_FILE to be configured"
+                    .to_owned(),
+            ));
+        }
+        None => None,
     };
 
     let candidate = SanitizedConnectorConfig::from_payload(payload.clone())
@@ -14982,21 +14991,17 @@ async fn apply_connector_config_payload_locked(
         });
     }
 
-    let connectors_file = state.connectors_file.clone().ok_or_else(|| {
+    let (connectors_file, previous_configs) = managed.ok_or_else(|| {
         HostError::Unavailable(
             "live connector config mutation requires FCP_HOST_CONNECTORS_FILE to be configured"
                 .to_string(),
         )
     })?;
-    let previous_configs = match patch_inventory {
-        Some(configs) => configs,
-        None => read_connector_configs_file(&connectors_file)?,
-    };
     let next_configs = next_inventory_with_config(previous_configs.clone(), connector_id, payload)?;
 
     let apply = state
         .registry
-        .apply_managed_configs(&connectors_file, &previous_configs, &next_configs, &state.lifecycle)
+        .apply_managed_configs(connectors_file, &previous_configs, &next_configs, &state.lifecycle)
         .await?;
 
     let current_inventory = state.registry.inventory().await;
@@ -15007,7 +15012,7 @@ async fn apply_connector_config_payload_locked(
         None => {
             let rollback_note = rollback_connector_inventory(
                 state,
-                &connectors_file,
+                connectors_file,
                 &next_configs,
                 &previous_configs,
             )
@@ -15025,7 +15030,7 @@ async fn apply_connector_config_payload_locked(
         Err(err) => {
             let rollback_note = rollback_connector_inventory(
                 state,
-                &connectors_file,
+                connectors_file,
                 &next_configs,
                 &previous_configs,
             )
@@ -15050,7 +15055,7 @@ async fn apply_connector_config_payload_locked(
         Err(err) => {
             let rollback_note = rollback_connector_inventory(
                 state,
-                &connectors_file,
+                connectors_file,
                 &next_configs,
                 &previous_configs,
             )
@@ -15080,8 +15085,8 @@ async fn apply_connector_config_payload_locked(
 
 const CONFIG_PATCH_STALE: &str =
     "configuration changed since the snapshot; read current configuration before patching";
-const CONFIG_PATCH_FILE_STALE: &str =
-    "managed connector file differs from live inventory; reconcile it before patching";
+const MANAGED_INVENTORY_STALE: &str =
+    "managed connector file differs from live inventory; reload it before applying changes";
 
 fn ensure_config_patch_precondition(
     context: &ConnectorConfigContext,
@@ -15097,7 +15102,7 @@ fn ensure_config_patch_precondition(
     Ok(())
 }
 
-fn ensure_config_patch_inventory_matches(
+fn ensure_managed_inventory_matches(
     live: &[ConnectorConfig],
     persisted: &[ConnectorConfig],
 ) -> HostResult<()> {
@@ -15115,7 +15120,7 @@ fn ensure_config_patch_inventory_matches(
         || persisted_by_id.len() != persisted.len()
         || live_by_id != persisted_by_id
     {
-        return Err(HostError::InvalidFilter(CONFIG_PATCH_FILE_STALE.to_owned()));
+        return Err(HostError::InvalidFilter(MANAGED_INVENTORY_STALE.to_owned()));
     }
     Ok(())
 }
@@ -15129,15 +15134,22 @@ async fn current_managed_config_patch_inventory(
                 .to_owned(),
         )
     })?;
+    admitted_managed_inventory(&state.registry, path).await
+}
+
+async fn admitted_managed_inventory(
+    registry: &SubprocessRegistry,
+    path: &StdPath,
+) -> HostResult<Vec<ConnectorConfig>> {
     let persisted = read_connector_configs_file(path)?;
-    ensure_config_patch_inventory_matches(&state.registry.inventory().await, &persisted)?;
+    ensure_managed_inventory_matches(&registry.inventory().await, &persisted)?;
     Ok(persisted)
 }
 
 fn map_config_patch_error(error: HostError) -> (StatusCode, String) {
     match &error {
         HostError::InvalidFilter(message)
-            if message == CONFIG_PATCH_STALE || message == CONFIG_PATCH_FILE_STALE =>
+            if message == CONFIG_PATCH_STALE || message == MANAGED_INVENTORY_STALE =>
         {
             return (StatusCode::CONFLICT, message.clone());
         }
@@ -21733,6 +21745,9 @@ const fn host_error_status(err: &HostError) -> StatusCode {
 }
 
 fn map_host_error(err: HostError) -> (StatusCode, String) {
+    if matches!(&err, HostError::InvalidFilter(message) if message == MANAGED_INVENTORY_STALE) {
+        return (StatusCode::CONFLICT, MANAGED_INVENTORY_STALE.to_owned());
+    }
     (host_error_status(&err), err.to_string())
 }
 
@@ -41447,12 +41462,48 @@ done"#;
             .unwrap_err();
             assert_eq!(
                 error,
-                (StatusCode::CONFLICT, CONFIG_PATCH_FILE_STALE.to_owned())
+                (StatusCode::CONFLICT, MANAGED_INVENTORY_STALE.to_owned())
             );
             assert_eq!(std::fs::read(path).unwrap(), bytes);
             assert_eq!(state.registry.inventory().await, live);
             assert_eq!(state.registry.version(), version);
         }
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn ordinary_admin_writes_never_adopt_unrelated_disk_edits() {
+        let payload = json!({"timeout": 10});
+        let (_directory, state, id) = config_patch_fixture(payload.clone()).await;
+        let path = state.connectors_file.as_ref().unwrap();
+        let live = state.registry.inventory().await;
+        let mut external = live.clone();
+        external.push(dispatcher_test_config("fcp.test.unrelated:utility:1.0.0"));
+        write_connector_configs_file(path, &external).unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        let version = state.registry.version();
+
+        for dry_run in [true, false] {
+            let err = connector_inventory_apply_handler(
+                State(Arc::clone(&state)),
+                Json(ConnectorInventoryMutationRequest {
+                    kind: ConnectorInventoryMutationKind::Update,
+                    connector: live[0].clone(),
+                    dry_run,
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, (StatusCode::CONFLICT, MANAGED_INVENTORY_STALE.to_owned()));
+        }
+        for candidate in [payload, json!({"timeout": 20})] {
+            let err = apply_connector_config_payload(&state, &id, candidate, None, None, None)
+                .await
+                .unwrap_err();
+            assert_eq!(map_host_error(err).0, StatusCode::CONFLICT);
+        }
+        assert_eq!(state.registry.version(), version);
+        assert_eq!(state.registry.inventory().await, live);
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
 
     #[fcp_async_core::runtime::test]
