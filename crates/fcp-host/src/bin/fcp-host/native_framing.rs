@@ -12,7 +12,7 @@ pub(super) const CONTROL_RESPONSE_BYTES: usize = 64 * 1024;
 // The checkpoint payload has its own strict 64 KiB validator. Its transport
 // frame also contains the JSON-RPC version, request id, result key and newline.
 const CHECKPOINT_RESPONSE_BYTES: usize = fcp_core::MAX_CONNECTOR_CHECKPOINT_MESSAGE_BYTES;
-const INTROSPECTION_RESPONSE_BYTES: usize = 1024 * 1024;
+pub(super) const INTROSPECTION_RESPONSE_BYTES: usize = 1024 * 1024;
 pub(super) const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Validate the reply envelope after its transport ID has matched. In

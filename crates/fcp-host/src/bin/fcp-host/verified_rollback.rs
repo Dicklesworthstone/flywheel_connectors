@@ -170,7 +170,10 @@ async fn verify_prepared_catalog(
     entry: &RegistryEntry,
     connector_id: &ConnectorId,
 ) -> HostResult<()> {
-    let introspection = entry.connector.introspect().await?;
+    let introspection = match &entry.connector {
+        ConnectorRuntime::Wasi(wasi) => wasi.rollback_introspection().await?,
+        other => other.introspect().await?,
+    };
     let mut names = std::collections::HashSet::new();
     for operation in &introspection.operations {
         let tool = ToolDescriptor::from(operation);
@@ -393,4 +396,50 @@ pub(super) async fn execute_locked(
         registry_version, runtime_restored: true, desired_state,
     };
     Ok(CompletedRollback { response, record })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[fcp_async_core::runtime::test(flavor = "multi_thread")]
+    async fn active_wasi_rollback_compares_guest_catalog_with_manifest() {
+        const CONNECTOR: &str = "fcp.test.wasi-rollback:utility:1.0.0";
+
+        let directory = tempfile::tempdir().unwrap();
+        let id = ConnectorId::from_static(CONNECTOR);
+        let config = wasi_connector::write_test_fixture(directory.path(), CONNECTOR);
+        let manifest_path = config.manifest_path.as_ref().unwrap();
+        let original = std::fs::read_to_string(manifest_path).unwrap();
+        let mut drifted = ConnectorManifest::parse_str(&original).unwrap();
+        drifted
+            .provides
+            .operations
+            .get_mut("test.echo")
+            .unwrap()
+            .output_schema = json!({"type": "string"});
+        drifted.manifest.interface_hash = drifted.compute_interface_hash().unwrap();
+        let drifted = toml::to_string(&drifted).unwrap();
+
+        for (source, should_match) in [(original, true), (drifted, false)] {
+            std::fs::write(manifest_path, source).unwrap();
+            let registry = SubprocessRegistry::from_configs(vec![config.clone()], None)
+                .await
+                .unwrap();
+            let (entry, _) = lifecycle_runtime::selected_entry(&registry, &id)
+                .await
+                .unwrap();
+            let ConnectorRuntime::Wasi(wasi) = &entry.connector else {
+                panic!("expected a WASI deployment");
+            };
+            let observed = verify_prepared_catalog(&entry, &id).await;
+            if should_match {
+                observed.expect("real component implements the declared operations");
+            } else {
+                let error = observed.expect_err("manifest cannot attest its own output schema");
+                assert!(error.to_string().contains("output_schema"), "{error}");
+            }
+            assert!(!wasi.sessions.has_ready_session());
+        }
+    }
 }

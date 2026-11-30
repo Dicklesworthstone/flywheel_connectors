@@ -35,6 +35,8 @@
     (data (i32.const 448) "noncanonical")
     (data (i32.const 464) "oversized")
     (data (i32.const 480) "trailing")
+    (data (i32.const 576) "introspect")
+    (data (i32.const 24576) "{{CATALOG}}")
     (data (i32.const 498) "\01")
     (data (i32.const 510) "\78\25inst_")
     (data (i32.const 1024) "{{CONFIG}}")
@@ -159,6 +161,8 @@
             (global.set $configured (i32.const 1))
             (call $copy (i32.const 1024) (i32.const {{CONFIG_LEN}})) (br $done)))
         (if (i32.eqz (global.get $configured)) (then unreachable))
+        (if (call $equals (local.get $method) (local.get $method_len) (i32.const 576) (i32.const 10))
+          (then (call $copy (i32.const 24576) (i32.const {{CATALOG_LEN}})) (br $done)))
         (if (call $equals (local.get $method) (local.get $method_len) (i32.const 144) (i32.const 9))
           (then
             (local.set $nonce (call $field (local.get $request) (i32.const 96) (i32.const 5)))

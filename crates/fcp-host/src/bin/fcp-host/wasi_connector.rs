@@ -407,6 +407,47 @@ impl WasiConnector {
         Ok(SessionRetirement::Retired(instance_id))
     }
 
+    /// Observe the admitted component's own catalog before replacing a live
+    /// deployment. Discovery uses host-authored metadata and cannot provide
+    /// this evidence. The probe has no operation session, mounted paths,
+    /// environment, inherited stdio, network, or capability token.
+    pub(super) async fn rollback_introspection(&self) -> HostResult<Introspection> {
+        let sandbox = self.manifest.sandbox.as_ref().ok_or_else(|| {
+            unavailable("verified WASI rollback requires admitted sandbox limits")
+        })?;
+        let probe = WasiConfig {
+            memory_limit_bytes: u64::from(sandbox.memory_mb.min(64)) * 1024 * 1024,
+            max_fuel: 10_000_000,
+            wall_clock_timeout: Duration::from_millis(sandbox.wall_clock_timeout_ms)
+                .min(verified_rollback::ROLLBACK_TIMEOUT),
+            ..WasiConfig::default()
+        };
+        let runner = WasiConnectorRunner::new(probe)
+            .map_err(|_| unavailable("verified WASI rollback could not initialize its probe"))?;
+        let component = runner
+            .load_fcp_component(self.component.bytes.as_ref())
+            .map_err(|_| unavailable("verified WASI rollback could not load the admitted image"))?;
+        let mut guest = runner
+            .instantiate_session(&component.component)
+            .await
+            .map_err(|_| unavailable("verified WASI rollback could not instantiate its probe"))?;
+        let empty = json!({});
+        let _: Value = call(
+            &mut guest,
+            "configure",
+            self.config.config.as_ref().unwrap_or(&empty),
+            CONTROL_BYTES,
+        )
+        .await?;
+        call(
+            &mut guest,
+            "introspect",
+            &empty,
+            native_framing::INTROSPECTION_RESPONSE_BYTES,
+        )
+        .await
+    }
+
     pub(super) fn admitted_introspection(&self) -> HostResult<Introspection> {
         if self.manifest.source.is_none() || self.manifest.operation_authorities.is_empty() {
             return Err(unavailable(

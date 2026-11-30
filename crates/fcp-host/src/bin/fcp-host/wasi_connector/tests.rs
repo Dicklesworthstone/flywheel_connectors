@@ -24,7 +24,7 @@ fn split_fragment<'a>(bytes: &'a [u8], marker: &[u8]) -> (&'a [u8], &'a [u8]) {
 
 fn insert_fragment(component: &mut String, name: &str, bytes: &[u8]) {
     assert!(
-        bytes.len() <= 1024,
+        bytes.len() <= if name == "CATALOG" { 8192 } else { 1024 },
         "fixture data segments must not overlap"
     );
     let escaped = bytes
@@ -43,6 +43,32 @@ fn component_fixture() -> String {
         "CONFIG",
         &encode(&json!({"status": "configured"})).unwrap(),
     );
+
+    let operations = [ECHO, OTHER]
+        .into_iter()
+        .map(|id| fcp_core::OperationInfo {
+            id: OperationId::from_static(id),
+            summary: id.into(),
+            description: None,
+            input_schema: json!({"type": "object"}),
+            output_schema: json!({"type": "object"}),
+            capability: CapabilityId::from_static(CAPABILITY),
+            risk_level: RiskLevel::Low,
+            safety_tier: SafetyTier::Safe,
+            idempotency: IdempotencyClass::None,
+            ai_hints: AgentHint::default(),
+            rate_limit: None,
+            requires_approval: Some(ApprovalMode::None),
+        })
+        .collect();
+    let catalog = Introspection {
+        operations,
+        events: Vec::new(),
+        resource_types: Vec::new(),
+        auth_caps: None,
+        event_caps: None,
+    };
+    insert_fragment(&mut component, "CATALOG", &encode(&catalog).unwrap());
 
     let nonce = [0_u8; 32];
     let handshake: HandshakeResponse = serde_json::from_value(json!({
