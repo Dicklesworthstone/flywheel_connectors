@@ -1,6 +1,6 @@
 //! Garbage collection for FCP stores (NORMATIVE).
 //!
-//! Implements reachability-based GC from `FCP_Specification_V3.md` §6.5
+//! Implements reachability-based GC from `FCP_Specification_V3.md` §3.3.3, §6.5
 //! (Zone Checkpoints) and Appendix Z (Coverage and Repair Playbook).
 
 use std::collections::{HashSet, VecDeque};
@@ -121,7 +121,7 @@ pub struct GcTranscript {
     pub current_time: u64,
     /// Current authoritative checkpoint root, if any.
     pub checkpoint_root: Option<ObjectId>,
-    /// Number of GC roots considered by the collector.
+    /// Number of roots supplied by the caller (checkpoint and explicit pins).
     pub root_count: usize,
     /// Per-object decisions in deterministic object-ID order.
     pub decisions: Vec<GcDecision>,
@@ -253,7 +253,7 @@ impl GarbageCollector {
     /// Run garbage collection on a zone (NORMATIVE algorithm).
     ///
     /// # Algorithm
-    /// 1. Compute root set from zone checkpoint + local pins
+    /// 1. Compute roots from the zone checkpoint, local pins, and policy-live leases
     /// 2. Mark phase: traverse refs from roots
     /// 3. Sweep phase: evict unreachable non-pinned objects
     ///
@@ -373,39 +373,61 @@ impl GarbageCollector {
         store: &dyn ObjectStore,
         current_time: u64,
     ) -> Result<SweepPlan, GcError> {
-        // 1. Seed BFS queue directly from root iterator (zero-allocation).
-        // 2. Mark phase: traverse refs from roots
-        let mut visited = HashSet::new();
-        let mut live = HashSet::new();
-        let mut queue: VecDeque<ObjectId> = roots.root_iter().collect();
+        let mut all_objects = store.list_zone(zone_id).await;
+        all_objects.sort_unstable();
+        let mut inventory = Vec::with_capacity(all_objects.len());
+        let mut visited = roots.all_roots();
+        let mut queue: VecDeque<ObjectId> = visited.iter().copied().collect();
 
-        while let Some(object_id) = queue.pop_front() {
-            if visited.insert(object_id) {
-                let header = match store.get_header(&object_id).await {
-                    Ok(header) => header,
-                    Err(err) => match err {
-                        ObjectStoreError::NotFound(_) => {
-                            if roots.is_root(&object_id) {
-                                return Err(GcError::InvalidRoot(object_id));
-                            }
-                            continue;
-                        }
-                        other => return Err(GcError::ObjectStore(other)),
-                    },
-                };
-
-                if header.zone_id != *zone_id {
-                    if roots.is_root(&object_id) {
-                        return Err(GcError::InvalidRoot(object_id));
-                    }
-                    continue;
+        // A locally retained object may be the only owner of its dependencies.
+        // Seed its references even when it was not supplied as an explicit
+        // root. Keeping the root itself under its retention reason preserves
+        // the distinction between a local hold and a reachable reference.
+        for object_id in all_objects {
+            let retention = store.get_storage_meta(&object_id).await?.retention;
+            let held = match retention {
+                RetentionClass::Pinned => true,
+                RetentionClass::Lease { expires_at } => {
+                    self.config.enforce_lease_expiry && expires_at > current_time
                 }
-
-                live.insert(object_id);
-
-                // Follow refs (NOT foreign_refs - those are handled by foreign zone's GC)
-                queue.extend(header.refs.iter().copied());
+                RetentionClass::Ephemeral => false,
+            };
+            if held && !roots.is_root(&object_id) {
+                let header = store.get_header(&object_id).await?;
+                if header.zone_id != *zone_id {
+                    return Err(GcError::InvalidRoot(object_id));
+                }
+                queue.extend(header.refs.into_iter().filter(|id| visited.insert(*id)));
             }
+            inventory.push((object_id, retention));
+        }
+
+        let mut live = HashSet::new();
+        while let Some(object_id) = queue.pop_front() {
+            let header = match store.get_header(&object_id).await {
+                Ok(header) => header,
+                Err(err) => match err {
+                    ObjectStoreError::NotFound(_) => {
+                        if roots.is_root(&object_id) {
+                            return Err(GcError::InvalidRoot(object_id));
+                        }
+                        continue;
+                    }
+                    other => return Err(GcError::ObjectStore(other)),
+                },
+            };
+
+            if header.zone_id != *zone_id {
+                if roots.is_root(&object_id) {
+                    return Err(GcError::InvalidRoot(object_id));
+                }
+                continue;
+            }
+
+            live.insert(object_id);
+
+            // Follow refs (NOT foreign_refs - those are handled by foreign zone's GC)
+            queue.extend(header.refs.into_iter().filter(|id| visited.insert(*id)));
         }
 
         // 3. Sweep planning phase: identify unreachable non-pinned objects first so
@@ -413,19 +435,15 @@ impl GarbageCollector {
         let mut skipped_pinned_count = 0;
         let mut candidates = Vec::new();
         let checkpoint_root = roots.zone_checkpoint;
-        let mut all_objects = store.list_zone(zone_id).await;
-        all_objects.sort_unstable();
         let mut transcript = GcTranscript {
             zone_id: zone_id.clone(),
             current_time,
             checkpoint_root,
             root_count: roots.root_count(),
-            decisions: Vec::with_capacity(all_objects.len()),
+            decisions: Vec::with_capacity(inventory.len()),
         };
 
-        for object_id in all_objects {
-            let meta = store.get_storage_meta(&object_id).await?;
-            let retention = meta.retention;
+        for (object_id, retention) in inventory {
             let (action, reason_code) = if checkpoint_root == Some(object_id) {
                 (GcDecisionAction::Keep, GcReasonCode::RootCheckpoint)
             } else if roots.pinned.contains(&object_id) {
@@ -912,6 +930,103 @@ mod tests {
             .iter()
             .find(|decision| decision.object_id == object_id)
             .unwrap_or_else(|| panic!("missing transcript entry for {object_id}"))
+    }
+
+    #[test]
+    fn gc_retention_roots_preserve_transitive_dependencies_and_symbols() {
+        let zone = test_zone();
+        let id = |value| ObjectId::from_bytes([value; 32]);
+        fcp_async_core::runtime::block_on_sync(async {
+            let store = MemoryObjectStore::new(MemoryObjectStoreConfig::default());
+            let symbols = MemorySymbolStore::new(MemorySymbolStoreConfig::default());
+            let gc = GarbageCollector::new(GcConfig::default());
+            let roots = GcRoots::new();
+            for object in [
+                test_object(1, vec![2], RetentionClass::Pinned),
+                test_object(2, vec![3], RetentionClass::Ephemeral),
+                test_object(3, vec![2], RetentionClass::Ephemeral),
+                test_object(4, vec![5], RetentionClass::Lease { expires_at: 100 }),
+                test_object(5, vec![6], RetentionClass::Ephemeral),
+                test_object(6, vec![], RetentionClass::Ephemeral),
+                test_object(7, vec![], RetentionClass::Ephemeral),
+            ] {
+                store.put(object).await.unwrap();
+            }
+            symbols
+                .put_object_meta(ObjectSymbolMeta {
+                    object_id: id(6),
+                    zone_id: zone.clone(),
+                    oti: ObjectTransmissionInfo {
+                        transfer_length: 64,
+                        symbol_size: 64,
+                        source_blocks: 1,
+                        sub_blocks: 1,
+                        alignment: 8,
+                        payload_hash: None,
+                    },
+                    source_symbols: 1,
+                    first_symbol_at: 1,
+                })
+                .await
+                .unwrap();
+
+            assert!(!gc.would_collect(&id(3), &zone, &roots, &store, 99).await);
+            assert!(!gc.would_collect(&id(6), &zone, &roots, &store, 99).await);
+            let report = gc
+                .collect_and_prune_symbols_with_transcript(&zone, &roots, &store, &symbols, 99)
+                .await
+                .unwrap();
+            assert_eq!(report.result.evicted, 1);
+            assert!(!store.exists(&id(7)).await);
+            for value in [2, 3, 5, 6] {
+                let decision = transcript_decision(&report.transcript, id(value));
+                assert_eq!(decision.action, GcDecisionAction::Keep);
+                assert_eq!(decision.reason_code, GcReasonCode::ReachableRef);
+                assert!(store.exists(&id(value)).await);
+            }
+            assert!(symbols.get_object_meta(&id(6)).await.is_ok());
+
+            // The exact expiry boundary releases only the leased branch.
+            assert!(gc.would_collect(&id(6), &zone, &roots, &store, 100).await);
+            let result = gc
+                .collect_and_prune_symbols(&zone, &roots, &store, &symbols, 100)
+                .await
+                .unwrap();
+            assert_eq!(result.evicted, 3);
+            assert_eq!(result.expired_leases, 1);
+            assert!(matches!(
+                symbols.get_object_meta(&id(6)).await,
+                Err(SymbolStoreError::ObjectNotFound(_))
+            ));
+            assert!(store.exists(&id(3)).await);
+        })
+        .expect("runtime");
+    }
+
+    #[test]
+    fn gc_aborts_before_sweeping_when_local_pin_header_is_unavailable() {
+        fcp_async_core::runtime::block_on_sync(async {
+            let store = MemoryObjectStore::new(MemoryObjectStoreConfig::default());
+            let gc = GarbageCollector::new(GcConfig::default());
+            let child = ObjectId::from_bytes([1; 32]);
+            store
+                .put(test_object(1, vec![], RetentionClass::Ephemeral))
+                .await
+                .unwrap();
+            store
+                .put(test_object(2, vec![1], RetentionClass::Pinned))
+                .await
+                .unwrap();
+            let store =
+                FaultInjectingObjectStore::new(store).with_header_io(ObjectId::from_bytes([2; 32]));
+            let result = gc.collect(&test_zone(), &GcRoots::new(), &store, 0).await;
+            assert!(matches!(
+                result,
+                Err(GcError::ObjectStore(ObjectStoreError::Io(_)))
+            ));
+            assert!(store.exists(&child).await);
+        })
+        .expect("runtime");
     }
 
     #[test]
