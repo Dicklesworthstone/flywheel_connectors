@@ -1111,7 +1111,7 @@ fn build_config_plan(
         connector.id
     );
     plan.template_reasoning.push(
-        "Config-oriented words map to `config schema`, a config mutation/read step, `config doctor`, and a final `status` check."
+        "Inspect the configuration schema and run the corresponding config primitive. After a mutation, read the active configuration back from the selected host."
             .to_owned(),
     );
     plan.steps.push(step(
@@ -1177,15 +1177,33 @@ fn build_config_plan(
         false,
         vec![],
     ));
-    plan.steps.push(step(
-        4,
-        "verify",
-        "Check connector status after the config workflow.".to_owned(),
-        vec!["fwc".to_owned(), "status".to_owned(), connector.id.clone()],
-        false,
-        false,
-        vec![],
-    ));
+    if action.verb != "get" {
+        plan.steps.push(step(
+            4,
+            "verify",
+            "Read back the selected host's active connector configuration after the change."
+                .to_owned(),
+            vec![
+                "fwc".to_owned(),
+                "config".to_owned(),
+                "get".to_owned(),
+                connector.id.clone(),
+            ],
+            false,
+            false,
+            vec![],
+        ));
+    } else {
+        plan.steps.push(step(
+            4,
+            "verify",
+            "Check connector status after the config inspection.".to_owned(),
+            vec!["fwc".to_owned(), "status".to_owned(), connector.id.clone()],
+            false,
+            false,
+            vec![],
+        ));
+    }
 
     if action.verb != "get" {
         plan.missing_information.push(CONFIG_SET_INPUT_REQUIRED.to_owned());
@@ -3838,6 +3856,9 @@ mod tests {
         for literal in ["--host", "-1", "two words"] {
             let description = format!(r#"configure the webhook for github with "{literal}""#);
             let plan = compile(&request_with_connector(&description, "github"));
+            let verification = plan.steps.last().unwrap();
+            assert_eq!(verification.argv, ["fwc", "config", "get", "github"]);
+            assert!(!verification.side_effecting);
             let mutation = plan.steps.iter().find(|step| step.side_effecting).unwrap();
             assert_eq!(
                 mutation.argv,
