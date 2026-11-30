@@ -14,6 +14,9 @@ pub enum VertexError {
     #[error("HTTP transport error: {0}")]
     Http(#[from] reqwest::Error),
 
+    #[error("Vertex response body error: {0}")]
+    ResponseBody(&'static str),
+
     #[error("JSON parse error: {0}")]
     Json(#[from] serde_json::Error),
 
@@ -62,7 +65,8 @@ impl VertexError {
                             | "rate_limit_error"
                     )
             }
-            Self::Json(_)
+            Self::ResponseBody(_)
+            | Self::Json(_)
             | Self::Unauthorized(_)
             | Self::NotFound(_)
             | Self::Async(_)
@@ -90,6 +94,13 @@ impl VertexError {
                 status_code: error.status().map(|status| status.as_u16()),
                 retryable: self.is_retryable(),
                 retry_after: self.retry_after(),
+            },
+            Self::ResponseBody(message) => FcpError::External {
+                service: "anthropic-vertex".into(),
+                message: (*message).into(),
+                status_code: None,
+                retryable: false,
+                retry_after: None,
             },
             Self::Json(error) => FcpError::Internal {
                 message: format!("JSON parse error: {error}"),

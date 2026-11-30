@@ -181,13 +181,15 @@ fn handle_request(mut stream: TcpStream, response: ResponseSpec) -> RequestObser
 
     write!(
         stream,
-        "HTTP/1.1 {} {}\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\n",
+        "HTTP/1.1 {} {}\r\ncontent-type: {}\r\nconnection: close\r\n",
         response.status,
         status_reason(response.status),
-        response.content_type,
-        response.body.len()
+        response.content_type
     )
     .expect("write response headers");
+    if !response.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-length")) {
+        write!(stream, "content-length: {}\r\n", response.body.len()).expect("write body length");
+    }
     for (name, value) in response.headers {
         write!(stream, "{name}: {value}\r\n").expect("write extra response header");
     }
@@ -593,4 +595,94 @@ fn evidence_schema_carries_connector_and_tracker_identity() {
         "anthropic-vertex-local"
     );
     assert_eq!(ZoneId::work().as_str(), "z:work");
+}
+
+#[fcp_async_core::test]
+async fn predictions_reject_oversized_and_incomplete_responses_without_replay() {
+    for op in [OP_MESSAGES_CREATE, OP_MESSAGES_STREAM] {
+        for (headers, reason) in [
+            (&[("content-length", "25000001")], "manifest byte limit"),
+            (&[("content-length", "256")], "incomplete"),
+        ] {
+            let server = LoopbackServer::start(vec![ResponseSpec {
+                status: 200,
+                content_type: "application/octet-stream",
+                headers,
+                body: "",
+            }]);
+            let key = Ed25519SigningKey::generate();
+            let mut connector = AnthropicVertexConnector::new();
+            setup_connector(&mut connector, &key, server.base_url(), 2).await;
+            let err = invoke(
+                &connector,
+                &key,
+                op,
+                json!({
+                    "model": "sonnet-4.6",
+                    "messages": [{"role": "user", "content": "local prompt"}],
+                    "max_tokens": 8
+                }),
+            )
+            .await
+            .expect_err("invalid response body");
+            assert!(matches!(
+                err,
+                FcpError::External { message, retryable: false, .. } if message.contains(reason)
+            ));
+            assert_eq!(server.join().len(), 1);
+        }
+    }
+}
+
+#[fcp_async_core::test]
+async fn chunked_prediction_enforces_the_limit_without_a_declared_length() {
+    // A valid JSON document with padding puts the limit exactly between the
+    // last accepted byte and the first rejected byte across many HTTP chunks.
+    const LIMIT: usize = 25_000_000;
+    for size in [LIMIT, LIMIT + 1] {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind chunked fixture");
+        let url = format!("http://{}", listener.local_addr().expect("local address"));
+        let writer = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept prediction");
+            drop(read_http_message(&mut stream));
+            stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n",
+            ).expect("write JSON prefix");
+            let padding = vec![b' '; 64 * 1024];
+            let mut left = size - 2;
+            while left > 0 {
+                let n = left.min(padding.len());
+                write!(stream, "{n:x}\r\n").expect("write chunk length");
+                stream.write_all(&padding[..n]).expect("write chunk");
+                stream.write_all(b"\r\n").expect("terminate chunk");
+                left -= n;
+            }
+            // The client may already have rejected the oversized final chunk.
+            let _ = stream.write_all(b"0\r\n\r\n");
+        });
+        let key = Ed25519SigningKey::generate();
+        let mut connector = AnthropicVertexConnector::new();
+        setup_connector(&mut connector, &key, &url, 0).await;
+        let result = invoke(
+            &connector,
+            &key,
+            OP_MESSAGES_CREATE,
+            json!({
+                "model": "sonnet-4.6",
+                "messages": [{"role": "user", "content": "local prompt"}],
+                "max_tokens": 8
+            }),
+        )
+        .await;
+        if size == LIMIT {
+            assert_eq!(result.expect("exact limit accepted"), json!({}));
+        } else {
+            assert!(matches!(
+                result,
+                Err(FcpError::External { message, retryable: false, .. })
+                    if message.contains("manifest byte limit")
+            ));
+        }
+        writer.join().expect("chunked response writer");
+    }
 }

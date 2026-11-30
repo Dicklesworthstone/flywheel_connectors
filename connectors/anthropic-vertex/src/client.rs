@@ -1,6 +1,7 @@
 use std::fmt;
 use std::time::Duration;
 
+use bytes::{Bytes, BytesMut};
 use fcp_async_core::ExecutionContext;
 use fcp_google_discovery::auth::GoogleMaterializedAuth;
 use fcp_sdk::ConnectorRuntime;
@@ -15,6 +16,9 @@ use crate::types::{
     PreparedVertexRequest, VertexStreamResponse, default_base_url_for_location, model_catalog,
     parse_sse_events, prepare_vertex_request, validate_path_component, vertex_messages_path,
 };
+
+// Both Vertex prediction operations have this manifest network cap.
+const MAX_PROVIDER_RESPONSE_BYTES: usize = 25_000_000;
 
 #[derive(Debug, Clone)]
 pub struct VertexClientConfig {
@@ -258,10 +262,31 @@ fn apply_google_auth(
     Ok(request.headers(header_map))
 }
 
+async fn read_prediction_body(mut response: reqwest::Response) -> VertexResult<Bytes> {
+    let too_large = || VertexError::ResponseBody("prediction response exceeds the manifest byte limit");
+    if response
+        .content_length()
+        .is_some_and(|bytes| bytes > MAX_PROVIDER_RESPONSE_BYTES as u64)
+    {
+        return Err(too_large());
+    }
+
+    let mut body = BytesMut::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| {
+        VertexError::ResponseBody("prediction response incomplete; provider outcome may be unknown")
+    })? {
+        if chunk.len() > MAX_PROVIDER_RESPONSE_BYTES - body.len() {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body.freeze())
+}
+
 async fn handle_json_response(response: reqwest::Response) -> VertexResult<Value> {
     let status = response.status();
     let retry_after = extract_retry_after(&response);
-    let bytes = response.bytes().await?;
+    let bytes = read_prediction_body(response).await?;
     if status.is_success() {
         serde_json::from_slice(&bytes).map_err(VertexError::Json)
     } else {
@@ -272,7 +297,7 @@ async fn handle_json_response(response: reqwest::Response) -> VertexResult<Value
 async fn handle_sse_response(response: reqwest::Response) -> VertexResult<VertexStreamResponse> {
     let status = response.status();
     let retry_after = extract_retry_after(&response);
-    let bytes = response.bytes().await?;
+    let bytes = read_prediction_body(response).await?;
     if status.is_success() {
         let body = String::from_utf8_lossy(&bytes);
         Ok(parse_sse_events(&body))
