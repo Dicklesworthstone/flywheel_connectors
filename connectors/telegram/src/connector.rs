@@ -39,6 +39,8 @@ use crate::limits::{
 };
 use crate::types::*;
 
+mod handoff;
+
 const TELEGRAM_POLL_CURSOR_FILE: &str = "telegram_poll_cursor.json";
 const TELEGRAM_POLL_LEASE_FILE: &str = "telegram_poll_lease.json";
 const TELEGRAM_POLL_STATE_LOCK_FILE: &str = "telegram_poll_state.lock";
@@ -531,6 +533,16 @@ impl TelegramPollLease {
     fn acquire(path: PathBuf, holder_instance_id: String, ttl_secs: u64) -> FcpResult<Self> {
         let parent = path.parent().ok_or_else(|| polling_state_error("Polling lease has no directory"))?;
         let state_lock = Arc::new(lock_polling_state(parent)?);
+        Self::acquire_with_lock(path, holder_instance_id, ttl_secs, state_lock)
+    }
+
+    /// Carry restored writer custody into the first poll without unlocking it.
+    fn acquire_with_lock(
+        path: PathBuf,
+        holder_instance_id: String,
+        ttl_secs: u64,
+        state_lock: Arc<fs::File>,
+    ) -> FcpResult<Self> {
         let ttl_secs = ttl_secs.max(MIN_POLL_LEASE_TTL_SECS);
         let now = current_unix_timestamp_secs();
         let previous =
@@ -739,7 +751,8 @@ pub struct TelegramConnector {
     poll_quiesced: bool,
     poll_checkpoint: Option<TelegramPollingCheckpoint>,
     poll_checkpoint_error: Option<String>,
-    poll_checkpoint_lock: Option<fs::File>,
+    poll_checkpoint_lock: Option<Arc<fs::File>>,
+    native_handoff: handoff::NativeHandoff,
 
     // Native delivery is accepted only after the host's durable consumer ACK.
     event_stream: Option<JsonlEventStream>,
@@ -981,6 +994,7 @@ impl TelegramConnector {
             poll_checkpoint: None,
             poll_checkpoint_error: None,
             poll_checkpoint_lock: None,
+            native_handoff: handoff::NativeHandoff::from_environment(),
             event_stream: None,
             event_subscription: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -2325,6 +2339,8 @@ impl TelegramConnector {
     pub async fn handle_invoke(&self, params: serde_json::Value) -> FcpResult<serde_json::Value> {
         let result = if self.poll_quiesced {
             Err(polling_state_error("Telegram session is quiesced for polling state handoff"))
+        } else if let Err(error) = self.native_handoff.allow_execution() {
+            Err(error)
         } else {
             self.handle_invoke_internal(params).await
         };
@@ -3215,6 +3231,7 @@ impl TelegramConnector {
         if self.poll_quiesced {
             return Err(polling_state_error("Telegram session is quiesced for polling state handoff"));
         }
+        self.native_handoff.allow_execution()?;
         let stream_id = params
             .get("stream_id")
             .and_then(Value::as_str)
@@ -3416,7 +3433,7 @@ impl TelegramConnector {
         // Keep the local writer lock until shutdown/drop, including failures.
         // Another process cannot replace the exported cursor behind this session.
         if self.poll_checkpoint_lock.is_none() {
-            self.poll_checkpoint_lock = Some(lock_polling_state(&zone_dir)?);
+            self.poll_checkpoint_lock = Some(Arc::new(lock_polling_state(&zone_dir)?));
         }
         let result = (|| -> FcpResult<TelegramPollingCheckpoint> {
             let cursor_path = zone_dir.join(TELEGRAM_POLL_CURSOR_FILE);
@@ -3458,14 +3475,22 @@ impl TelegramConnector {
     /// The digest detects corruption, not authority. The host must authenticate
     /// the source and retire the old writer before activating this session.
     pub async fn handle_state_restore(&mut self, params: Value) -> FcpResult<Value> {
+        self.native_handoff.require_legacy_restore()?;
         let request: TelegramRestoreRequest = parse_polling_state_request(params)?;
+        self.restore_polling_checkpoint(request.checkpoint, false)
+    }
+
+    fn restore_polling_checkpoint(
+        &mut self,
+        checkpoint: TelegramPollingCheckpoint,
+        retain_writer: bool,
+    ) -> FcpResult<Value> {
         let (bot_id, zone_id, zone_dir) = self.polling_state_scope()?;
         if self.poll_quiesced || self.poll_task.is_some() || self.event_subscription.is_some() {
             return Err(polling_state_error(
                 "Restore requires a fresh Telegram session before its first subscription",
             ));
         }
-        let checkpoint = request.checkpoint;
         let state = &checkpoint.state;
         if state.version != TELEGRAM_POLL_CHECKPOINT_VERSION
             || state.connector_id != self.base.id.to_string()
@@ -3481,7 +3506,15 @@ impl TelegramConnector {
             });
         }
 
-        let _state_lock = lock_polling_state(&zone_dir)?;
+        let state_lock = match &self.poll_checkpoint_lock {
+            Some(lock) => Arc::clone(lock),
+            None => Arc::new(lock_polling_state(&zone_dir)?),
+        };
+        if retain_writer {
+            // Custody survives both successful restore and uncertain writes.
+            // The first authorized poll clones this exact open lock.
+            self.poll_checkpoint_lock = Some(Arc::clone(&state_lock));
+        }
         let cursor_path = zone_dir.join(TELEGRAM_POLL_CURSOR_FILE);
         let current = read_polling_cursor_for_handoff(&cursor_path, &bot_id)?;
         if current.offset.is_some_and(|offset| state.offset.is_none_or(|next| next < offset)) {
@@ -3550,6 +3583,7 @@ impl TelegramConnector {
         self.poll_checkpoint = None;
         self.poll_checkpoint_error = None;
         self.poll_checkpoint_lock = None;
+        self.native_handoff.reset();
         self.poll_quiesced = false;
         self.webhook_replay_cache.write().await.clear();
         self.base.set_handshaken(false);
@@ -3591,11 +3625,19 @@ impl TelegramConnector {
             .and_then(extract_bot_id_from_token);
         let poll_timeout_secs =
             u64::try_from(config.poll_timeout.max(MIN_POLL_TIMEOUT_SECS)).unwrap_or(30);
-        let poll_lease = TelegramPollLease::acquire(
-            lease_path,
-            instance_id.to_string(),
-            poll_timeout_secs.saturating_mul(3),
-        )?;
+        let poll_lease = match &self.poll_checkpoint_lock {
+            Some(lock) => TelegramPollLease::acquire_with_lock(
+                lease_path,
+                instance_id.to_string(),
+                poll_timeout_secs.saturating_mul(3),
+                Arc::clone(lock),
+            )?,
+            None => TelegramPollLease::acquire(
+                lease_path,
+                instance_id.to_string(),
+                poll_timeout_secs.saturating_mul(3),
+            )?,
+        };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let poll_shutdown = shutdown_rx.clone();
@@ -4128,6 +4170,20 @@ impl FcpConnector for TelegramConnector {
 
     async fn shutdown(&mut self, _req: ShutdownRequest) -> FcpResult<()> {
         self.handle_shutdown(json!({})).await.map(|_| ())
+    }
+
+    async fn checkpoint(
+        &mut self,
+        request: ConnectorCheckpointRequest,
+    ) -> FcpResult<ConnectorCheckpoint> {
+        self.checkpoint_native(request).await
+    }
+
+    async fn restore(
+        &mut self,
+        request: ConnectorRestoreRequest,
+    ) -> FcpResult<ConnectorRestoreReceipt> {
+        self.restore_native(request)
     }
 
     fn introspect(&self) -> Introspection {
@@ -6964,6 +7020,184 @@ mod tests {
             checkpoint_id: polling_checkpoint_id(&state).unwrap(),
             state,
         }
+    }
+
+    fn shared_handoff_request(connector: &TelegramConnector) -> ConnectorCheckpointRequest {
+        ConnectorCheckpointRequest {
+            binding: ConnectorCheckpointBinding {
+                connector_id: ConnectorId::from_static("fcp.telegram"),
+                zone_id: "z:work".parse().unwrap(),
+                deployment_digest: "a".repeat(64),
+            },
+            custody_id: Uuid::new_v4(),
+            source_instance_id: connector.instance_id(),
+            deadline_ms: 1500,
+        }
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn shared_handoff_restores_real_progress_and_retains_exclusive_writer_custody() {
+        let server = LoopbackTelegramServer::start();
+        let zone_dir = unique_zone_dir("shared-checkpoint");
+        let cursor_path = Path::new(&zone_dir).join(TELEGRAM_POLL_CURSOR_FILE);
+        let (mut source, source_key, source_transport) =
+            prepare_polling_handoff(&server.base_url, &zone_dir).await;
+        source.native_handoff = handoff::NativeHandoff::for_test("a".repeat(64), None);
+        open_native_test_subscription(&mut source, &source_key).await;
+        wait_for_handoff_cursor(&cursor_path, 2003).await;
+        assert!(!source_transport.frames.lock().unwrap().is_empty());
+
+        let request = shared_handoff_request(&source);
+        let checkpoint = FcpConnector::checkpoint(&mut source, request.clone())
+            .await
+            .expect("quiesced polling cursor must implement the shared contract");
+        checkpoint.validate_for(&request).unwrap();
+        assert_eq!(checkpoint.state["state"]["offset"], 2003);
+        assert!(checkpoint.quiesced && checkpoint.writer_exclusive);
+        assert_eq!(
+            FcpConnector::checkpoint(&mut source, request).await.unwrap(),
+            checkpoint
+        );
+        assert!(source.handle_invoke(json!({})).await.is_err());
+        assert!(source.handle_subscribe(json!({})).await.is_err());
+
+        let (mut target, target_key, _) =
+            prepare_polling_handoff(&server.base_url, &zone_dir).await;
+        target.native_handoff = handoff::NativeHandoff::for_test(
+            "a".repeat(64),
+            Some(checkpoint.checkpoint_id),
+        );
+        let restore = ConnectorRestoreRequest {
+            checkpoint,
+            target_instance_id: target.instance_id(),
+            deadline_ms: 1500,
+        };
+        let before_restore = server.request_log_snapshot().len();
+        assert!(target.handle_invoke(json!({})).await.is_err());
+        assert!(target.handle_subscribe(json!({})).await.is_err());
+        assert!(target.handle_state_restore(json!({
+            "checkpoint": restore.checkpoint.state.clone(),
+        })).await.is_err());
+        assert!(
+            FcpConnector::restore(&mut target, restore.clone()).await.is_err(),
+            "the target cannot acquire writer custody while the source is alive"
+        );
+        assert_eq!(server.request_log_snapshot().len(), before_restore);
+
+        source.handle_shutdown(json!({})).await.unwrap();
+        let receipt = FcpConnector::restore(&mut target, restore.clone())
+            .await
+            .expect("fresh paused target must restore after exact source retirement");
+        receipt.validate_for(&restore).unwrap();
+        assert_eq!(
+            FcpConnector::restore(&mut target, restore.clone()).await.unwrap(),
+            receipt
+        );
+        assert_eq!(server.request_log_snapshot().len(), before_restore);
+        assert!(lock_polling_state(Path::new(&zone_dir)).is_err());
+
+        open_native_test_subscription(&mut target, &target_key).await;
+        let resumed = wait_for_get_updates_log_after(&server, before_restore)
+            .await
+            .expect("authorized subscription must resume the restored cursor");
+        assert!(resumed["body"].as_str()
+            .is_some_and(|body| body.contains("\"offset\":2003")));
+        assert!(lock_polling_state(Path::new(&zone_dir)).is_err());
+        assert!(
+            FcpConnector::restore(&mut target, restore).await.is_err(),
+            "an active target must never report a paused restore receipt"
+        );
+        target.handle_shutdown(json!({})).await.unwrap();
+        assert!(lock_polling_state(Path::new(&zone_dir)).is_ok());
+        let _ = server.shutdown();
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn shared_checkpoint_rejects_wrong_scope_before_quiescing_the_source() {
+        let server = LoopbackTelegramServer::start();
+        let zone_dir = unique_zone_dir("shared-checkpoint-scope");
+        let (mut connector, _, _) =
+            prepare_polling_handoff(&server.base_url, &zone_dir).await;
+        connector.native_handoff = handoff::NativeHandoff::for_test("a".repeat(64), None);
+        let valid = shared_handoff_request(&connector);
+        let mut wrong_digest = valid.clone();
+        wrong_digest.binding.deployment_digest = "b".repeat(64);
+        let mut wrong_zone = valid.clone();
+        wrong_zone.binding.zone_id = "z:other".parse().unwrap();
+        let mut wrong_instance = valid.clone();
+        wrong_instance.source_instance_id = InstanceId::new();
+        let mut wrong_deadline = valid;
+        wrong_deadline.deadline_ms = 0;
+        for request in [wrong_digest, wrong_zone, wrong_instance, wrong_deadline] {
+            assert!(FcpConnector::checkpoint(&mut connector, request).await.is_err());
+            assert!(!connector.poll_quiesced);
+            assert!(connector.poll_checkpoint_lock.is_none());
+            assert!(!Path::new(&zone_dir).join(TELEGRAM_POLL_CURSOR_FILE).exists());
+        }
+        connector.handle_shutdown(json!({})).await.unwrap();
+        let _ = server.shutdown();
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn shared_restore_rejects_corrupt_wrong_or_stale_state_without_overwriting_cursor() {
+        let server = LoopbackTelegramServer::start();
+        let zone_dir = unique_zone_dir("shared-restore-refusal");
+        let (mut source, _, _) =
+            prepare_polling_handoff(&server.base_url, &zone_dir).await;
+        source.native_handoff = handoff::NativeHandoff::for_test("a".repeat(64), None);
+        let request = shared_handoff_request(&source);
+        let checkpoint = FcpConnector::checkpoint(&mut source, request.clone()).await.unwrap();
+        source.handle_shutdown(json!({})).await.unwrap();
+
+        let (mut target, _, _) =
+            prepare_polling_handoff(&server.base_url, &zone_dir).await;
+        target.native_handoff = handoff::NativeHandoff::for_test(
+            "a".repeat(64),
+            Some(checkpoint.checkpoint_id),
+        );
+        let valid = ConnectorRestoreRequest {
+            checkpoint: checkpoint.clone(),
+            target_instance_id: target.instance_id(),
+            deadline_ms: 1500,
+        };
+        let mut corrupt = valid.clone();
+        corrupt.checkpoint.state["state"]["offset"] = json!(44);
+        let mut wrong_target = valid.clone();
+        wrong_target.target_instance_id = InstanceId::new();
+        let mut same_source = valid.clone();
+        same_source.target_instance_id = request.source_instance_id.clone();
+        let other_checkpoint = ConnectorCheckpoint::new(
+            &request,
+            "fcp.telegram.polling.v1",
+            serde_json::to_value(polling_handoff_fixture(Some(8))).unwrap(),
+        ).unwrap();
+        let mut wrong_startup_pin = valid.clone();
+        wrong_startup_pin.checkpoint = other_checkpoint;
+        let cursor_path = Path::new(&zone_dir).join(TELEGRAM_POLL_CURSOR_FILE);
+        let before = fs::read(&cursor_path).unwrap();
+        for restore in [corrupt, wrong_target, same_source, wrong_startup_pin] {
+            assert!(FcpConnector::restore(&mut target, restore).await.is_err());
+            assert_eq!(fs::read(&cursor_path).unwrap(), before);
+            assert!(target.native_handoff.allow_execution().is_err());
+        }
+
+        // The envelope is valid, but the durable destination has newer progress.
+        // Reject the rewind without releasing custody or lifting paused startup.
+        let newer = TelegramPollingCursorState {
+            version: TELEGRAM_POLLING_CURSOR_STATE_VERSION,
+            bot_id: Some(TEST_BOT_ID.into()),
+            offset: Some(99),
+            last_poll_count: 1,
+            updated_at: 1_700_000_001,
+        };
+        write_json_file_atomic(&cursor_path, &newer).unwrap();
+        let newer_bytes = fs::read(&cursor_path).unwrap();
+        assert!(FcpConnector::restore(&mut target, valid).await.is_err());
+        assert_eq!(fs::read(&cursor_path).unwrap(), newer_bytes);
+        assert!(target.native_handoff.allow_execution().is_err());
+        assert!(lock_polling_state(Path::new(&zone_dir)).is_err());
+        target.handle_shutdown(json!({})).await.unwrap();
+        let _ = server.shutdown();
     }
 
     #[fcp_async_core::runtime::test]

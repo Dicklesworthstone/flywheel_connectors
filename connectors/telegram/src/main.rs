@@ -165,6 +165,8 @@ async fn dispatch_message(
         "invoke" => dispatch_raw_invoke(params, |params| connector.handle_invoke(params)).await,
         "simulate" => connector.handle_simulate(params).await,
         "subscribe" => connector.handle_subscribe(params).await,
+        "checkpoint" => connector.handle_checkpoint(params).await,
+        "restore" => connector.handle_restore(params).await,
         "state.checkpoint" => connector.handle_state_checkpoint(params).await,
         "state.restore" => connector.handle_state_restore(params).await,
         "shutdown" => connector.handle_shutdown(params).await,
@@ -250,6 +252,8 @@ mod tests {
     #[fcp_async_core::runtime::test]
     async fn state_controls_dispatch_through_the_native_jsonl_adapter() {
         for (method, params) in [
+            ("checkpoint", serde_json::json!({"unexpected": true})),
+            ("restore", serde_json::json!({"unexpected": true})),
             ("state.checkpoint", serde_json::json!({"deadline_ms": 0})),
             ("state.restore", serde_json::json!({"checkpoint": {"unexpected": true}})),
         ] {
