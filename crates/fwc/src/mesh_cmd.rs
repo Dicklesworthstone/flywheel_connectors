@@ -680,6 +680,65 @@ pub struct MeshCutoverGate {
 }
 
 impl MeshCutoverGate {
+    /// Check the measurements against the operator's selected predicate. A count
+    /// grouped by replica or freshness filters cannot be reused across filters.
+    fn assess_measurement(&self, requested: &Self) -> Result<bool, &'static str> {
+        let measured = &self.measured_value;
+        if measured["telemetry_state"] != "available" {
+            return Err("direct-measurement-unavailable");
+        }
+        let number = |field: &str| measured[field].as_u64().ok_or("invalid-direct-measurement");
+        let flag = |field: &str| measured[field].as_bool().ok_or("invalid-direct-measurement");
+        let target = |field: &str| requested.target[field].as_u64().ok_or("invalid-gate-target");
+        let same_filter = |field: &str| {
+            if self.target.get(field) == requested.target.get(field) {
+                Ok(())
+            } else {
+                Err("incompatible-aggregate-target")
+            }
+        };
+        let passed = match self.gate_id.as_str() {
+            "mesh-inventory-placement" => {
+                same_filter("placement.has_mesh_replica")?;
+                same_filter("placement.replica_count")?;
+                let count = number("connectors_meeting_predicate")?;
+                let replicas = number("placement.replica_count")?;
+                flag("placement.has_mesh_replica")?
+                    && count >= target("connectors_meeting_predicate")?
+                    && replicas >= target("placement.replica_count")?
+            }
+            "mesh-lifecycle-state-replication" => {
+                same_filter("replica_count")?;
+                same_filter("last_replicated_age_seconds_lte")?;
+                let count = number("connectors_meeting_predicate")?;
+                let replicas = number("replica_count")?;
+                let age = number("last_replicated_age_seconds")?;
+                number("last_replicated_seq")?;
+                count >= target("connectors_meeting_predicate")?
+                    && replicas >= target("replica_count")?
+                    && age <= target("last_replicated_age_seconds_lte")?
+            }
+            "mesh-audit-chain-quorum" => {
+                let checkpoints = number("quorum_signed_checkpoints")?;
+                let signers = number("quorum_signers")?;
+                let age = number("checkpoint_age_seconds")?;
+                checkpoints >= target("quorum_signed_checkpoints")?
+                    && signers >= target("quorum_signers")?
+                    && age <= target("checkpoint_age_seconds_lte")?
+            }
+            "mesh-policy-object-distribution" => {
+                let peers = number("peer_count")?;
+                flag("verified_owner_signatures")? && peers >= target("peer_count")?
+            }
+            _ => return Err("unknown-cutover-gate"),
+        };
+        if let Some(minimum) = self.target.get("node_count_gte") {
+            let minimum = minimum.as_u64().ok_or("invalid-gate-target")?;
+            return Ok(passed && number("node_count")? >= minimum);
+        }
+        Ok(passed)
+    }
+
     fn skip(
         gate_id: &str,
         name: &str,
@@ -702,6 +761,42 @@ impl MeshCutoverGate {
     }
 }
 
+/// Combine a validated host snapshot with the local gate contract. A green
+/// verdict requires complete measurements and a positive verdict from the host.
+#[must_use]
+pub fn evaluate_direct_cutover_gates(
+    args: &MeshCutoverGateArgs,
+    direct: Vec<MeshCutoverGate>,
+) -> Vec<MeshCutoverGate> {
+    let mut records: BTreeMap<_, _> = direct
+        .into_iter()
+        .map(|record| (record.gate_id.clone(), record))
+        .collect();
+    let mut gates = mesh_cutover_gates(args);
+    for gate in &mut gates {
+        let Some(record) = records.remove(&gate.gate_id) else {
+            continue;
+        };
+        let result = match record.status {
+            CutoverGateStatus::Skip => Err("host-gate-skipped"),
+            _ => record.assess_measurement(gate),
+        };
+        if let Some(minimum) = record.target.get("node_count_gte") {
+            gate.target["node_count_gte"] = minimum.clone();
+        }
+        if let Value::Object(mut measured) = record.measured_value {
+            measured.remove("skip_reason");
+            gate.measured_value = Value::Object(measured);
+        }
+        match result {
+            Ok(true) => gate.status = record.status,
+            Ok(false) => gate.status = CutoverGateStatus::Red,
+            Err(reason) => gate.measured_value["skip_reason"] = json!(reason),
+        }
+    }
+    gates
+}
+
 /// Overall status for a group of cutover gates.
 #[must_use]
 pub fn cutover_gate_overall_status(gates: &[MeshCutoverGate]) -> CutoverGateStatus {
@@ -710,9 +805,10 @@ pub fn cutover_gate_overall_status(gates: &[MeshCutoverGate]) -> CutoverGateStat
         .any(|gate| matches!(gate.status, CutoverGateStatus::Red))
     {
         CutoverGateStatus::Red
-    } else if gates
-        .iter()
-        .all(|gate| matches!(gate.status, CutoverGateStatus::Green))
+    } else if !gates.is_empty()
+        && gates
+            .iter()
+            .all(|gate| matches!(gate.status, CutoverGateStatus::Green))
     {
         CutoverGateStatus::Green
     } else {
@@ -2071,6 +2167,77 @@ mod tests {
             cutover_gate_overall_status(&all_green),
             CutoverGateStatus::Green
         );
+    }
+
+    fn green_host_snapshot() -> Vec<MeshCutoverGate> {
+        let mut direct = mesh_cutover_gates(&MeshCutoverGateArgs::default());
+        let measurements = [
+            json!({"connectors_meeting_predicate": 3, "placement.has_mesh_replica": true, "placement.replica_count": 2}),
+            json!({"connectors_meeting_predicate": 3, "replica_count": 2, "last_replicated_seq": 42, "last_replicated_age_seconds": 17}),
+            json!({"quorum_signed_checkpoints": 1, "quorum_signers": 2, "checkpoint_age_seconds": 30}),
+            json!({"peer_count": 2, "verified_owner_signatures": true}),
+        ];
+        for (gate, mut measured) in direct.iter_mut().zip(measurements) {
+            gate.status = CutoverGateStatus::Green;
+            measured["telemetry_state"] = json!("available");
+            gate.measured_value = measured;
+        }
+        direct
+    }
+
+    #[test]
+    fn cutover_green_requires_complete_typed_direct_measurements() {
+        let args = MeshCutoverGateArgs::default();
+        let mut direct = green_host_snapshot();
+        direct.reverse();
+        let green = evaluate_direct_cutover_gates(&args, direct);
+        assert_eq!(cutover_gate_overall_status(&green), CutoverGateStatus::Green);
+        assert_eq!(green[0].gate_id, "mesh-inventory-placement");
+        let mut incomplete = green;
+        incomplete[0].measured_value = Value::Null;
+        incomplete[1].measured_value["last_replicated_seq"] = json!("42");
+        incomplete[2].measured_value["checkpoint_age_seconds"] = Value::Null;
+        incomplete[3].measured_value["verified_owner_signatures"] = json!(0);
+        assert!(evaluate_direct_cutover_gates(&args, incomplete).iter().all(|gate| {
+            gate.status == CutoverGateStatus::Skip && gate.measured_value["skip_reason"].is_string()
+        }));
+        assert_eq!(cutover_gate_overall_status(&[]), CutoverGateStatus::Skip);
+    }
+
+    #[test]
+    fn cutover_applies_selected_limits_and_refuses_incomparable_counts() {
+        let args = MeshCutoverGateArgs {
+            min_connectors: 4,
+            state_staleness_seconds: 30,
+            audit_staleness_seconds: 29,
+            policy_peer_count: 3,
+            ..Default::default()
+        };
+        let evaluated = evaluate_direct_cutover_gates(&args, green_host_snapshot());
+        assert_eq!(evaluated[0].status, CutoverGateStatus::Red);
+        assert_eq!(evaluated[0].target["connectors_meeting_predicate"], 4);
+        assert_eq!(evaluated[1].status, CutoverGateStatus::Skip);
+        assert_eq!(evaluated[1].measured_value["skip_reason"], "incompatible-aggregate-target");
+        assert_eq!(evaluated[2].status, CutoverGateStatus::Red);
+        assert_eq!(evaluated[3].status, CutoverGateStatus::Red);
+        let stricter = MeshCutoverGateArgs { replica_count: 3, ..Default::default() };
+        let evaluated = evaluate_direct_cutover_gates(&stricter, green_host_snapshot());
+        assert!(evaluated[..2].iter().all(|gate| gate.status == CutoverGateStatus::Skip));
+    }
+
+    #[test]
+    fn cutover_preserves_refusals_and_rejects_contradictory_host_green() {
+        let mut direct = green_host_snapshot();
+        direct[0].status = CutoverGateStatus::Red;
+        direct[1].status = CutoverGateStatus::Skip;
+        direct[2].target["node_count_gte"] = json!(3);
+        direct[2].measured_value["node_count"] = json!(1);
+        direct[3].measured_value["verified_owner_signatures"] = json!(false);
+        let evaluated = evaluate_direct_cutover_gates(&MeshCutoverGateArgs::default(), direct);
+        assert_eq!(evaluated[0].status, CutoverGateStatus::Red);
+        assert_eq!(evaluated[1].status, CutoverGateStatus::Skip);
+        assert_eq!(evaluated[2].status, CutoverGateStatus::Red);
+        assert_eq!(evaluated[3].status, CutoverGateStatus::Red);
     }
 
     #[test]

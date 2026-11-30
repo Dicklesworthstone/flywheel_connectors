@@ -12144,10 +12144,9 @@ fn annotate_cutover_gates_with_live_telemetry(
         if let Some(measured) = gate.measured_value.as_object_mut() {
             measured.insert("live_telemetry".to_owned(), summary.clone());
             if matches!(gate.status, mesh_cmd::CutoverGateStatus::Skip) {
-                measured.insert(
-                    "skip_reason".to_owned(),
-                    live_telemetry["reason_code"].clone(),
-                );
+                measured
+                    .entry("skip_reason")
+                    .or_insert_with(|| live_telemetry["reason_code"].clone());
             }
         }
     }
@@ -12374,7 +12373,10 @@ fn mesh_cutover_gates_dispatch(
         summary: live_telemetry,
         direct_gates,
     } = live_telemetry;
-    let mut gates = direct_gates.unwrap_or_else(|| mesh_cmd::mesh_cutover_gates(&gate_args));
+    let mut gates = direct_gates.map_or_else(
+        || mesh_cmd::mesh_cutover_gates(&gate_args),
+        |direct| mesh_cmd::evaluate_direct_cutover_gates(&gate_args, direct),
+    );
     annotate_cutover_gates_with_live_telemetry(&mut gates, &live_telemetry);
     let evaluated_in_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
     emit_cutover_gate_telemetry(&gates, evaluated_in_ms);
