@@ -4362,14 +4362,7 @@ fn refresh_serve_mcp_inventory(
         );
         if let Some(inventory_origin) = zone_provenance {
             anyhow::ensure!(
-                inventory_origin
-                    .route
-                    .as_ref()
-                    .map(|route| (&route.entry_node, &route.served_by))
-                    == provenance
-                        .route
-                        .as_ref()
-                        .map(|route| (&route.entry_node, &route.served_by)),
+                inventory_origin.same_executor(&provenance),
                 "zone inventory and introspection came from different mesh executors"
             );
         }
@@ -6247,6 +6240,8 @@ struct HostConnectorRecord {
     slug: String,
     aliases: Vec<String>,
     summary: fcp_host::ConnectorSummary,
+    /// Executor whose inventory established a requested live zone filter.
+    zone_inventory: Option<HostReadProvenance>,
 }
 
 #[derive(Clone, Debug)]
@@ -6272,6 +6267,16 @@ struct HostReadProvenance {
 }
 
 impl HostReadProvenance {
+    fn same_executor(&self, other: &Self) -> bool {
+        self.route
+            .as_ref()
+            .map(|route| (&route.entry_node, &route.served_by))
+            == other
+                .route
+                .as_ref()
+                .map(|route| (&route.entry_node, &route.served_by))
+    }
+
     fn from_headers(headers: &reqwest::header::HeaderMap) -> Result<Self> {
         let source_header = headers.get_all("x-fcp-truth-source");
         let mut values = source_header.iter();
@@ -7573,6 +7578,7 @@ impl HostConnectorCatalog {
                 slug: host_connector_slug(&summary),
                 aliases: host_connector_aliases(&summary),
                 summary,
+                zone_inventory: None,
             })
             .collect();
         Self { connectors }
@@ -7776,18 +7782,118 @@ fn suggest_host_tool_names(tools: &[HostToolDescriptor], selector: &str) -> Vec<
         .collect()
 }
 
-fn host_filter_gaps(zone: Option<&str>) -> Vec<Value> {
-    let mut gaps = Vec::new();
-    if let Some(zone) = zone {
-        gaps.push(json!({
-            "field": "filters.zone",
-            "status": "unavailable",
-            "message": format!(
-                "Host discovery does not currently expose supported-zone metadata, so the requested zone filter `{zone}` was not applied."
-            ),
-        }));
+enum LiveCatalogFailure {
+    Read(anyhow::Error),
+    Zone(DispatchOutcome),
+}
+
+impl LiveCatalogFailure {
+    fn into_dispatch(self) -> Result<DispatchOutcome> {
+        match self {
+            Self::Read(error) => Err(error),
+            Self::Zone(failure) => Ok(failure),
+        }
     }
-    gaps
+
+    fn zone(command: &str, kind: &str, message: String, code: CliExitCode) -> Self {
+        let envelope = CommandEnvelope::new(CommandAvailability::Unavailable, command);
+        let mut payload = json!({
+            "status": "error", "command": command,
+            "schema_version": TRUTH_SOURCE_SCHEMA_VERSION, "_truth_source": "unavailable",
+            "error": { "type": kind, "message": message, "recoverable": true },
+            "next_actions": [
+                "Verify the exact zone and inspect the selected host's connector inventory before retrying."
+            ],
+        });
+        envelope.inject_into(&mut payload);
+        Self::Zone(DispatchOutcome { payload, exit_code: code })
+    }
+
+    fn read(command: &str, scoped: bool, error: anyhow::Error) -> Self {
+        // Use the command's existing error path, including typed deadline evidence.
+        if !scoped || error.downcast_ref::<HostReadTimeout>().is_some() {
+            return Self::Read(error);
+        }
+        Self::zone(
+            command,
+            "zone-inventory-unavailable",
+            error.to_string(),
+            CliExitCode::Transport,
+        )
+    }
+}
+
+/// Discovery summaries do not carry a zone envelope. Bind each candidate to
+/// the point inventory before returning it or requesting its operation details.
+fn live_discovery_catalog(
+    client: &mut HostAdminClient,
+    command: &str,
+    filter: Option<&HostDiscoveryFilter>,
+    zone: Option<&str>,
+    connector_selector: Option<&str>,
+) -> std::result::Result<
+    (HostConnectorCatalog, HostDiscoveryResponse, Vec<HostReadProvenance>),
+    LiveCatalogFailure,
+> {
+    let scoped = zone.is_some();
+    let transport = |error| LiveCatalogFailure::read(command, scoped, error);
+    let zone = zone.map(str::parse::<ZoneId>).transpose().map_err(|_| {
+        LiveCatalogFailure::zone(
+            command,
+            "invalid-zone",
+            "The zone filter requires an exact zone identifier.".to_owned(),
+            CliExitCode::Validation,
+        )
+    })?;
+    if zone.is_some() {
+        client.read_budget = Some(pipe::budget::ExecutionBudget::start(
+            Some(u64::try_from(client.read_timeout.as_millis()).unwrap_or(u64::MAX)),
+            std::time::Instant::now(),
+        ));
+    }
+    let (mut catalog, response, discovery) = client.catalog_with_provenance(filter).map_err(transport)?;
+    let mut evidence = vec![discovery];
+    if let Some(zone) = zone {
+        if response.meta.as_ref().is_some_and(|meta| meta.status != 200) {
+            return Err(transport(anyhow::anyhow!("Host returned incomplete discovery for zone {zone}")));
+        }
+        let mut eligible = Vec::new();
+        for mut connector in catalog.connectors {
+            let id = connector.summary.id.as_str();
+            if connector_selector.is_some_and(|selector| {
+                !search::matches_connector_selector(&connector.slug.to_lowercase(), id, selector)
+            }) {
+                continue;
+            }
+            let (inventory, origin) = client.connector_with_provenance(id).map_err(transport)?;
+            if inventory.meta.as_ref().is_some_and(|meta| meta.status != 200)
+                || inventory.connector.version != connector.summary.version
+            {
+                return Err(transport(anyhow::anyhow!(
+                    "Host inventory for {id} changed or was incomplete during zone selection"
+                )));
+            }
+            evidence.push(origin.clone());
+            if !inventory.connector.enabled {
+                continue;
+            }
+            let allowed = inventory.allowed_zones.ok_or_else(|| {
+                LiveCatalogFailure::zone(
+                    command,
+                    "zone-inventory-unknown",
+                    format!("The host supplied no allowed zones for {id}. Its membership in {zone} is unknown."),
+                    CliExitCode::Validation,
+                )
+            })?;
+            if allowed.contains(&zone) {
+                connector.summary = inventory.connector;
+                connector.zone_inventory = Some(origin);
+                eligible.push(connector);
+            }
+        }
+        catalog.connectors = eligible;
+    }
+    Ok((catalog, response, evidence))
 }
 
 fn host_metadata_gaps(introspection: &HostIntrospectionResponse) -> Vec<Value> {
@@ -8296,6 +8402,19 @@ fn load_live_discovered_connectors(
     for connector in &catalog.connectors {
         let (introspection, read_provenance) =
             client.introspect_with_provenance(connector.summary.id.as_str())?;
+        if let Some(inventory) = &connector.zone_inventory {
+            anyhow::ensure!(
+                inventory.same_executor(&read_provenance)
+                    && introspection.connector.version == connector.summary.version
+                    && introspection.meta.as_ref().is_none_or(|meta| meta.status == 200),
+                "Zone inventory and introspection for {} do not describe the same live connector",
+                connector.summary.id,
+            );
+            if !introspection.connector.enabled {
+                provenance.push(read_provenance);
+                continue;
+            }
+        }
         metadata_gaps.extend(host_metadata_gaps(&introspection).into_iter().map(|gap| {
             json!({
                 "connector": {
@@ -9543,13 +9662,21 @@ fn attach_tool_inventory_provenance(
 }
 
 fn list_dispatch_host(args: &ListArgs, host: &str) -> Result<DispatchOutcome> {
-    let client = HostAdminClient::new(host)?;
+    let mut client = HostAdminClient::new(host)?;
     let filter = HostDiscoveryFilter {
         category: args.category.clone(),
         ..HostDiscoveryFilter::default()
     };
-    let (catalog, response, provenance) = client.catalog_with_provenance(Some(&filter))?;
-    let filter_gaps = host_filter_gaps(args.zone.as_deref());
+    let (catalog, response, evidence) = match live_discovery_catalog(
+        &mut client,
+        "list",
+        Some(&filter),
+        args.zone.as_deref(),
+        None,
+    ) {
+        Ok(scoped) => scoped,
+        Err(failure) => return failure.into_dispatch(),
+    };
     let connectors = catalog
         .connectors
         .iter()
@@ -9566,9 +9693,9 @@ fn list_dispatch_host(args: &ListArgs, host: &str) -> Result<DispatchOutcome> {
             "zone": args.zone.clone(),
             "category": args.category.clone(),
         },
-        "filter_gaps": filter_gaps,
+        "filter_gaps": [],
         "registry_version": response.registry_version,
-        "cache": response.cache,
+        "cache": response.cache.filter(|_| args.zone.is_none()),
         "connectors": connectors,
         "next_actions": [
             "Use `fwc show <connector> --host <endpoint>` to inspect one connector in detail.",
@@ -9589,7 +9716,7 @@ fn list_dispatch_host(args: &ListArgs, host: &str) -> Result<DispatchOutcome> {
             payload,
             exit_code: CliExitCode::Success,
         },
-        vec![provenance],
+        evidence,
     )
 }
 
@@ -15520,13 +15647,25 @@ fn session_next_actions(session: &session::Session) -> Vec<String> {
 }
 
 fn search_dispatch_host(args: &SearchArgs, host: &str) -> Result<DispatchOutcome> {
-    let client = HostAdminClient::new(host)?;
-    let (catalog, _, catalog_provenance) = client.catalog_with_provenance(None)?;
+    let mut client = HostAdminClient::new(host)?;
+    let (catalog, _, mut evidence) = match live_discovery_catalog(
+        &mut client,
+        "search",
+        None,
+        args.zone.as_deref(),
+        args.connector.as_deref(),
+    ) {
+        Ok(scoped) => scoped,
+        Err(failure) => return failure.into_dispatch(),
+    };
     let (connectors, metadata_gaps, introspection_provenance) =
-        load_live_discovered_connectors(&client, &catalog)?;
-    let mut evidence = vec![catalog_provenance];
+        match load_live_discovered_connectors(&client, &catalog) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                return LiveCatalogFailure::read("search", args.zone.is_some(), error).into_dispatch();
+            }
+        };
     evidence.extend(introspection_provenance);
-    let filter_gaps = host_filter_gaps(args.zone.as_deref());
     let filters = search::SearchFilters {
         connector: args.connector.clone(),
         capability: args.capability.clone(),
@@ -15538,11 +15677,8 @@ fn search_dispatch_host(args: &SearchArgs, host: &str) -> Result<DispatchOutcome
         archetype: args.archetype.clone(),
         category: args.category.clone(),
         idempotent_only: args.idempotent,
-        zone: if filter_gaps.is_empty() {
-            args.zone.clone()
-        } else {
-            None
-        },
+        // The host's exact allowed-zone envelope was checked before introspection.
+        zone: None,
         include_hidden: false,
     };
     let results = search::search_operations(&connectors, &args.query, &filters);
@@ -15577,7 +15713,7 @@ fn search_dispatch_host(args: &SearchArgs, host: &str) -> Result<DispatchOutcome
         "message": format!("Found {} live matching operations ({} shown).", total, json_results.len()),
         "query": &args.query,
         "filters": active_filters,
-        "filter_gaps": filter_gaps,
+        "filter_gaps": [],
         "metadata_gaps": metadata_gaps,
         "total_results": total,
         "results": json_results,
@@ -45113,13 +45249,12 @@ deny_ptrace = true
 
     #[test]
     fn execute_list_with_host_uses_host_discovery_api() {
-        let (host, server) = spawn_mock_host(
-            StdBTreeMap::from([(
-                "POST /rpc/discover".to_owned(),
-                mock_discovery_response_json(),
-            )]),
-            1,
-        );
+        let mut inventory = mock_inventory_response_json();
+        inventory["allowed_zones"] = json!(["z:work"]);
+        let (host, server) = spawn_mock_host_sequence(vec![
+            ("POST /rpc/discover".to_owned(), mock_discovery_response_json()),
+            ("GET /rpc/connectors/fcp.github:enterprise:v1".to_owned(), inventory),
+        ]);
 
         let (exit_code, payload) = execute_json(&[
             "fwc",
@@ -45148,7 +45283,103 @@ deny_ptrace = true
             payload["connectors"][0]["canonical_id"],
             "fcp.github:enterprise:v1"
         );
-        assert_eq!(payload["filter_gaps"][0]["field"], "filters.zone");
+        assert_eq!(payload["filter_gaps"], json!([]));
+        assert!(payload["cache"].is_null());
+    }
+
+    #[test]
+    fn live_zone_discovery_requires_exact_host_envelopes_before_introspection() {
+        for command in ["list", "search"] {
+            for (allowed, enabled, expected) in [
+                (None, true, Some("zone-inventory-unknown")),
+                (Some(json!([])), true, None),
+                (Some(json!(["z:private"])), true, None),
+                (Some(json!(["z:work"])), false, None),
+            ] {
+                let mut inventory = mock_inventory_response_json();
+                if let Some(zones) = allowed {
+                    inventory["allowed_zones"] = zones;
+                }
+                inventory["connector"]["enabled"] = json!(enabled);
+                let (host, server) = spawn_mock_host_sequence(vec![
+                    ("POST /rpc/discover".to_owned(), mock_discovery_response_json()),
+                    ("GET /rpc/connectors/fcp.github:enterprise:v1".to_owned(), inventory),
+                ]);
+                let mut args = vec!["fwc", "--json", "--host", &host, command, "--zone", "z:work"];
+                if command == "search" {
+                    args.push("github issue");
+                }
+                let (exit, response) = execute_json(&args);
+                server.join().unwrap();
+                if let Some(kind) = expected {
+                    assert_eq!(exit, CliExitCode::Validation.into());
+                    assert_eq!(response["error"]["type"], kind);
+                    assert!(response["results"].is_null() && response["connectors"].is_null());
+                } else {
+                    assert_eq!(exit, CliExitCode::Success.into(), "{response}");
+                    let field = if command == "search" { "results" } else { "connectors" };
+                    assert_eq!(response[field], json!([]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn live_zone_search_refuses_mixed_executor_and_mismatched_inventory() {
+        for wrong_id in [true, false] {
+            let mut inventory = mock_mesh_read_response(mock_inventory_response_json());
+            inventory["allowed_zones"] = json!(["z:work"]);
+            if wrong_id {
+                inventory["connector"]["id"] = json!("fcp.github:enterprise:v2");
+            }
+            let mut routes = vec![
+                ("POST /rpc/discover".to_owned(), mock_discovery_response_json()),
+                ("GET /rpc/connectors/fcp.github:enterprise:v1".to_owned(), inventory),
+            ];
+            if !wrong_id {
+                // The zone was attested by a peer, but the entry host answered locally.
+                routes.push((
+                    "GET /rpc/introspect/fcp.github:enterprise:v1".to_owned(),
+                    mock_introspection_response_json(),
+                ));
+            }
+            let (host, server) = spawn_mock_host_sequence(routes);
+            let (exit, response) = execute_json(&[
+                "fwc", "--json", "--host", &host, "search", "github issue", "--zone", "z:work",
+            ]);
+            server.join().unwrap();
+            assert_eq!(exit, CliExitCode::Transport.into(), "{response}");
+            assert_eq!(response["error"]["type"], "zone-inventory-unavailable");
+            assert_eq!(response["_truth_source"], "unavailable");
+            assert!(response["results"].is_null());
+        }
+    }
+
+    #[test]
+    fn live_zone_search_introspects_only_matches_and_preserves_inventory_evidence() {
+        let github = mock_connector_summary_json();
+        let slack = mock_connector_summary_custom_json("fcp.slack:enterprise:v1", "Slack", 1, "safe");
+        let discovery = mock_discovery_response_with_connectors(vec![github.clone(), slack.clone()]);
+        let (host, server) = spawn_mock_host_sequence(vec![
+            ("POST /rpc/discover".to_owned(), discovery),
+            ("GET /rpc/connectors/fcp.github:enterprise:v1".to_owned(), json!({
+                "connector": github, "registry_version": 8, "allowed_zones": ["z:work"],
+            })),
+            ("GET /rpc/connectors/fcp.slack:enterprise:v1".to_owned(), json!({
+                "connector": slack, "registry_version": 8, "allowed_zones": ["z:private"],
+            })),
+            ("GET /rpc/introspect/fcp.github:enterprise:v1".to_owned(), mock_introspection_response_json()),
+        ]);
+        let (exit, response) = execute_json(&[
+            "fwc", "--json", "--host", &host, "search", "github issue", "--zone", "z:work",
+        ]);
+        server.join().unwrap();
+        assert_eq!(exit, CliExitCode::Success.into(), "{response}");
+        assert!(response["total_results"].as_u64().unwrap() > 0);
+        assert_eq!(response["filter_gaps"], json!([]));
+        let reads = response["read_provenance"]["responses"].as_array().unwrap();
+        assert_eq!(reads.len(), 4);
+        assert_eq!(reads[2]["path"], "/rpc/connectors/fcp.slack:enterprise:v1");
     }
 
     #[test]

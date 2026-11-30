@@ -10,6 +10,7 @@
     { "$ref": "#/$defs/ambiguous_catalog_source" },
     { "$ref": "#/$defs/truth_source_unavailable" },
     { "$ref": "#/$defs/truth_resolver_internal_error" },
+    { "$ref": "#/$defs/zone_inventory_failure" },
     { "$ref": "#/$defs/host_read_timeout" }
   ],
   "$defs": {
@@ -533,6 +534,33 @@
           }
         },
         "next_actions": { "$ref": "#/$defs/next_actions" },
+        "availability": { "$ref": "#/$defs/availability" }
+      }
+    },
+    "zone_inventory_failure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "command", "schema_version", "_truth_source", "error", "next_actions", "availability"],
+      "properties": {
+        "status": { "const": "error" },
+        "command": { "const": "list" },
+        "schema_version": { "const": "fcp.fwc.truth-source.v1" },
+        "_truth_source": { "const": "unavailable" },
+        "error": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "message", "recoverable"],
+          "properties": {
+            "type": { "enum": ["invalid-zone", "zone-inventory-unknown", "zone-inventory-unavailable"] },
+            "message": { "$ref": "#/$defs/non_empty_string" },
+            "recoverable": { "const": true }
+          }
+        },
+        "next_actions": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/non_empty_string" }
+        },
         "availability": { "$ref": "#/$defs/availability" }
       }
     },

@@ -249,22 +249,23 @@ pub fn results_to_json(results: &[SearchResult], limit: usize) -> Vec<Value> {
 
 // ── Internal scoring ────────────────────────────────────────────────────
 
+pub(crate) fn matches_connector_selector(slug_lower: &str, id: &str, selector: &str) -> bool {
+    let selector = selector.to_lowercase();
+    slug_lower == selector || id.to_lowercase().ends_with(&selector)
+}
+
 fn connector_passes_filters(connector: &DiscoveredConnector, filters: &SearchFilters) -> bool {
     if !filters.include_hidden && connector.is_hidden_by_default() {
         return false;
     }
-    if let Some(ref slug) = filters.connector {
-        let slug_lower = slug.to_lowercase();
-        if connector.search_slug_lower != slug_lower
-            && !connector
-                .detail
-                .summary
-                .id
-                .to_lowercase()
-                .ends_with(&slug_lower)
-        {
-            return false;
-        }
+    if let Some(ref slug) = filters.connector
+        && !matches_connector_selector(
+            &connector.search_slug_lower,
+            &connector.detail.summary.id,
+            slug,
+        )
+    {
+        return false;
     }
     if let Some(ref zone) = filters.zone {
         if !connector.matches_zone(zone) {
