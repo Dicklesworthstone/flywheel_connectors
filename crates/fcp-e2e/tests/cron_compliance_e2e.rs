@@ -18,197 +18,14 @@ use fcp_crypto::{cose::CapabilityTokenBuilder, ed25519::Ed25519SigningKey};
 use fcp_e2e::{
     ComplianceSuite, ConnectorSuite, E2eRunner, InvokeExpectations, validate_log_entry_value,
 };
-use fcp_manifest::ConnectorManifest;
+use fcp_cron::connector::CronConnector;
 use fcp_prelude::{
-    AgentHint, CapabilityId, CapabilityToken, ConnectorId, ConnectorMetrics, FcpConnector,
-    FcpError, HandshakeRequest, HandshakeResponse, HealthSnapshot, IdempotencyClass, InstanceId,
-    Introspection, InvokeRequest, InvokeResponse, InvokeStatus, OperationId, OperationInfo,
-    RequestId, RiskLevel, SafetyTier, ShutdownRequest, SimulateRequest, SimulateResponse,
-    SubscribeRequest, SubscribeResponse, UnsubscribeRequest, ZoneId,
+    CapabilityId, CapabilityToken, ConnectorId, FcpConnector, HandshakeRequest, InstanceId,
+    InvokeRequest, InvokeStatus, OperationId, RequestId, ZoneId,
 };
 use serde_json::json;
 
-use fcp_async_core::sync::Mutex;
-use fcp_cron::connector::CronConnector;
-
-// ============================================================================
-// FcpConnector adapter for CronConnector
-// ============================================================================
-
-struct CronConnectorAdapter {
-    connector: Mutex<CronConnector>,
-    id: ConnectorId,
-}
-
-impl CronConnectorAdapter {
-    fn new() -> Self {
-        Self {
-            connector: Mutex::new(CronConnector::new()),
-            id: ConnectorId::from_static("cron"),
-        }
-    }
-}
-
-fcp_core::impl_fcp_sealed!(CronConnectorAdapter);
-
-#[fcp_core::async_trait]
-impl FcpConnector for CronConnectorAdapter {
-    fn id(&self) -> &ConnectorId {
-        &self.id
-    }
-
-    async fn configure(&mut self, config: serde_json::Value) -> fcp_core::FcpResult<()> {
-        self.connector
-            .lock()
-            .await
-            .handle_configure(config)
-            .await
-            .map(|_| ())
-    }
-
-    async fn handshake(&mut self, req: HandshakeRequest) -> fcp_core::FcpResult<HandshakeResponse> {
-        let request = serde_json::to_value(&req).map_err(|err| FcpError::Internal {
-            message: format!("failed to serialize handshake request: {err}"),
-        })?;
-        let response = self
-            .connector
-            .lock()
-            .await
-            .handle_handshake(request)
-            .await
-            .map_err(|err| FcpError::Internal {
-                message: format!("failed to process handshake request: {err}"),
-            })?;
-
-        serde_json::from_value(response).map_err(|err| FcpError::Internal {
-            message: format!("failed to decode cron handshake response: {err}"),
-        })
-    }
-
-    async fn health(&self) -> HealthSnapshot {
-        match self.connector.lock().await.handle_health().await {
-            Ok(payload) => serde_json::from_value(payload).unwrap_or_else(|err| {
-                HealthSnapshot::error(format!("failed to decode cron health snapshot: {err}"))
-            }),
-            Err(err) => HealthSnapshot::error(err.to_string()),
-        }
-    }
-
-    fn metrics(&self) -> ConnectorMetrics {
-        ConnectorMetrics::default()
-    }
-
-    async fn shutdown(&mut self, _req: ShutdownRequest) -> fcp_core::FcpResult<()> {
-        self.connector
-            .lock()
-            .await
-            .handle_shutdown(json!({}))
-            .await
-            .map(|_| ())
-    }
-
-    fn introspect(&self) -> Introspection {
-        Introspection {
-            operations: vec![OperationInfo {
-                id: OperationId::from_static("cron.schedules.list"),
-                summary: "List configured cron schedules".to_string(),
-                description: None,
-                input_schema: json!({
-                    "type": "object",
-                    "required": [],
-                    "properties": {}
-                }),
-                output_schema: json!({
-                    "type": "object",
-                    "required": ["schedules"],
-                    "properties": {
-                        "schedules": { "type": "array" }
-                    }
-                }),
-                capability: CapabilityId::from_static("cron.schedules.read"),
-                risk_level: RiskLevel::Low,
-                safety_tier: SafetyTier::Safe,
-                idempotency: IdempotencyClass::Strict,
-                ai_hints: AgentHint {
-                    when_to_use: "Inspect currently configured cron schedules.".to_string(),
-                    common_mistakes: Vec::new(),
-                    examples: vec!["{}".to_string()],
-                    related: Vec::new(),
-                },
-                rate_limit: None,
-                requires_approval: None,
-            }],
-            events: Vec::new(),
-            resource_types: Vec::new(),
-            auth_caps: None,
-            event_caps: None,
-        }
-    }
-
-    async fn invoke(&self, req: InvokeRequest) -> fcp_core::FcpResult<InvokeResponse> {
-        let request_id = req.id;
-        let payload = self
-            .connector
-            .lock()
-            .await
-            .handle_invoke(json!({
-                "operation_id": req.operation.as_str(),
-                "input": req.input,
-                "capability_token": req.capability_token,
-            }))
-            .await?;
-        Ok(InvokeResponse::ok(request_id, payload))
-    }
-
-    async fn simulate(&self, req: SimulateRequest) -> fcp_core::FcpResult<SimulateResponse> {
-        let payload = self
-            .connector
-            .lock()
-            .await
-            .handle_simulate(json!({
-                "operation_id": req.operation.as_str(),
-            }))
-            .await?;
-
-        if payload
-            .get("allowed")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
-        {
-            Ok(SimulateResponse::allowed(req.id))
-        } else {
-            let reason = payload
-                .get("reason")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("Operation not supported");
-            Ok(SimulateResponse::denied(req.id, reason, "FCP-3003"))
-        }
-    }
-
-    async fn subscribe(&self, _req: SubscribeRequest) -> fcp_core::FcpResult<SubscribeResponse> {
-        Err(FcpError::StreamingNotSupported)
-    }
-
-    async fn unsubscribe(&self, _req: UnsubscribeRequest) -> fcp_core::FcpResult<()> {
-        Ok(())
-    }
-}
-
-// ============================================================================
-// Helpers
-// ============================================================================
-
-fn cron_manifest_with_hash() -> String {
-    let raw = include_str!("../../../connectors/cron/manifest.toml");
-    let unchecked = ConnectorManifest::parse_str_unchecked(raw).expect("unchecked manifest parse");
-    let computed = unchecked
-        .compute_interface_hash()
-        .expect("compute interface hash");
-    raw.replace(
-        &unchecked.manifest.interface_hash.to_string(),
-        &computed.to_string(),
-    )
-}
+const MANIFEST: &str = include_str!("../../../connectors/cron/manifest.toml");
 
 fn handshake_request(host_public_key: [u8; 32], capabilities: &[&str]) -> HandshakeRequest {
     HandshakeRequest {
@@ -229,6 +46,7 @@ fn handshake_request(host_public_key: [u8; 32], capabilities: &[&str]) -> Handsh
 
 fn build_token(
     signing_key: &Ed25519SigningKey,
+    instance: &InstanceId,
     capability: &str,
     operations: &[&str],
 ) -> CapabilityToken {
@@ -240,6 +58,7 @@ fn build_token(
     let mut constraints_cbor = Vec::new();
     ciborium::into_writer(&constraints, &mut constraints_cbor).expect("serialize test constraints");
     let cose = CapabilityTokenBuilder::new()
+        .target_instance(instance.as_str())
         .capability_id(capability)
         .zone_id("z:work")
         .principal("user:test")
@@ -253,6 +72,26 @@ fn build_token(
     CapabilityToken::from_raw(cose)
 }
 
+fn signed_create(
+    connector: &CronConnector,
+    signer: &Ed25519SigningKey,
+    request_id: &'static str,
+    name: &str,
+) -> InvokeRequest {
+    let token = build_token(
+        signer,
+        connector.instance_id(),
+        "cron.schedules.write",
+        &["cron.schedules.create"],
+    );
+    invoke_request(
+        request_id,
+        "cron.schedules.create",
+        json!({"name": name, "expression": "0 * * * *", "target_operation": "slack.channels.list"}),
+        token,
+    )
+}
+
 fn invoke_request(
     request_id: &'static str,
     operation: &'static str,
@@ -262,7 +101,7 @@ fn invoke_request(
     InvokeRequest {
         r#type: "invoke".to_string(),
         id: RequestId::from(request_id),
-        connector_id: ConnectorId::from_static("cron"),
+        connector_id: ConnectorId::from_static("fcp.cron"),
         operation: OperationId::from_static(operation),
         zone_id: ZoneId::work(),
         input,
@@ -270,7 +109,7 @@ fn invoke_request(
         holder_proof: None,
         context: None,
         idempotency_key: None,
-        lease_seq: None,
+        lease_seq: Some(1),
         deadline_ms: None,
         correlation_id: None,
         provenance: None,
@@ -295,7 +134,7 @@ fn cron_config() -> serde_json::Value {
 }
 
 fn cron_manifest_toml() -> toml::Value {
-    toml::from_str(include_str!("../../../connectors/cron/manifest.toml"))
+    toml::from_str(MANIFEST)
         .expect("cron manifest toml")
 }
 
@@ -331,10 +170,10 @@ fn host_allowed(host: &str, host_allow: &[String]) -> bool {
 
 #[fcp_async_core::runtime::test]
 async fn cron_default_deny_compliance_suite_passes() {
-    let mut connector = CronConnectorAdapter::new();
+    let mut connector = CronConnector::new();
     let signing_key = Ed25519SigningKey::generate();
-    let handshake = handshake_request(signing_key.verifying_key().to_bytes(), &["cron.read"]);
-    let token = build_token(&signing_key, "cron.read", &["cron.schedules.list"]);
+    let handshake = handshake_request(signing_key.verifying_key().to_bytes(), &["cron.schedules.read"]);
+    let token = build_token(&signing_key, connector.instance_id(), "cron.schedules.read", &["cron.schedules.list"]);
     let invoke = invoke_request("cron-default-deny", "cron.unsupported", json!({}), token);
 
     let dynamic = DynamicSuite {
@@ -348,7 +187,7 @@ async fn cron_default_deny_compliance_suite_passes() {
         require_capability_denial: false,
         require_decision_receipt: false,
     };
-    let suite = ComplianceSuite::new("cron_default_deny", cron_manifest_with_hash(), dynamic);
+    let suite = ComplianceSuite::new("cron_default_deny", MANIFEST, dynamic);
 
     let mut runner = E2eRunner::new("fcp-e2e-cron");
     let report = runner
@@ -357,6 +196,18 @@ async fn cron_default_deny_compliance_suite_passes() {
         .expect("compliance suite run");
 
     assert!(report.passed, "default deny compliance should pass");
+
+    // Also exercise the unsupported operation with a token bound to the
+    // negotiated instance, so a stale binding cannot mask an accidental grant.
+    let token = build_token(
+        &signing_key,
+        connector.instance_id(),
+        "cron.schedules.read",
+        &["cron.unsupported"],
+    );
+    assert!(connector.invoke(invoke_request(
+        "cron-unsupported", "cron.unsupported", json!({}), token,
+    )).await.is_err());
 }
 
 // ============================================================================
@@ -365,33 +216,17 @@ async fn cron_default_deny_compliance_suite_passes() {
 
 #[fcp_async_core::runtime::test]
 async fn cron_allow_create_schedule_connector_suite_passes() {
-    let mut connector = CronConnectorAdapter::new();
+    let mut connector = CronConnector::new();
     let signing_key = Ed25519SigningKey::generate();
     let handshake = handshake_request(
         signing_key.verifying_key().to_bytes(),
         &["cron.schedules.write"],
     );
-    let token = build_token(
-        &signing_key,
-        "cron.schedules.write",
-        &["cron.schedules.create"],
-    );
-    let invoke = invoke_request(
-        "cron-allow-create",
-        "cron.schedules.create",
-        json!({
-            "name": "hourly-sync",
-            "expression": "0 * * * *",
-            "target_operation": "slack.channels.list"
-        }),
-        token,
-    );
-
     let suite = ConnectorSuite {
         test_name: "cron_allow_create_schedule".to_string(),
         config: cron_config(),
         handshake,
-        invoke: Some(invoke),
+        invoke: None,
         invoke_expectations: InvokeExpectations {
             expect_error: false,
             expect_decision_receipt: false,
@@ -404,7 +239,9 @@ async fn cron_allow_create_schedule_connector_suite_passes() {
 
     let mut runner = E2eRunner::new("fcp-e2e-cron");
     let report = runner
-        .run_connector_suite(&mut connector, suite)
+        .run_connector_suite_with_invoke(&mut connector, suite, |connector, _| {
+            Some(signed_create(connector, &signing_key, "cron-allow-create", "hourly-sync"))
+        })
         .await
         .expect("connector suite run");
 
@@ -427,7 +264,7 @@ async fn cron_allow_create_schedule_connector_suite_passes() {
 
 #[fcp_async_core::runtime::test]
 async fn cron_execution_envelope_correctness() {
-    let mut connector = CronConnectorAdapter::new();
+    let mut connector = CronConnector::new();
     let signing_key = Ed25519SigningKey::generate();
     connector.configure(cron_config()).await.expect("configure");
     connector
@@ -440,6 +277,7 @@ async fn cron_execution_envelope_correctness() {
 
     let create_token = build_token(
         &signing_key,
+        connector.instance_id(),
         "cron.schedules.write",
         &["cron.schedules.create", "cron.trigger"],
     );
@@ -476,6 +314,7 @@ async fn cron_execution_envelope_correctness() {
 
     let list_token = build_token(
         &signing_key,
+        connector.instance_id(),
         "cron.executions.read",
         &["cron.executions.list"],
     );
@@ -523,33 +362,17 @@ async fn cron_execution_envelope_correctness() {
 
 #[fcp_async_core::runtime::test]
 async fn cron_evidence_logs_validate_against_schema() {
-    let mut connector = CronConnectorAdapter::new();
+    let mut connector = CronConnector::new();
     let signing_key = Ed25519SigningKey::generate();
     let handshake = handshake_request(
         signing_key.verifying_key().to_bytes(),
         &["cron.schedules.write"],
     );
-    let token = build_token(
-        &signing_key,
-        "cron.schedules.write",
-        &["cron.schedules.create"],
-    );
-    let invoke = invoke_request(
-        "cron-evidence-create",
-        "cron.schedules.create",
-        json!({
-            "name": "evidence-check",
-            "expression": "0 * * * *",
-            "target_operation": "slack.channels.list"
-        }),
-        token,
-    );
-
     let suite = ConnectorSuite {
         test_name: "cron_evidence_logging".to_string(),
         config: cron_config(),
         handshake,
-        invoke: Some(invoke),
+        invoke: None,
         invoke_expectations: InvokeExpectations {
             expect_error: false,
             expect_decision_receipt: false,
@@ -562,7 +385,9 @@ async fn cron_evidence_logs_validate_against_schema() {
 
     let mut runner = E2eRunner::new("fcp-e2e-cron");
     let report = runner
-        .run_connector_suite(&mut connector, suite)
+        .run_connector_suite_with_invoke(&mut connector, suite, |connector, _| {
+            Some(signed_create(connector, &signing_key, "cron-evidence-create", "evidence-check"))
+        })
         .await
         .expect("connector suite run");
     assert!(report.passed, "evidence suite should pass");
@@ -612,4 +437,20 @@ fn cron_manifest_network_guard_allows_only_localhost_localdomain() {
             "example.com should be denied for {operation_name}"
         );
     }
+}
+
+#[test]
+fn cron_occurrence_preview_has_no_network_budget() {
+    let manifest = cron_manifest_toml();
+    let operation = "cron.schedules.occurrences";
+    let constraints = &manifest["provides"]["operations"][operation]["network_constraints"];
+    let hosts = operation_host_allow_list(&manifest, operation);
+    assert_eq!(hosts, vec!["none.invalid".to_owned()]);
+    assert!(!host_allowed("localhost.localdomain", &hosts));
+    assert!(!host_allowed("localhost", &hosts));
+    assert_eq!(constraints["deny_localhost"].as_bool(), Some(true));
+    assert_eq!(constraints["dns_max_ips"].as_integer(), Some(0));
+    let ports = constraints["port_allow"].as_array().expect("port_allow array");
+    assert_eq!(ports.len(), 1);
+    assert_eq!(ports[0].as_integer(), Some(0));
 }

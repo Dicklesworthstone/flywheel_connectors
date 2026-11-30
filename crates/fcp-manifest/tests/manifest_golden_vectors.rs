@@ -5875,8 +5875,7 @@ fn cron_full_manifest_parses_with_all_operations() {
     let path = root.join("../../connectors/cron/manifest.toml");
     let raw = std::fs::read_to_string(&path)
         .unwrap_or_else(|err| panic!("failed to read cron manifest: {err}"));
-    let with_hash = with_computed_hash(&raw);
-    let parsed = ConnectorManifest::parse_str(&with_hash).expect("valid full cron manifest");
+    let parsed = ConnectorManifest::parse_str(&raw).expect("valid full cron manifest");
 
     assert_eq!(parsed.connector.id.as_str(), "fcp.cron");
 
@@ -5886,6 +5885,7 @@ fn cron_full_manifest_parses_with_all_operations() {
         "cron.schedules.create",
         "cron.schedules.delete",
         "cron.schedules.list",
+        "cron.schedules.occurrences",
         "cron.trigger",
     ];
     for op_name in &expected_ops {

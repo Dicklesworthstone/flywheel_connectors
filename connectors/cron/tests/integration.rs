@@ -1389,22 +1389,33 @@ fn native_stdio_authenticates_a_create_and_returns_its_correlated_payload() {
 }
 
 fn unsettled_create(instance: &str, lease: u64) -> Value {
+    const LIMIT: usize = 20_000;
     let constraints = CapabilityConstraints {
-        max_bytes: Some(20_000),
+        max_bytes: Some(LIMIT as u64),
         ..Default::default()
     };
     let mut request = signed(
         instance,
         "cron.schedules.create",
-        json!({"name":"unsettled", "expression":"0 * * * *", "target_operation":"op.test"}),
+        json!({
+            "name":"unsettled", "expression":"0 * * * *", "target_operation":"op.test",
+            "payload": {"padding": ""},
+        }),
         constraints,
     );
-    // Leave a positive reservation too small for the correlated response.
     request["lease_seq"] = json!(lease);
     request["id"] = json!("x");
+
+    // The SDK admits a reservation that fits the minimum correlated response.
+    // Pad only the request body: the real schedule ID and resource URIs make
+    // the create response larger than this reservation at settlement.
     let typed: fcp_core::InvokeRequest = serde_json::from_value(request.clone()).unwrap();
-    let length = serde_json::to_vec(&typed).unwrap().len();
-    request["id"] = json!("x".repeat(20_000 - length - 20));
+    let minimum = InvokeResponse::ok(typed.id.clone(), json!(0));
+    let response_bytes = serde_json::to_vec(&minimum).unwrap().len();
+    let request_bytes = serde_json::to_vec(&typed).unwrap().len();
+    request["input"]["payload"]["padding"] = json!("x".repeat(LIMIT - response_bytes - request_bytes));
+    let padded: fcp_core::InvokeRequest = serde_json::from_value(request.clone()).unwrap();
+    assert_eq!(serde_json::to_vec(&padded).unwrap().len() + response_bytes, LIMIT);
     request
 }
 

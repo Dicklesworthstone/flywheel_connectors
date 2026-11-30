@@ -791,6 +791,22 @@ impl E2eRunner {
         connector: &mut C,
         suite: ConnectorSuite,
     ) -> Result<E2eReport, E2eError> {
+        self.run_connector_suite_with_invoke(connector, suite, |_, invoke| invoke)
+            .await
+    }
+
+    /// Build or bind the invocation after the real setup and handshake phases.
+    /// The factory can use the negotiated instance when signing an invoke.
+    /// It receives the suite's original optional request.
+    ///
+    /// # Errors
+    /// Returns the same report or errors as [`Self::run_connector_suite`].
+    pub async fn run_connector_suite_with_invoke<C: FcpConnector>(
+        &mut self,
+        connector: &mut C,
+        suite: ConnectorSuite,
+        prepare_invoke: impl FnOnce(&C, Option<InvokeRequest>) -> Option<InvokeRequest>,
+    ) -> Result<E2eReport, E2eError> {
         let start = Instant::now();
         let correlation_id = CorrelationId::new().to_string();
         let mut passed = true;
@@ -851,7 +867,7 @@ impl E2eRunner {
             &mut assertions_failed,
         );
 
-        if let Some(invoke) = suite.invoke.clone() {
+        if let Some(invoke) = prepare_invoke(connector, suite.invoke) {
             let invoke_result = timed_async(|| connector.invoke(invoke.clone())).await;
             let ok = log_invoke_result(
                 &mut self.logger,
