@@ -1,7 +1,7 @@
 //! FCP Cron Connector - Main entrypoint
 //!
 //! A local meta-connector for scheduling and triggering timed jobs on the FCP mesh.
-//! Manages schedules and execution history in memory.
+//! Manages schedules and execution history in memory or a local SQLite catalog.
 //!
 //! Uses the FCP3 execution model: `FcpConnector` trait dispatch over JSON-RPC stdio.
 

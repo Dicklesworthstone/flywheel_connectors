@@ -122,7 +122,7 @@ impl SqliteStore {
             }
         }
         check_sidecars(path)?;
-        if regular_file(path)?.is_none() {
+        let created = if regular_file(path)?.is_none() {
             let mut options = fs::OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]
@@ -131,12 +131,15 @@ impl SqliteStore {
                 options.mode(0o600);
             }
             match options.open(path) {
-                Ok(file) => drop(file),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Ok(_) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
                 Err(_) => return Err(storage_error("Cannot create private cron database")),
             }
-        }
+        } else { false };
         let meta = regular_file(path)?.ok_or_else(invalid_database)?;
+        if !created && meta.len() == 0 {
+            return Err(storage_error("Existing cron database is empty; restore its prior state before reopening"));
+        }
         let database_path = fs::canonicalize(parent)
             .map_err(|_| storage_error("Cannot resolve cron state directory"))?
             .join(path.file_name().ok_or_else(invalid_database)?);
@@ -157,7 +160,7 @@ impl SqliteStore {
         let app: i64 = tx.query_row("PRAGMA application_id", [], |r| r.get(0)).map_err(db_error)?;
         let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(db_error)?;
         let schema_size: i64 = tx.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0)).map_err(db_error)?;
-        if app == 0 && version == 0 && schema_size == 0 && meta.len() == 0 {
+        if created && app == 0 && version == 0 && schema_size == 0 && meta.len() == 0 {
             for ddl in [META, SCHEDULES, EXECUTIONS] {
                 tx.execute_batch(ddl).map_err(db_error)?;
             }
@@ -461,6 +464,22 @@ mod tests {
         assert_eq!(restored.executions.len(), 1);
         assert_eq!(restored.executions[0].id, "e3");
         assert_eq!(restored.lease_seq, seq);
+    }
+
+    #[test]
+    fn truncated_existing_database_does_not_reset_the_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cron.sqlite3");
+        let (mut store, _) = SqliteStore::open(&path).unwrap();
+        store.commit(Some(900), StoreEdit::Create(&schedule()), 4).unwrap();
+        drop(store);
+
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(0).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        assert!(SqliteStore::open(&path).is_err());
+        assert_eq!(fs::metadata(path).unwrap().len(), 0);
     }
 
     #[test]
