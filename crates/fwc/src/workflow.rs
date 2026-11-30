@@ -2818,7 +2818,9 @@ fn unresolved_bindings(
                 unresolved.insert("payload_file".to_owned());
             }
 
-            if let Some(name) = placeholder_name(&step.argv[index]) {
+            if let Some(name) = placeholder_name(&step.argv[index])
+                && bindings.get(name).is_none_or(|value| value.trim().is_empty())
+            {
                 unresolved.insert(name.to_owned());
             }
             index += 1;
@@ -2832,10 +2834,25 @@ pub(crate) fn apply_binding_awareness(
     compiled: &mut CompiledIntent,
     bindings: &BTreeMap<String, String>,
 ) {
+    let missing_before = compiled.missing_information.len();
     if bindings.contains_key("payload_json") || bindings.contains_key("payload_file") {
         compiled
             .missing_information
             .retain(|message| !payload_related_message(message));
+    }
+
+    if compiled.template == "config"
+        && compiled.steps.iter().any(|step| {
+            matches!(step.argv.as_slice(), [cmd, group, verb, ..]
+                if cmd == "fwc" && group == "config" && verb == "set")
+                && step.argv.iter().filter_map(|arg| placeholder_name(arg)).all(|name| {
+                    bindings.get(name).is_some_and(|value| !value.trim().is_empty())
+                })
+        })
+    {
+        compiled
+            .missing_information
+            .retain(|message| message != intent::CONFIG_SET_INPUT_REQUIRED);
     }
 
     compiled.status = if !compiled.ambiguities.is_empty() {
@@ -2852,6 +2869,15 @@ pub(crate) fn apply_binding_awareness(
     } else {
         "needs-clarification".to_owned()
     };
+    if compiled.missing_information.len() != missing_before {
+        compiled.workflow_truth = intent::compiled_workflow_truth(
+            &compiled.status,
+            &compiled.steps,
+            &compiled.missing_information,
+            &compiled.unsupported_reasons,
+            &compiled.ambiguities,
+        );
+    }
 }
 
 fn payload_related_message(message: &str) -> bool {
@@ -3025,6 +3051,25 @@ fn derive_pending_question(
                 format!("payload_json={payload_example}"),
                 "payload_file=payload.json".to_owned(),
             ],
+        });
+    }
+
+    if task.compiled.template == "config"
+        && let Some(binding) = task.unresolved_bindings.iter().find(|name| {
+            matches!(name.as_str(), "key" | "value")
+        })
+    {
+        let (question, example) = if binding == "key" {
+            ("Which configuration key path should change?", "key=request_timeout_ms")
+        } else {
+            ("What value or secret reference should this configuration key use?", "value=30000")
+        };
+        return Some(ClarificationPrompt {
+            key: binding.clone(),
+            question: question.to_owned(),
+            rationale: "The config set primitive needs this positional argument.".to_owned(),
+            examples: vec![example.to_owned()],
+            suggested_bindings: vec![example.to_owned()],
         });
     }
 
@@ -4720,6 +4765,63 @@ mod tests {
         assert_eq!(rebound.request.connector_override.as_deref(), Some("slack"));
         assert_eq!(rebound.compiled.status, "ready");
         assert!(rebound.unresolved_bindings.is_empty());
+    }
+
+    #[test]
+    fn configuration_task_becomes_executable_after_binding_its_actual_positionals() {
+        let store = store();
+        for (description, value_in_intent) in [
+            ("configure the webhook for github", false),
+            (r#"configure the webhook for github with "existing value""#, true),
+        ] {
+            let created = store
+                .create(WorkflowRequest {
+                    intent: description.to_owned(),
+                    connector_override: Some("github".to_owned()),
+                    zone_override: None,
+                })
+                .unwrap();
+            assert_eq!(created.compiled.template, "config");
+            assert_eq!(created.resolution.pending_question.as_ref().unwrap().key, "key");
+            let keyed = store
+                .bind(&created.id, [("key".to_owned(), "setting".to_owned())])
+                .unwrap()
+                .unwrap();
+            let (ready, expected) = if value_in_intent {
+                (keyed, "existing value")
+            } else {
+                assert!(!ready_for_execution(&keyed));
+                assert_eq!(keyed.unresolved_bindings, vec!["value"]);
+                assert_eq!(keyed.resolution.pending_question.as_ref().unwrap().key, "value");
+                let ready = store
+                    .bind(&created.id, [("value".to_owned(), "--host".to_owned())])
+                    .unwrap()
+                    .unwrap();
+                (ready, "--host")
+            };
+            assert!(ready_for_execution(&ready));
+            assert!(ready.compiled.missing_information.is_empty());
+            assert!(ready.has_side_effects());
+            assert!(!ready.approval.workflow);
+            let approved = store
+                .lock_task(&ready.id)
+                .unwrap()
+                .approve_at_host("http://127.0.0.1:8420")
+                .unwrap()
+                .unwrap();
+            let step = approved.compiled.steps.iter().find(|step| step.side_effecting).unwrap();
+            let (argv, _) = crate::resolve_step_argv(step, Some(&effective_bindings(&approved)));
+            let parsed = <crate::Cli as clap::Parser>::try_parse_from(argv).unwrap();
+            let crate::Commands::Config(crate::ConfigArgs {
+                command: crate::ConfigCommand::Set(args),
+                ..
+            }) = parsed.command else {
+                panic!("expected the live config set primitive");
+            };
+            assert_eq!(args.key, "setting");
+            assert_eq!(args.value, expected);
+            assert!(ready_for_execution(&store.load(&ready.id).unwrap().unwrap()));
+        }
     }
 
     #[test]
