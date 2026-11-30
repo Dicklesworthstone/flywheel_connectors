@@ -174,10 +174,17 @@ examples = ['{"list_name":"Work"}']
 related = ["apple_reminders.list_lists", "apple_reminders.complete_reminder"]
 
 [provides.operations."apple_reminders.list_reminders".input_schema]
+not = { required = ["list_name", "list_id"] }
 type = "object"
 
 [provides.operations."apple_reminders.list_reminders".input_schema.properties.list_name]
 type = "string"
+minLength = 1
+
+[provides.operations."apple_reminders.list_reminders".input_schema.properties.list_id]
+type = "string"
+minLength = 1
+description = "Stable identifier from list_lists. Supply either list_id or list_name."
 
 [provides.operations."apple_reminders.list_reminders".output_schema]
 type = "object"
@@ -195,6 +202,9 @@ type = "string"
 type = "string"
 
 [provides.operations."apple_reminders.list_reminders".output_schema.properties.reminders.items.properties.list]
+type = "string"
+
+[provides.operations."apple_reminders.list_reminders".output_schema.properties.reminders.items.properties.list_id]
 type = "string"
 
 [provides.operations."apple_reminders.list_reminders".output_schema.properties.reminders.items.properties.completed]
@@ -236,10 +246,11 @@ common_mistakes = [
     "Putting sensitive task details into the reminder title without confirming they belong in the user-visible Reminders app.",
     "Assuming macOS automation permission has already been granted; first use may require user approval.",
 ]
-examples = ['{"title":"Review deployment notes","list_name":"Work"}']
+examples = ['{"title":"Review deployment notes","list_name":"Work"}', '{"title":"Review deployment notes","list_id":"REMINDER-LIST-ID"}']
 related = ["apple_reminders.list_lists", "apple_reminders.list_reminders"]
 
 [provides.operations."apple_reminders.create_reminder".input_schema]
+not = { required = ["list_name", "list_id"] }
 required = ["title"]
 type = "object"
 
@@ -248,6 +259,12 @@ type = "string"
 
 [provides.operations."apple_reminders.create_reminder".input_schema.properties.list_name]
 type = "string"
+minLength = 1
+
+[provides.operations."apple_reminders.create_reminder".input_schema.properties.list_id]
+type = "string"
+minLength = 1
+description = "Stable identifier from list_lists. Supply either list_id or list_name."
 
 [provides.operations."apple_reminders.create_reminder".output_schema]
 type = "object"
@@ -259,6 +276,9 @@ type = "string"
 type = "string"
 
 [provides.operations."apple_reminders.create_reminder".output_schema.properties.list]
+type = "string"
+
+[provides.operations."apple_reminders.create_reminder".output_schema.properties.list_id]
 type = "string"
 
 [provides.operations."apple_reminders.complete_reminder"]
