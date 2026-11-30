@@ -352,6 +352,7 @@ fn dispatcher() -> Dispatcher {
         resilience,
         capability_verifying_key: Some([1; PUBLIC_KEY_SIZE]),
         state_root: Some(state_dir.path().to_owned()),
+        cron_state_dir: None,
         handshaken_zone: futures_util::lock::Mutex::new(None),
     };
     Dispatcher {

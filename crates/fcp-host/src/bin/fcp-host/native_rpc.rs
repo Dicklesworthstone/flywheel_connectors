@@ -2827,6 +2827,7 @@ while IFS= read -r request; do exit 2; done
                 std::ffi::OsStr::new("/bin/sh"),
                 &["-c".to_owned(), "exec sleep 30".to_owned()],
                 &BTreeMap::new(),
+                None,
                 Some((&launch, sender)),
             )
             .await

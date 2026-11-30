@@ -200,6 +200,8 @@ mod mesh_forward_intake;
 mod native_artifact;
 #[path = "fcp-host/native_checkpoint.rs"]
 mod native_checkpoint;
+#[path = "fcp-host/native_cron_state.rs"]
+mod native_cron_state;
 #[path = "fcp-host/native_events.rs"]
 mod native_events;
 #[path = "fcp-host/native_framing.rs"]
@@ -451,6 +453,7 @@ struct SubprocessConnector {
     resilience: Arc<ResilienceLayer>,
     capability_verifying_key: Option<[u8; PUBLIC_KEY_SIZE]>,
     state_root: Option<PathBuf>,
+    cron_state_dir: Option<native_cron_state::Directory>,
     /// Held across the handshake RPC and the first zone-bound RPC
     /// (br-j1pjg/br-utiw3), so the guard must be `Send`: request futures
     /// run under axum and `task::spawn`. asupersync 0.5 guards are `!Send`,
@@ -708,10 +711,16 @@ impl SubprocessConnector {
         }
         let (runner_tx, runner_rx) =
             mpsc::channel::<ConnectorRpcRequest>(CONNECTOR_RPC_QUEUE_CAPACITY);
+        let cron_state_dir = native_cron_state::Directory::for_launch(
+            &summary.id,
+            &config.env,
+            connector_state_root_dir,
+        )?;
         let mut runner = ConnectorProcessRunner::spawn_with_pool_tracking(
             program.as_os_str(),
             &config.args,
             &config.env,
+            cron_state_dir.as_ref().map(native_cron_state::Directory::path),
             pool_spawn.map(|spawn| (spawn, runner_tx.clone())),
         )
         .await
@@ -735,6 +744,7 @@ impl SubprocessConnector {
             resilience,
             capability_verifying_key,
             state_root,
+            cron_state_dir,
             handshaken_zone: futures_util::lock::Mutex::new(None),
         };
 
@@ -779,6 +789,9 @@ impl SubprocessConnector {
         // cannot race with the use of an older cached zone-bound session.
         let mut handshaken_zone = self.handshaken_zone.lock().await;
         *handshaken_zone = None;
+        if let Some(directory) = &self.cron_state_dir {
+            directory.prepare_for_configure(&config)?;
+        }
         let _ = self
             .rpc_with_termination("configure", config, termination)
             .await?;
@@ -7093,13 +7106,14 @@ impl ConnectorProcessRunner {
         args: &[String],
         env: &BTreeMap<String, String>,
     ) -> std::io::Result<Self> {
-        Self::spawn_with_pool_tracking(OsStr::new(command), args, env, None).await
+        Self::spawn_with_pool_tracking(OsStr::new(command), args, env, None, None).await
     }
 
     async fn spawn_with_pool_tracking(
         command: &OsStr,
         args: &[String],
         env: &BTreeMap<String, String>,
+        cron_state_dir: Option<&StdPath>,
         pool_spawn: Option<(
             &native_rpc::NativePoolSpawn<'_>,
             mpsc::Sender<ConnectorRpcRequest>,
@@ -7118,6 +7132,10 @@ impl ConnectorProcessRunner {
 
         for (key, value) in env {
             cmd.env(key, value);
+        }
+        if let Some(directory) = cron_state_dir {
+            // The host process environment may hold the shared state root.
+            cmd.env(CONNECTOR_STATE_DIR_ENV, directory);
         }
 
         let mut custody = NativeLaunchCustody {
@@ -22605,6 +22623,7 @@ output_schema = {{ type = "object" }}
             event_transport: None,
             capability_verifying_key: None,
             state_root: None,
+            cron_state_dir: None,
             handshaken_zone: futures_util::lock::Mutex::new(None),
         });
         connector.resilience.ensure_connector(&connector.summary.id);
@@ -38631,6 +38650,7 @@ done"#
             resilience: Arc::new(ResilienceLayer::default()),
             capability_verifying_key: None,
             state_root: None,
+            cron_state_dir: None,
             handshaken_zone: futures_util::lock::Mutex::new(None),
         };
         connector.resilience.ensure_connector(&connector.summary.id);
@@ -42803,6 +42823,7 @@ done"#;
             resilience: Arc::new(ResilienceLayer::default()),
             capability_verifying_key: Some(signing_key.verifying_key().to_bytes()),
             state_root: Some(state_root.path().to_path_buf()),
+            cron_state_dir: None,
             handshaken_zone: futures_util::lock::Mutex::new(None),
         });
         subprocess

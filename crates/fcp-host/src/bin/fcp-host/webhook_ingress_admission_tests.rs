@@ -148,6 +148,7 @@ impl LiveReceiver {
             resilience: Arc::new(ResilienceLayer::default()),
             capability_verifying_key: Some(signing_key.verifying_key().to_bytes()),
             state_root: None,
+            cron_state_dir: None,
             // The real handshake above established this zone and instance.
             // Repeating it would intentionally rotate the instance and make
             // the capability stale before the assertion can exercise it.

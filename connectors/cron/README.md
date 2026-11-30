@@ -67,7 +67,7 @@ Important runtime truths the contract preserves:
 
 ## Recovering a local catalog after restart
 
-The default configuration `{}` keeps records in process memory. To persist them, provision a private writable directory on the host, pass its absolute path to the connector process through `FCP_CONNECTOR_STATE`, and configure the connector with the following object.
+The default configuration `{}` keeps records in process memory. With the native `fcp-host`, selecting SQLite creates a private catalog directory at `<host-state-root>/fcp.cron/local/z_work`. The host passes this path to Cron through `FCP_CONNECTOR_STATE`. To use an existing catalog at another location, set `env.FCP_CONNECTOR_STATE` in Cron’s inventory entry to its absolute directory. For standalone launches, create a private writable directory and set `FCP_CONNECTOR_STATE` in the child environment. Configure SQLite with the following object.
 
 ```json
 {
