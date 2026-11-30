@@ -1985,10 +1985,10 @@ impl FcpStoreConnectorStateStore {
         let mut crdt_root_budget = ReplicaBudget::new(self.crdt_recovery_limits);
 
         for object_id in self.object_store.list_zone(&self.zone_id).await {
-            let stored = self.object_store.get(&object_id).await?;
-            if stored.header.schema != Self::root_schema_id() {
+            if self.object_store.get_header(&object_id).await?.schema != Self::root_schema_id() {
                 continue;
             }
+            let stored = self.object_store.get(&object_id).await?;
 
             let root: ConnectorStateRoot =
                 self.decode_stored(&stored, &Self::root_schema_id(), "connector state root")?;
@@ -2412,15 +2412,32 @@ impl FcpStoreConnectorStateStore {
             return Ok(Vec::new());
         };
 
-        let Some(head) = root.head else {
-            return Ok(Vec::new());
-        };
         // Valid histories start at zero and advance by one. Select the page by
         // sequence while walking backward so off-page payloads can be dropped.
         // The wider type also represents the exclusive boundary after u64::MAX.
         let start = after_seq.map_or(0, |seq| u128::from(seq) + 1);
         let page = start..start.saturating_add(limit as u128);
         let mut states = Vec::new();
+        self.walk_verified_chain(&root, |id, state| {
+            if page.contains(&u128::from(state.seq)) {
+                states.push((id, state));
+            }
+        })
+        .await?;
+        states.reverse();
+        Ok(states)
+    }
+
+    /// Verify adjacent signed transitions while visiting entries newest first.
+    /// The caller stages its selection until the full lineage is validated.
+    async fn walk_verified_chain(
+        &self,
+        root: &ConnectorStateRoot,
+        mut visit: impl FnMut(ObjectId, ConnectorStateObject) + Send,
+    ) -> Result<()> {
+        let Some(head) = root.head else {
+            return Ok(());
+        };
         let mut visited = HashSet::from([head]);
         let mut current = self.load_state_object(&head).await?;
         loop {
@@ -2440,14 +2457,11 @@ impl FcpStoreConnectorStateStore {
                 }
                 None
             };
-            if page.contains(&u128::from(current.1.seq)) {
-                states.push(current);
-            }
+            visit(current.0, current.1);
             let Some(older) = previous else { break };
             current = older;
         }
-        states.reverse();
-        Ok(states)
+        Ok(())
     }
 
     /// Recover one exact root from an authenticated snapshot and its state tail.
@@ -2729,10 +2743,10 @@ impl FcpStoreConnectorStateStore {
         let mut best: Option<(ObjectId, ConnectorStateSnapshot)> = None;
 
         for object_id in self.object_store.list_zone(&self.zone_id).await {
-            let stored = self.object_store.get(&object_id).await?;
-            if stored.header.schema != Self::snapshot_schema_id() {
+            if self.object_store.get_header(&object_id).await?.schema != Self::snapshot_schema_id() {
                 continue;
             }
+            let stored = self.object_store.get(&object_id).await?;
 
             let snapshot: ConnectorStateSnapshot = self.decode_stored(
                 &stored,
@@ -2806,17 +2820,22 @@ impl FcpStoreConnectorStateStore {
         // (`read_root`/`current_head` would then fail with `MissingHead`).
         // Honor the documented "non-head chain entries" contract and never
         // touch the head, even when `before_seq` exceeds the head sequence.
-        let head_object_id = match self.read_root().await? {
-            Some((_root_id, root)) => root.head,
-            None => return Ok(0),
+        let Some((_, root)) = self.read_root().await? else {
+            return Ok(0);
         };
-        let states = self.read_chain(None, usize::MAX).await?;
+        let mut candidates = Vec::new();
+        self.walk_verified_chain(&root, |id, state| {
+            if Some(id) != root.head && state.seq < before_seq {
+                candidates.push(id);
+            }
+        })
+        .await?;
         let mut snapshot_heads = HashSet::new();
         for object_id in self.object_store.list_zone(&self.zone_id).await {
-            let stored = self.object_store.get(&object_id).await?;
-            if stored.header.schema != Self::snapshot_schema_id() {
+            if self.object_store.get_header(&object_id).await?.schema != Self::snapshot_schema_id() {
                 continue;
             }
+            let stored = self.object_store.get(&object_id).await?;
             let snapshot: ConnectorStateSnapshot = self.decode_stored(
                 &stored,
                 &Self::snapshot_schema_id(),
@@ -2831,16 +2850,14 @@ impl FcpStoreConnectorStateStore {
         }
 
         let mut updated = 0;
-        for (object_id, state) in states {
-            // A retention-only sweep does not follow refs from every retained
-            // object. Keep the covered state available for snapshot signature
-            // and projection verification, even after newer heads commit.
-            if head_object_id.as_ref() == Some(&object_id) || snapshot_heads.contains(&object_id) {
-                continue;
-            }
-            if state.seq < before_seq {
+        // Preserve oldest-first mutation order after the backward verification
+        // pass. No retention is changed until every snapshot has been checked.
+        for id in candidates.into_iter().rev() {
+            if !snapshot_heads.contains(&id)
+                && self.object_store.get_storage_meta(&id).await?.retention != RetentionClass::Ephemeral
+            {
                 self.object_store
-                    .set_retention(&object_id, RetentionClass::Ephemeral)
+                    .set_retention(&id, RetentionClass::Ephemeral)
                     .await?;
                 updated += 1;
             }
@@ -6857,6 +6874,32 @@ mod tests {
     }
 
     #[test]
+    fn compaction_skips_unrelated_payloads_and_repeated_retention_writes() {
+        let objects = store();
+        let source = test_store(objects.clone());
+        let (first, _) = append_ok(&source, state(0, None, lease_id(1)));
+        let (head, _) = append_ok(&source, state(1, Some(first), lease_id(1)));
+        let unrelated = replica_payload(b"independent zone payload", vec![]);
+        let unrelated_id = unrelated.object_id;
+        run_async(objects.put(unrelated)).unwrap();
+        let mut probe = ReplicaReadProbe::new(objects.clone());
+        probe.deny_body = Some(unrelated_id);
+        let probe = Arc::new(probe);
+        let reopened = test_store(probe.clone());
+
+        assert_eq!(run_async(reopened.current_head()).unwrap().unwrap().0, head);
+        assert!(run_async(reopened.latest_snapshot()).unwrap().is_none());
+        assert_eq!(run_async(reopened.compact(u64::MAX)).unwrap(), 1);
+        let writes = probe.mutations.load(Ordering::SeqCst);
+        assert_eq!(run_async(reopened.compact(u64::MAX)).unwrap(), 0);
+        assert_eq!(probe.mutations.load(Ordering::SeqCst), writes);
+        assert_eq!(
+            run_async(objects.get_storage_meta(&head)).unwrap().retention,
+            RetentionClass::Pinned
+        );
+    }
+
+    #[test]
     fn compact_never_marks_head_even_when_before_seq_exceeds_head() {
         // Per the documented contract, compact only relaxes retention on
         // non-head chain entries. A `before_seq` past the head sequence must
@@ -8998,6 +9041,7 @@ mod tests {
     /// Observe read admission and cancellation without changing source objects.
     struct ReplicaReadProbe {
         inner: Arc<dyn ObjectStore>,
+        deny_body: Option<ObjectId>,
         gets: AtomicUsize,
         mutations: AtomicUsize,
         fail_on_get: AtomicUsize,
@@ -9011,6 +9055,7 @@ mod tests {
                 inner,
                 gets: AtomicUsize::new(0),
                 mutations: AtomicUsize::new(0),
+                deny_body: None,
                 fail_on_get: AtomicUsize::new(0),
                 pause_on_get: AtomicUsize::new(0),
                 active_gets: AtomicUsize::new(0),
@@ -9034,6 +9079,9 @@ mod tests {
         }
 
         async fn get(&self, id: &ObjectId) -> std::result::Result<StoredObject, ObjectStoreError> {
+            if self.deny_body == Some(*id) {
+                return Err(ObjectStoreError::Io("unexpected payload read".to_owned()));
+            }
             let number = self.gets.fetch_add(1, Ordering::SeqCst) + 1;
             self.active_gets.fetch_add(1, Ordering::SeqCst);
             let _active = ActiveReplicaGet(&self.active_gets);
