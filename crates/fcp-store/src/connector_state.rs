@@ -908,7 +908,8 @@ impl FcpStoreConnectorStateStore {
     /// `FcpStoreConnectorStateStore` intentionally has no direct dependency on
     /// `fcp-mesh`, but mesh or host adapters can call this after a replicated
     /// `ConnectorStateRoot` object arrives locally. The root is loaded from the
-    /// object store and validated before a cache-invalidation change is emitted.
+    /// object store and validated. The emitted change identifies the current
+    /// canonical root, including when an older announcement arrives late.
     ///
     /// # Errors
     /// Returns an error if the root object is missing, malformed, foreign to
@@ -917,6 +918,7 @@ impl FcpStoreConnectorStateStore {
         &self,
         root_object_id: ObjectId,
     ) -> Result<ConnectorStateChange> {
+        let _append_guard = self.change_bus.append_guard.lock().await;
         // A rejected announcement must not leave the previously cached branch
         // usable. Invalidate before any fallible object or history validation.
         self.change_bus.mark_root_updated();
@@ -924,14 +926,20 @@ impl FcpStoreConnectorStateStore {
         let root: ConnectorStateRoot =
             self.decode_stored(&stored, &Self::root_schema_id(), "connector state root")?;
         self.validate_stored_root(root_object_id, &stored, &root)?;
-        let seq = self.root_head_seq(&root).await?;
-        // Validate against every locally committed root. Authentication of the
-        // announced head alone cannot establish that it extends this history.
-        self.read_root().await?;
+        let announced_seq = self.root_head_seq(&root).await?;
+        let (canonical_id, canonical_root) = self
+            .read_root()
+            .await?
+            .ok_or(ObjectStoreError::NotFound(root_object_id))?;
+        let seq = if canonical_id == root_object_id {
+            announced_seq
+        } else {
+            self.root_head_seq(&canonical_root).await?
+        };
 
         Ok(self.publish_change(
             ConnectorStateChangeKind::RootUpdated,
-            Some(root_object_id),
+            Some(canonical_id),
             seq,
         ))
     }
@@ -6949,6 +6957,38 @@ mod tests {
 
         let reader_root = run_async(reader.read_root()).unwrap().expect("root");
         assert_eq!(reader_root.1.head, Some(object_id));
+    }
+
+    #[test]
+    fn delayed_root_announcement_publishes_the_committed_head_after_an_append() {
+        let adapter = test_store(store());
+        let (first_head, first_root) =
+            store_replicated_state_and_root(&adapter, state(0, None, lease_id(1)));
+        let mut changes = run_async(adapter.subscribe_changes(&connector_id())).unwrap();
+
+        run_async(async {
+            let held = adapter.change_bus.append_guard.lock().await;
+            let mut delayed = Box::pin(adapter.observe_replicated_root(first_root));
+            assert!(futures_util::poll!(delayed.as_mut()).is_pending());
+
+            let next = state(1, Some(first_head), lease_id(2));
+            let head = adapter.store_state_object(next.clone()).await.unwrap();
+            let latest_root = adapter
+                .store_root(adapter.root_for_head(&next, head))
+                .await
+                .unwrap();
+            drop(held);
+
+            for observed in [
+                delayed.await.unwrap(),
+                adapter.observe_replicated_root(first_root).await.unwrap(),
+            ] {
+                assert_eq!(observed.kind, ConnectorStateChangeKind::RootUpdated);
+                assert_eq!(observed.object_id, Some(latest_root));
+                assert_eq!(observed.seq, Some(1));
+                assert_eq!(changes.next().await.unwrap().unwrap(), observed);
+            }
+        });
     }
 
     #[test]
