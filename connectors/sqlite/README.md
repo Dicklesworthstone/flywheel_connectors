@@ -121,7 +121,7 @@ The current SQLite README slice documents the existing runtime surface:
 - `PRAGMA journal_mode = WAL` is requested for writable file-backed connections when configured.
 - The authorizer denies attach, detach, virtual table creation/drop, load extension, direct transaction control, unsafe savepoints, and non-allowlisted pragma access.
 - Read-only authorizers are installed before the first SQL prepare, including `EXPLAIN` validation. Prepare-time PRAGMA assignments cannot alter connection policy through read operations.
-- The connector's batch operation uses internal savepoint `fcp_sqlite_batch` and rolls back the full batch on error.
+- Both `sqlite.execute` and `sqlite.batch` run caller SQL inside a connector-owned savepoint. A constraint failure partway through a multi-row write rolls back that invocation, including rows SQLite's `FAIL` algorithm would otherwise retain. Earlier work in an explicit transaction survives when SQLite leaves that transaction open. An explicit `ROLLBACK` conflict or an interruption can still end the outer transaction.
 - Result blobs are returned as objects with `$blob_base64`.
 - JSON null maps to SQLite NULL, booleans map to integers, integers map to integers, floats map to reals, strings map to text, and arrays/objects are serialized as JSON text.
 - Requests, including rejected requests, increment local request counters; errors increment the error counter. Signed call budgets are charged only after schema/scope validation and before execution.

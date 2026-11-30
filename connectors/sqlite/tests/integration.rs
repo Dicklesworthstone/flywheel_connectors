@@ -205,15 +205,13 @@ async fn query_rejects_mutating_statements() {
 
 #[fcp_async_core::runtime::test]
 async fn execute_rejects_user_supplied_savepoint() {
-    // The Write policy allows the batch wrapper's internal SAVEPOINT
-    // `fcp_sqlite_batch`, but any other savepoint name supplied directly by a
-    // caller must still be rejected so users cannot open nested transactions.
+    // Connector-owned savepoints are private, including their exact names.
     let mut connector = setup_memory_connector().await;
     let error = connector
         .invoke(json!({
             "operation": "sqlite.execute",
             "input": {
-                "sql": "SAVEPOINT user_sp"
+                "sql": "SAVEPOINT fcp_sqlite_write"
             }
         }))
         .await

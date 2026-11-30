@@ -155,17 +155,8 @@ fn authorize(policy: AuthorizerPolicy, ctx: AuthContext<'_>) -> Authorization {
             AuthorizerPolicy::PragmaRead => Authorization::Allow,
             AuthorizerPolicy::ReadOnly | AuthorizerPolicy::Write => Authorization::Deny,
         },
-        AuthAction::Transaction { .. } => Authorization::Deny,
-        // Only allow the batch wrapper's own savepoint under Write; reject all
-        // user-supplied SAVEPOINT/RELEASE/ROLLBACK TO statements so callers
-        // cannot implicitly open nested transactions.
-        AuthAction::Savepoint { savepoint_name, .. }
-            if matches!(policy, AuthorizerPolicy::Write)
-                && savepoint_name == "fcp_sqlite_batch" =>
-        {
-            Authorization::Allow
-        }
-        AuthAction::Savepoint { .. } => Authorization::Deny,
+        // Only fixed connector-owned statements manage transaction boundaries.
+        AuthAction::Transaction { .. } | AuthAction::Savepoint { .. } => Authorization::Deny,
         AuthAction::Select | AuthAction::Read { .. } | AuthAction::Recursive => {
             Authorization::Allow
         }
@@ -373,10 +364,7 @@ impl SqliteClient {
 
     /// Execute a single non-returning mutating statement.
     pub fn execute(&self, sql: &str, params: &[serde_json::Value]) -> SqliteResult<ExecuteResult> {
-        self.require_writable()?;
-        self.with_authorizer(AuthorizerPolicy::Write, |connection| {
-            execute_statement(connection, sql, params)
-        })
+        self.with_write_savepoint(|connection| execute_statement(connection, sql, params))
     }
 
     /// List user tables in the main database.
@@ -487,40 +475,50 @@ impl SqliteClient {
             });
         }
 
-        self.with_authorizer(AuthorizerPolicy::Write, |connection| {
+        self.with_write_savepoint(|connection| {
             let mut budget = self.result_budget()?;
             budget.charge(16)?;
-            connection.execute_batch("SAVEPOINT fcp_sqlite_batch")?;
-
-            let result = (|| {
-                let mut results = Vec::with_capacity(statements.len());
-                for (index, statement) in statements.iter().enumerate() {
-                    // A batch spends one deadline; each statement only gets
-                    // the remaining lock-wait allowance, never a new budget.
-                    self.check_execution()?;
-                    let exec = execute_statement(connection, &statement.sql, &statement.params)?;
-                    let result = BatchStatementResult {
-                        index,
-                        rows_affected: exec.rows_affected,
-                        last_insert_rowid: exec.last_insert_rowid,
-                    };
-                    budget.charge_json(&result)?;
-                    budget.charge(1)?;
-                    results.push(result);
-                }
+            let mut results = Vec::with_capacity(statements.len());
+            for (index, statement) in statements.iter().enumerate() {
+                // A batch spends one deadline across all lock waits.
                 self.check_execution()?;
-                connection.execute_batch("RELEASE SAVEPOINT fcp_sqlite_batch")?;
-                Ok(results)
-            })();
-
-            match result {
-                Ok(results) => Ok(results),
-                Err(error) => {
-                    self.rollback_batch()?;
-                    Err(error)
-                }
+                let exec = execute_statement(connection, &statement.sql, &statement.params)?;
+                let result = BatchStatementResult {
+                    index,
+                    rows_affected: exec.rows_affected,
+                    last_insert_rowid: exec.last_insert_rowid,
+                };
+                budget.charge_json(&result)?;
+                budget.charge(1)?;
+                results.push(result);
             }
+            Ok(results)
         })
+    }
+
+    // SQLite's FAIL conflict algorithm can retain earlier row changes even
+    // when one statement returns an error. Nest both standalone writes and
+    // batches inside a private savepoint, including in a caller transaction.
+    fn with_write_savepoint<T>(
+        &self,
+        operation: impl FnOnce(&Connection) -> SqliteResult<T>,
+    ) -> SqliteResult<T> {
+        self.require_writable()?;
+        self.check_execution()?;
+        self.connection
+            .execute_batch("SAVEPOINT fcp_sqlite_write")?;
+        let result = self
+            .with_authorizer(AuthorizerPolicy::Write, operation)
+            .and_then(|output| {
+                self.check_execution()?;
+                self.connection
+                    .execute_batch("RELEASE SAVEPOINT fcp_sqlite_write")?;
+                Ok(output)
+            });
+        if result.is_err() {
+            self.rollback_write()?;
+        }
+        result
     }
 
     /// Read an allowlisted pragma.
@@ -588,7 +586,7 @@ impl SqliteClient {
         self.classify_execution(result)
     }
 
-    fn rollback_batch(&self) -> SqliteResult<()> {
+    fn rollback_write(&self) -> SqliteResult<()> {
         // SQLITE_INTERRUPT can already have rolled back the entire transaction.
         if self.connection.is_autocommit() {
             return Ok(());
@@ -603,7 +601,7 @@ impl SqliteClient {
             .take();
         let result = self.connection.busy_timeout(Duration::ZERO).and_then(|()| {
             self.connection.execute_batch(
-                "ROLLBACK TO SAVEPOINT fcp_sqlite_batch; RELEASE SAVEPOINT fcp_sqlite_batch",
+                "ROLLBACK TO SAVEPOINT fcp_sqlite_write; RELEASE SAVEPOINT fcp_sqlite_write",
             )
         });
         *self
@@ -614,7 +612,7 @@ impl SqliteClient {
         if result.is_err() {
             self.cleanup_failed.set(true);
             return Err(SqliteError::Transaction(
-                "SQLite batch rollback failed; reconfigure the connector before further execution"
+                "SQLite write rollback failed; reconfigure the connector before further execution"
                     .into(),
             ));
         }
@@ -908,7 +906,10 @@ mod tests {
                 let error = operation(&client, sql, &[]).unwrap_err();
                 assert!(error.to_string().contains("read-only"), "{sql}: {error}");
                 assert_eq!(
-                    client.query("SELECT id, name FROM widgets", &[]).unwrap().rows,
+                    client
+                        .query("SELECT id, name FROM widgets", &[])
+                        .unwrap()
+                        .rows,
                     vec![vec![json!(1), json!("original")]],
                     "{sql}"
                 );
@@ -1102,6 +1103,58 @@ mod tests {
         assert_eq!(client.result_budget().unwrap().limit, 128);
         drop(guard);
         assert_eq!(client.result_budget().unwrap().limit, MAX_RESULT_BYTES);
+    }
+
+    #[test]
+    fn statement_failure_never_retains_partial_rows() {
+        for outer_transaction in [false, true] {
+            let client = memory_client();
+            client
+                .execute("CREATE TABLE items (id INTEGER PRIMARY KEY)", &[])
+                .unwrap();
+            if outer_transaction {
+                client
+                    .begin_transaction(TransactionMode::Immediate)
+                    .unwrap();
+            }
+            client.execute("INSERT INTO items VALUES (2)", &[]).unwrap();
+            let error = client
+                .execute("INSERT OR FAIL INTO items VALUES (1), (2), (3)", &[])
+                .unwrap_err();
+            assert!(
+                matches!(error, SqliteError::Rusqlite(ref cause) if cause.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation))
+            );
+            assert_eq!(client.is_in_transaction(), outer_transaction);
+            if outer_transaction {
+                client.commit_transaction().unwrap();
+            }
+            assert_eq!(
+                client.query("SELECT id FROM items", &[]).unwrap().rows,
+                vec![vec![json!(2)]]
+            );
+        }
+    }
+
+    #[test]
+    fn failed_release_rolls_back_deferred_constraint_write_and_permits_next_write() {
+        let client = memory_client();
+        client
+            .execute("CREATE TABLE parent (id INTEGER PRIMARY KEY)", &[])
+            .unwrap();
+        client.execute("CREATE TABLE child (id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)", &[]).unwrap();
+        assert!(client.execute("INSERT INTO child VALUES (1)", &[]).is_err());
+        assert!(!client.is_in_transaction());
+        assert!(
+            client
+                .query("SELECT id FROM child", &[])
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+        client
+            .execute("INSERT INTO parent VALUES (1)", &[])
+            .unwrap();
+        client.execute("INSERT INTO child VALUES (1)", &[]).unwrap();
     }
 
     #[test]
