@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use fcp_async_core::ExecutionContext;
 use fcp_google_discovery::auth::{
     GoogleAuthError, GoogleAuthSelection, GoogleAuthSourceKind, GoogleMaterializedAuth,
 };
@@ -882,6 +883,17 @@ impl FcpConnector for AnthropicVertexConnector {
 impl AnthropicVertexConnector {
     async fn invoke_inner(&self, req: InvokeRequest) -> FcpResult<InvokeResponse> {
         self.base.check_ready()?;
+        if req.deadline_ms == Some(0) {
+            return Err(FcpError::InvalidRequest {
+                code: 1003,
+                message: "deadline_ms must be positive".into(),
+            });
+        }
+        let runtime = self.runtime.as_ref().ok_or(FcpError::NotConfigured)?;
+        let mut ctx = runtime.request_context();
+        if let Some(deadline_ms) = req.deadline_ms {
+            ctx = ctx.with_deadline(Duration::from_millis(deadline_ms));
+        }
         let operation = req.operation.as_str();
         let capability = required_capability(operation)?;
         let Some(verifier) = &self.verifier else {
@@ -891,26 +903,39 @@ impl AnthropicVertexConnector {
         };
         verifier.verify_bound(req.capability_token, &capability, &req.operation, &[])?;
 
-        let runtime = self.runtime.as_ref().ok_or_else(|| FcpError::Internal {
-            message: "connector ready state missing runtime".into(),
-        })?;
+        let outcome = ctx.run(self.dispatch(&ctx, operation, &req.input)).await;
+        // Decoding and serializing a ready response can consume the last of
+        // the budget without another yield to the timer.
+        if ctx.is_cancelled() || ctx.deadline().is_some_and(|d| d.is_expired()) {
+            return Err(interrupted());
+        }
+        let output = outcome.map_err(|_| interrupted())??;
+        Ok(InvokeResponse::ok(req.id, output))
+    }
+
+    async fn dispatch(
+        &self,
+        ctx: &ExecutionContext,
+        operation: &str,
+        input: &Value,
+    ) -> FcpResult<Value> {
         let client = self.client.as_ref().ok_or_else(|| FcpError::Internal {
             message: "connector ready state missing Anthropic Vertex client".into(),
         })?;
 
-        let output = match operation {
+        Ok(match operation {
             OP_MESSAGES_CREATE => client
-                .message(runtime, &req.input)
+                .message_with_context(ctx, input)
                 .await
                 .map_err(|error| error.to_fcp_error())?,
             OP_MESSAGES_STREAM => serde_json::to_value(
                 client
-                    .message_stream(runtime, &req.input)
+                    .message_stream_with_context(ctx, input)
                     .await
                     .map_err(|error| error.to_fcp_error())?,
             )
             .map_err(|error| serialize_error(&error))?,
-            OP_MODELS_NORMALIZE => normalize_model_output(&req.input)?,
+            OP_MODELS_NORMALIZE => normalize_model_output(input)?,
             OP_HEALTH => client.readiness(),
             _ => {
                 return Err(FcpError::InvalidRequest {
@@ -918,9 +943,17 @@ impl AnthropicVertexConnector {
                     message: format!("Unknown operation: {operation}"),
                 });
             }
-        };
+        })
+    }
+}
 
-        Ok(InvokeResponse::ok(req.id, output))
+fn interrupted() -> FcpError {
+    FcpError::External {
+        service: "anthropic-vertex".into(),
+        message: "Invocation deadline exhausted or cancelled; provider outcome may be unknown".into(),
+        status_code: None,
+        retryable: false,
+        retry_after: None,
     }
 }
 

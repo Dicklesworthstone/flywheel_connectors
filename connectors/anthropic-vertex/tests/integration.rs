@@ -546,3 +546,48 @@ async fn capability_denial_blocks_message_invoke() {
         .expect_err("capability must deny");
     assert_eq!(error.error_code(), "FCP-3003");
 }
+
+#[fcp_async_core::test]
+async fn caller_deadline_bounds_predictions_and_rejects_zero_before_dispatch() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_secs(2))
+                .set_body_json(json!({})),
+        )
+        .mount(&server)
+        .await;
+    let (connector, key) = setup_connector(&server.uri()).await;
+    for op in [OP_MESSAGES_CREATE, OP_MESSAGES_STREAM] {
+        for deadline_ms in [0, 100] {
+            let mut request = invoke_req(
+                op,
+                json!({
+                    "model": "sonnet-4.6",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "max_tokens": 8
+                }),
+                generate_valid_capability(&key, connector.instance_id().as_str(), op),
+            );
+            request.deadline_ms = Some(deadline_ms);
+            let before = server.received_requests().await.expect("request recording").len();
+            let error = connector
+                .invoke(request)
+                .await
+                .expect_err("deadline must fail");
+            if deadline_ms == 0 {
+                assert!(matches!(error, fcp_prelude::FcpError::InvalidRequest { .. }));
+                assert_eq!(
+                    server.received_requests().await.expect("request recording").len(),
+                    before
+                );
+            } else {
+                assert!(matches!(
+                    error,
+                    fcp_prelude::FcpError::External { retryable: false, .. }
+                ));
+            }
+        }
+    }
+}

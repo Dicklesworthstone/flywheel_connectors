@@ -1,6 +1,7 @@
 use std::fmt;
 use std::time::Duration;
 
+use fcp_async_core::ExecutionContext;
 use fcp_google_discovery::auth::GoogleMaterializedAuth;
 use fcp_sdk::ConnectorRuntime;
 use fcp_sdk::migration::{AttemptOutcome, HttpRetryConfig, RetryLoop};
@@ -99,8 +100,16 @@ impl AnthropicVertexClient {
     }
 
     pub async fn message(&self, runtime: &ConnectorRuntime, input: &Value) -> VertexResult<Value> {
+        self.message_with_context(&runtime.request_context(), input).await
+    }
+
+    pub(crate) async fn message_with_context(
+        &self,
+        ctx: &ExecutionContext,
+        input: &Value,
+    ) -> VertexResult<Value> {
         let prepared = prepare_vertex_request(input, false)?;
-        self.post_prepared_json(runtime, prepared, "messages.create")
+        self.post_prepared_json(ctx, prepared, "messages.create")
             .await
     }
 
@@ -109,8 +118,17 @@ impl AnthropicVertexClient {
         runtime: &ConnectorRuntime,
         input: &Value,
     ) -> VertexResult<VertexStreamResponse> {
+        self.message_stream_with_context(&runtime.request_context(), input)
+            .await
+    }
+
+    pub(crate) async fn message_stream_with_context(
+        &self,
+        ctx: &ExecutionContext,
+        input: &Value,
+    ) -> VertexResult<VertexStreamResponse> {
         let prepared = prepare_vertex_request(input, true)?;
-        self.post_prepared_stream(runtime, prepared).await
+        self.post_prepared_stream(ctx, prepared).await
     }
 
     fn endpoint_url(&self, model: &str, stream: bool) -> VertexResult<String> {
@@ -123,16 +141,15 @@ impl AnthropicVertexClient {
 
     async fn post_prepared_json(
         &self,
-        runtime: &ConnectorRuntime,
+        ctx: &ExecutionContext,
         prepared: PreparedVertexRequest,
         op: &'static str,
     ) -> VertexResult<Value> {
         let url = self.endpoint_url(&prepared.model, false)?;
         let body = prepared.body;
-        let ctx = runtime.request_context();
         let policy = self.retry_config.to_retry_policy();
 
-        RetryLoop::execute(&ctx, &policy, |attempt| {
+        RetryLoop::execute(ctx, &policy, |attempt| {
             let client = self.http.clone();
             let url = url.clone();
             let auth = self.auth.clone();
@@ -172,15 +189,14 @@ impl AnthropicVertexClient {
 
     async fn post_prepared_stream(
         &self,
-        runtime: &ConnectorRuntime,
+        ctx: &ExecutionContext,
         prepared: PreparedVertexRequest,
     ) -> VertexResult<VertexStreamResponse> {
         let url = self.endpoint_url(&prepared.model, true)?;
         let body = prepared.body;
-        let ctx = runtime.request_context();
         let policy = self.retry_config.to_retry_policy();
 
-        RetryLoop::execute(&ctx, &policy, |attempt| {
+        RetryLoop::execute(ctx, &policy, |attempt| {
             let client = self.http.clone();
             let url = url.clone();
             let auth = self.auth.clone();
