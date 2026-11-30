@@ -119,11 +119,15 @@ pub struct ConnectorCheckpointBinding {
 
 impl ConnectorCheckpointBinding {
     /// Validate the fixed-format deployment digest.
+    ///
+    /// # Errors
+    /// Returns an error if the digest is not 64 lowercase hexadecimal digits.
     pub fn validate(&self) -> Result<(), ConnectorCheckpointError> {
         if self.deployment_digest.len() != 64
-            || !self.deployment_digest.bytes().all(|byte| {
-                byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
-            })
+            || !self
+                .deployment_digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         {
             return Err(ConnectorCheckpointError::InvalidDeploymentDigest);
         }
@@ -151,6 +155,9 @@ pub struct ConnectorCheckpointRequest {
 
 impl ConnectorCheckpointRequest {
     /// Validate the request before quiescing or touching connector state.
+    ///
+    /// # Errors
+    /// Rejects invalid deployment digests, nil custody identities and invalid deadlines.
     pub fn validate(&self) -> Result<(), ConnectorCheckpointError> {
         self.binding.validate()?;
         validate_custody(self.custody_id)?;
@@ -158,6 +165,9 @@ impl ConnectorCheckpointRequest {
     }
 
     /// Bind the request to independently established startup and session state.
+    ///
+    /// # Errors
+    /// Rejects malformed requests or a different deployment or source instance.
     pub fn validate_for(
         &self,
         binding: &ConnectorCheckpointBinding,
@@ -174,6 +184,9 @@ impl ConnectorCheckpointRequest {
     }
 
     /// Decode a bounded wire request and validate its invariant fields.
+    ///
+    /// # Errors
+    /// Rejects oversized, malformed or invalid checkpoint requests.
     pub fn from_slice(bytes: &[u8]) -> Result<Self, ConnectorCheckpointError> {
         let request: Self = decode_message(bytes)?;
         request.validate()?;
@@ -181,6 +194,9 @@ impl ConnectorCheckpointRequest {
     }
 
     /// Validate decoded transport parameters without an unbounded encoding.
+    ///
+    /// # Errors
+    /// Rejects oversized, malformed or invalid checkpoint requests.
     pub fn from_value(value: Value) -> Result<Self, ConnectorCheckpointError> {
         let request: Self = decode_value(value)?;
         request.validate()?;
@@ -249,6 +265,9 @@ impl ConnectorCheckpoint {
     ///
     /// This records the caller's attestation; it cannot itself flush a
     /// connector, prove a side effect or acquire a writer lock.
+    ///
+    /// # Errors
+    /// Rejects an invalid request, schema or oversized state, or failed canonical encoding.
     pub fn new(
         request: &ConnectorCheckpointRequest,
         state_schema: impl Into<String>,
@@ -306,6 +325,9 @@ impl ConnectorCheckpoint {
     }
 
     /// Verify the bounds, source attestations and complete content identity.
+    ///
+    /// # Errors
+    /// Rejects invalid fields, missing custody guarantees or a mismatched content digest.
     pub fn validate(&self) -> Result<(), ConnectorCheckpointError> {
         self.validate_fields()?;
         if self.content_id()? != self.checkpoint_id {
@@ -315,6 +337,9 @@ impl ConnectorCheckpoint {
     }
 
     /// Verify this response belongs to the selected source and custody attempt.
+    ///
+    /// # Errors
+    /// Rejects invalid messages or mismatched deployment, custody or source identities.
     pub fn validate_for(
         &self,
         request: &ConnectorCheckpointRequest,
@@ -334,6 +359,9 @@ impl ConnectorCheckpoint {
     }
 
     /// Decode and verify a checkpoint before accepting custody or restoring it.
+    ///
+    /// # Errors
+    /// Rejects oversized or malformed input and any invalid checkpoint invariant.
     pub fn from_slice(bytes: &[u8]) -> Result<Self, ConnectorCheckpointError> {
         if bytes.len() > MAX_CONNECTOR_CHECKPOINT_BYTES {
             return Err(ConnectorCheckpointError::TooLarge {
@@ -346,6 +374,9 @@ impl ConnectorCheckpoint {
     }
 
     /// Verify a decoded checkpoint, including its encoded byte bound.
+    ///
+    /// # Errors
+    /// Rejects oversized or malformed input and any invalid checkpoint invariant.
     pub fn from_value(value: Value) -> Result<Self, ConnectorCheckpointError> {
         require_encoded_size(&value, MAX_CONNECTOR_CHECKPOINT_BYTES)?;
         let checkpoint: Self = decode_value(value)?;
@@ -372,6 +403,9 @@ pub struct ConnectorRestoreRequest {
 
 impl ConnectorRestoreRequest {
     /// Validate exact checkpoint content and require a fresh target instance.
+    ///
+    /// # Errors
+    /// Rejects invalid checkpoints, deadlines, oversized messages or reuse of the source.
     pub fn validate(&self) -> Result<(), ConnectorCheckpointError> {
         self.checkpoint.validate()?;
         validate_deadline(self.deadline_ms)?;
@@ -382,6 +416,9 @@ impl ConnectorRestoreRequest {
     }
 
     /// Verify independently established deployment and fresh-session identity.
+    ///
+    /// # Errors
+    /// Rejects invalid requests or a different deployment or target instance.
     pub fn validate_for(
         &self,
         binding: &ConnectorCheckpointBinding,
@@ -398,6 +435,9 @@ impl ConnectorRestoreRequest {
     }
 
     /// Decode a bounded restore request before touching connector state.
+    ///
+    /// # Errors
+    /// Rejects oversized or malformed input and any invalid restore invariant.
     pub fn from_slice(bytes: &[u8]) -> Result<Self, ConnectorCheckpointError> {
         let request: Self = decode_message(bytes)?;
         request.validate()?;
@@ -405,6 +445,9 @@ impl ConnectorRestoreRequest {
     }
 
     /// Verify decoded restore parameters within the fixed wire limit.
+    ///
+    /// # Errors
+    /// Rejects oversized or malformed input and any invalid restore invariant.
     pub fn from_value(value: Value) -> Result<Self, ConnectorCheckpointError> {
         let request: Self = decode_value(value)?;
         request.validate()?;
@@ -441,6 +484,9 @@ impl ConnectorRestoreReceipt {
     /// Record successful durable restoration, writer custody and paused startup.
     ///
     /// The connector must establish those facts before constructing this receipt.
+    ///
+    /// # Errors
+    /// Rejects a restore request with invalid content, scope, instance or deadline.
     pub fn new(request: &ConnectorRestoreRequest) -> Result<Self, ConnectorCheckpointError> {
         request.validate()?;
         Ok(Self {
@@ -456,6 +502,9 @@ impl ConnectorRestoreReceipt {
     }
 
     /// Validate receipt invariants without granting execution authority.
+    ///
+    /// # Errors
+    /// Rejects invalid scope or versions and missing paused or exclusive custody guarantees.
     pub fn validate(&self) -> Result<(), ConnectorCheckpointError> {
         if self.version != CONNECTOR_CHECKPOINT_VERSION {
             return Err(ConnectorCheckpointError::UnsupportedVersion);
@@ -475,6 +524,9 @@ impl ConnectorRestoreReceipt {
     }
 
     /// Match every receipt binding to the exact requested restore.
+    ///
+    /// # Errors
+    /// Rejects invalid messages or any mismatch in checkpoint, scope, custody or instances.
     pub fn validate_for(
         &self,
         request: &ConnectorRestoreRequest,
@@ -499,6 +551,9 @@ impl ConnectorRestoreReceipt {
     }
 
     /// Decode a bounded receipt and check its invariant fields.
+    ///
+    /// # Errors
+    /// Rejects oversized or malformed input and any invalid receipt invariant.
     pub fn from_slice(bytes: &[u8]) -> Result<Self, ConnectorCheckpointError> {
         let receipt: Self = decode_message(bytes)?;
         receipt.validate()?;
@@ -506,6 +561,9 @@ impl ConnectorRestoreReceipt {
     }
 
     /// Validate decoded transport receipts without exposing checkpoint state.
+    ///
+    /// # Errors
+    /// Rejects oversized or malformed input and any invalid receipt invariant.
     pub fn from_value(value: Value) -> Result<Self, ConnectorCheckpointError> {
         let receipt: Self = decode_value(value)?;
         receipt.validate()?;
@@ -596,8 +654,7 @@ mod tests {
     }
 
     fn checkpoint() -> ConnectorCheckpoint {
-        ConnectorCheckpoint::new(&request(), "fcp.test.cursor.v1", json!({"offset": 42}))
-            .unwrap()
+        ConnectorCheckpoint::new(&request(), "fcp.test.cursor.v1", json!({"offset": 42})).unwrap()
     }
 
     fn restore_request() -> ConnectorRestoreRequest {
@@ -616,15 +673,25 @@ mod tests {
             ConnectorCheckpointRequest::from_slice(&encoded).unwrap(),
             request,
         );
-        request.validate_for(&request.binding, &request.source_instance_id).unwrap();
+        request
+            .validate_for(&request.binding, &request.source_instance_id)
+            .unwrap();
         let checkpoint = checkpoint();
         checkpoint.validate_for(&request).unwrap();
         let encoded = serde_json::to_vec(&checkpoint).unwrap();
-        assert_eq!(ConnectorCheckpoint::from_slice(&encoded).unwrap(), checkpoint);
+        assert_eq!(
+            ConnectorCheckpoint::from_slice(&encoded).unwrap(),
+            checkpoint
+        );
         let restore = restore_request();
         let encoded = serde_json::to_vec(&restore).unwrap();
-        assert_eq!(ConnectorRestoreRequest::from_slice(&encoded).unwrap(), restore);
-        restore.validate_for(&request.binding, &restore.target_instance_id).unwrap();
+        assert_eq!(
+            ConnectorRestoreRequest::from_slice(&encoded).unwrap(),
+            restore
+        );
+        restore
+            .validate_for(&request.binding, &restore.target_instance_id)
+            .unwrap();
         let receipt = ConnectorRestoreReceipt::new(&restore).unwrap();
         let encoded = serde_json::to_vec(&receipt).unwrap();
         let received = ConnectorRestoreReceipt::from_slice(&encoded).unwrap();
@@ -634,18 +701,17 @@ mod tests {
 
     #[test]
     fn canonical_identity_ignores_json_object_order_and_covers_nested_state() {
-        let first = serde_json::from_str(
-            r#"{"offset":42,"receipt":{"b":2,"a":1}}"#,
-        ).unwrap();
-        let second = serde_json::from_str(
-            r#"{"receipt":{"a":1,"b":2},"offset":42}"#,
-        ).unwrap();
+        let first = serde_json::from_str(r#"{"offset":42,"receipt":{"b":2,"a":1}}"#).unwrap();
+        let second = serde_json::from_str(r#"{"receipt":{"a":1,"b":2},"offset":42}"#).unwrap();
         let first = ConnectorCheckpoint::new(&request(), "fcp.test.cursor.v1", first).unwrap();
         let second = ConnectorCheckpoint::new(&request(), "fcp.test.cursor.v1", second).unwrap();
         assert_eq!(first.checkpoint_id, second.checkpoint_id);
         let mut modified = second;
         modified.state["receipt"]["a"] = json!(9);
-        assert_eq!(modified.validate(), Err(ConnectorCheckpointError::CheckpointMismatch));
+        assert_eq!(
+            modified.validate(),
+            Err(ConnectorCheckpointError::CheckpointMismatch)
+        );
     }
 
     #[test]
@@ -661,7 +727,10 @@ mod tests {
                 5 => changed.state_schema = "fcp.test.cursor.v2".into(),
                 _ => unreachable!(),
             }
-            assert_eq!(changed.validate(), Err(ConnectorCheckpointError::CheckpointMismatch));
+            assert_eq!(
+                changed.validate(),
+                Err(ConnectorCheckpointError::CheckpointMismatch)
+            );
         }
     }
 
@@ -692,9 +761,8 @@ mod tests {
                 }
                 _ => unreachable!(),
             };
-            let foreign = ConnectorCheckpoint::new(
-                &other, "fcp.test.cursor.v1", json!({}),
-            ).unwrap();
+            let foreign =
+                ConnectorCheckpoint::new(&other, "fcp.test.cursor.v1", json!({})).unwrap();
             assert_eq!(foreign.validate_for(&request()), Err(expected));
         }
     }
@@ -704,23 +772,41 @@ mod tests {
         for deadline in [0, MAX_CONNECTOR_CHECKPOINT_DEADLINE_MS + 1, u64::MAX] {
             let mut request = request();
             request.deadline_ms = deadline;
-            assert_eq!(request.validate(), Err(ConnectorCheckpointError::InvalidDeadline));
+            assert_eq!(
+                request.validate(),
+                Err(ConnectorCheckpointError::InvalidDeadline)
+            );
         }
         let mut request = request();
         request.custody_id = Uuid::nil();
-        assert_eq!(request.validate(), Err(ConnectorCheckpointError::InvalidCustody));
+        assert_eq!(
+            request.validate(),
+            Err(ConnectorCheckpointError::InvalidCustody)
+        );
         let mut checkpoint = checkpoint();
         checkpoint.version += 1;
-        assert_eq!(checkpoint.validate(), Err(ConnectorCheckpointError::UnsupportedVersion));
+        assert_eq!(
+            checkpoint.validate(),
+            Err(ConnectorCheckpointError::UnsupportedVersion)
+        );
         checkpoint.version = CONNECTOR_CHECKPOINT_VERSION;
         checkpoint.quiesced = false;
-        assert_eq!(checkpoint.validate(), Err(ConnectorCheckpointError::NotQuiesced));
+        assert_eq!(
+            checkpoint.validate(),
+            Err(ConnectorCheckpointError::NotQuiesced)
+        );
         checkpoint.quiesced = true;
         checkpoint.writer_exclusive = false;
-        assert_eq!(checkpoint.validate(), Err(ConnectorCheckpointError::WriterNotExclusive));
+        assert_eq!(
+            checkpoint.validate(),
+            Err(ConnectorCheckpointError::WriterNotExclusive)
+        );
         let mut restore = restore_request();
         restore.target_instance_id = restore.checkpoint.source_instance_id.clone();
-        assert_eq!(restore.validate(), Err(ConnectorCheckpointError::SameInstance));
+        assert_eq!(
+            restore.validate(),
+            Err(ConnectorCheckpointError::SameInstance)
+        );
     }
 
     #[test]
@@ -770,15 +856,14 @@ mod tests {
     #[test]
     fn payload_and_wire_limits_are_enforced_at_the_boundary() {
         let small = checkpoint();
-        let empty = ConnectorCheckpoint::new(
-            &request(), "fcp.test.cursor.v1", json!(""),
-        ).unwrap();
+        let empty = ConnectorCheckpoint::new(&request(), "fcp.test.cursor.v1", json!("")).unwrap();
         let overhead = serde_json::to_vec(&empty).unwrap().len();
         let exact = ConnectorCheckpoint::new(
             &request(),
             "fcp.test.cursor.v1",
             json!("a".repeat(MAX_CONNECTOR_CHECKPOINT_BYTES - overhead)),
-        ).unwrap();
+        )
+        .unwrap();
         let bytes = serde_json::to_vec(&exact).unwrap();
         assert_eq!(bytes.len(), MAX_CONNECTOR_CHECKPOINT_BYTES);
         ConnectorCheckpoint::from_slice(&bytes).unwrap();
@@ -807,9 +892,10 @@ mod tests {
             }),
         );
         assert_eq!(
-            ConnectorCheckpointRequest::from_slice(
-                &vec![b' '; MAX_CONNECTOR_CHECKPOINT_MESSAGE_BYTES + 1],
-            ),
+            ConnectorCheckpointRequest::from_slice(&vec![
+                b' ';
+                MAX_CONNECTOR_CHECKPOINT_MESSAGE_BYTES + 1
+            ],),
             Err(ConnectorCheckpointError::TooLarge {
                 max_bytes: MAX_CONNECTOR_CHECKPOINT_MESSAGE_BYTES,
             }),
@@ -836,31 +922,40 @@ mod tests {
             ConnectorRestoreRequest::from_value(restore_value),
             Err(ConnectorCheckpointError::InvalidEncoding),
         );
-        let mut receipt_value = serde_json::to_value(
-            ConnectorRestoreReceipt::new(&restore_request()).unwrap(),
-        ).unwrap();
+        let mut receipt_value =
+            serde_json::to_value(ConnectorRestoreReceipt::new(&restore_request()).unwrap())
+                .unwrap();
         receipt_value.as_object_mut().unwrap().remove("paused");
         assert_eq!(
             ConnectorRestoreReceipt::from_value(receipt_value),
             Err(ConnectorCheckpointError::InvalidEncoding),
         );
         assert_eq!(
-            ConnectorCheckpointRequest::from_slice(
-                br#"{"deadline_ms":1,"deadline_ms":2}"#,
-            ),
+            ConnectorCheckpointRequest::from_slice(br#"{"deadline_ms":1,"deadline_ms":2}"#,),
             Err(ConnectorCheckpointError::InvalidEncoding),
         );
     }
 
     #[test]
     fn digest_and_schema_are_bounded_and_canonical() {
-        for digest in ["a".repeat(63), "g".repeat(64), "AB".repeat(32), "0".repeat(65)] {
+        for digest in [
+            "a".repeat(63),
+            "g".repeat(64),
+            "AB".repeat(32),
+            "0".repeat(65),
+        ] {
             let mut request = request();
             request.binding.deployment_digest = digest;
-            assert_eq!(request.validate(), Err(ConnectorCheckpointError::InvalidDeploymentDigest));
+            assert_eq!(
+                request.validate(),
+                Err(ConnectorCheckpointError::InvalidDeploymentDigest)
+            );
         }
         for schema in [
-            "".to_owned(), "a".repeat(129), "Uppercase".into(), "not a schema".into(),
+            "".to_owned(),
+            "a".repeat(129),
+            "Uppercase".into(),
+            "not a schema".into(),
         ] {
             assert_eq!(
                 ConnectorCheckpoint::new(&request(), schema, json!({})),
@@ -872,8 +967,11 @@ mod tests {
     #[test]
     fn debug_and_errors_do_not_disclose_checkpoint_state() {
         let checkpoint = ConnectorCheckpoint::new(
-            &request(), "fcp.test.cursor.v1", json!({"secret": "do-not-log-this"}),
-        ).unwrap();
+            &request(),
+            "fcp.test.cursor.v1",
+            json!({"secret": "do-not-log-this"}),
+        )
+        .unwrap();
         assert!(!format!("{checkpoint:?}").contains("do-not-log-this"));
         let mut tampered = checkpoint;
         tampered.state["secret"] = json!("changed-secret");

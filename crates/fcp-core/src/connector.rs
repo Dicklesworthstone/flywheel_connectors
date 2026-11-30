@@ -13,11 +13,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     CapabilityToken, ConnectorCheckpoint, ConnectorCheckpointRequest, ConnectorId,
-    ConnectorRestoreReceipt, ConnectorRestoreRequest, ConstraintsEnforced, EventAck,
-    EventEnvelope, EventNack, FcpResult, HandshakeRequest, HandshakeResponse, HealthSnapshot,
-    InstanceId, Introspection,
-    InvokeRequest, InvokeResponse, RateLimitDeclarations, SelfCheckReport, ShutdownRequest,
-    SimulateRequest, SimulateResponse, SubscribeRequest, SubscribeResponse, UnsubscribeRequest,
+    ConnectorRestoreReceipt, ConnectorRestoreRequest, ConstraintsEnforced, EventAck, EventEnvelope,
+    EventNack, FcpResult, HandshakeRequest, HandshakeResponse, HealthSnapshot, InstanceId,
+    Introspection, InvokeRequest, InvokeResponse, RateLimitDeclarations, SelfCheckReport,
+    ShutdownRequest, SimulateRequest, SimulateResponse, SubscribeRequest, SubscribeResponse,
+    UnsubscribeRequest,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -98,6 +98,9 @@ pub trait FcpConnector: sealed::Sealed + Send + Sync {
     /// exclusive writer custody to remain held until shutdown. Validate the
     /// request against the independently established startup/session binding.
     /// Connectors without a complete implementation reject this method.
+    ///
+    /// # Errors
+    /// Rejects unsupported handoff or failed validation, quiescence or durability.
     async fn checkpoint(
         &mut self,
         _request: ConnectorCheckpointRequest,
@@ -115,6 +118,9 @@ pub trait FcpConnector: sealed::Sealed + Send + Sync {
     /// pin and current session, persist state, retain the writer lock, and keep
     /// autonomous work paused until a separately admitted invoke/subscribe.
     /// A receipt is evidence of restoration, never a grant of execution authority.
+    ///
+    /// # Errors
+    /// Rejects unsupported restore, mismatched custody, or failed exclusive restoration.
     async fn restore(
         &mut self,
         _request: ConnectorRestoreRequest,

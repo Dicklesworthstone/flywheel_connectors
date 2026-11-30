@@ -479,6 +479,55 @@ impl FixtureBoundAuthority {
     }
 }
 
+/// A real process-scoped writer lock for generic handoff regressions.
+#[derive(Default)]
+struct FixtureCheckpoint {
+    deployment_digest: Option<String>,
+    restore_id: Option<String>,
+    writer: Option<std::fs::File>,
+    checkpoint: Option<fcp_core::ConnectorCheckpoint>,
+    restored: bool,
+    state: serde_json::Value,
+}
+
+impl FixtureCheckpoint {
+    fn from_env() -> Self {
+        Self {
+            deployment_digest: std::env::var(fcp_core::CONNECTOR_HANDOFF_DEPLOYMENT_DIGEST_ENV)
+                .ok(),
+            restore_id: std::env::var(fcp_core::CONNECTOR_HANDOFF_RESTORE_ID_ENV).ok(),
+            state: json!({ "cursor": 41, "count": 1 }),
+            ..Self::default()
+        }
+    }
+
+    fn acquire_writer(&mut self) -> Result<(), FcpError> {
+        if self.writer.is_some() {
+            return Ok(());
+        }
+        let invalid = || FcpError::InvalidRequest {
+            code: 1003,
+            message: "native checkpoint fixture cannot acquire exclusive writer custody".into(),
+        };
+        let root = std::env::var("FCP_CONNECTOR_STATE").map_err(|_| invalid())?;
+        std::fs::create_dir_all(&root).map_err(|_| invalid())?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(std::path::Path::new(&root).join("native-checkpoint-writer.lock"))
+            .map_err(|_| invalid())?;
+        file.try_lock().map_err(|_| invalid())?;
+        self.writer = Some(file);
+        Ok(())
+    }
+
+    fn denies_invoke(&self) -> bool {
+        self.checkpoint.is_some() || (self.restore_id.is_some() && !self.restored)
+    }
+}
+
 struct TestConnector {
     id: ConnectorId,
     start_time: Instant,
@@ -487,6 +536,7 @@ struct TestConnector {
     handshake_count: Mutex<u32>,
     profile: TestConnectorProfile,
     bound_authority: FixtureBoundAuthority,
+    handoff: FixtureCheckpoint,
 }
 
 impl TestConnector {
@@ -499,6 +549,7 @@ impl TestConnector {
             handshake_count: Mutex::new(0),
             profile: TestConnectorProfile::from_env(),
             bound_authority: FixtureBoundAuthority::default(),
+            handoff: FixtureCheckpoint::from_env(),
         }
     }
 
@@ -513,6 +564,9 @@ impl TestConnector {
         &mut self,
         _params: serde_json::Value,
     ) -> Result<serde_json::Value, FcpError> {
+        if self.handoff.deployment_digest.is_some() && self.handoff.restore_id.is_none() {
+            self.handoff.acquire_writer()?;
+        }
         self.configured = true;
         self.handshaken_zone = None;
         self.bound_authority.invalidate();
@@ -626,6 +680,19 @@ impl TestConnector {
             );
         }
 
+        if self.handoff.deployment_digest.is_some()
+            && let Some(details) = snapshot
+                .details
+                .as_mut()
+                .and_then(serde_json::Value::as_object_mut)
+        {
+            details.insert("checkpoint_restored".into(), json!(self.handoff.restored));
+            details.insert("checkpoint_state".into(), self.handoff.state.clone());
+            details.insert(
+                "checkpoint_writer_exclusive".into(),
+                json!(self.handoff.writer.is_some()),
+            );
+        }
         serde_json::to_value(snapshot).map_err(|err| FcpError::Internal {
             message: format!("Failed to serialize health snapshot: {err}"),
         })
@@ -697,6 +764,12 @@ impl TestConnector {
     }
 
     fn handle_invoke(&self, params: serde_json::Value) -> Result<serde_json::Value, FcpError> {
+        if self.handoff.denies_invoke() {
+            return Err(FcpError::InvalidRequest {
+                code: 1003,
+                message: "native checkpoint fixture is paused for handoff".into(),
+            });
+        }
         let req: InvokeRequest =
             serde_json::from_value(params).map_err(|err| FcpError::InvalidRequest {
                 code: 1003,
@@ -895,6 +968,103 @@ impl TestConnector {
 
     /// Explicit fixture for the host's local Telegram polling custody protocol.
     /// A real child and the ordinary JSON-RPC actor exercise physical retirement.
+    fn handle_native_checkpoint(
+        &mut self,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, FcpError> {
+        let invalid = || FcpError::InvalidRequest {
+            code: 1003,
+            message: "native checkpoint fixture rejected checkpoint authority".into(),
+        };
+        let request =
+            fcp_core::ConnectorCheckpointRequest::from_value(params).map_err(|_| invalid())?;
+        let binding = fcp_core::ConnectorCheckpointBinding {
+            connector_id: self.id.clone(),
+            zone_id: self
+                .handshaken_zone
+                .clone()
+                .ok_or(FcpError::NotHandshaken)?,
+            deployment_digest: self.handoff.deployment_digest.clone().ok_or_else(invalid)?,
+        };
+        request
+            .validate_for(&binding, &self.bound_authority.instance_id)
+            .map_err(|_| invalid())?;
+        if !self.configured
+            || self.handoff.writer.is_none()
+            || (self.handoff.restore_id.is_some() && !self.handoff.restored)
+        {
+            return Err(invalid());
+        }
+        if let Some(checkpoint) = &self.handoff.checkpoint {
+            checkpoint.validate_for(&request).map_err(|_| invalid())?;
+            return serde_json::to_value(checkpoint).map_err(|_| invalid());
+        }
+        let checkpoint = fcp_core::ConnectorCheckpoint::new(
+            &request,
+            "fcp.test.native-checkpoint.v1",
+            self.handoff.state.clone(),
+        )
+        .map_err(|_| invalid())?;
+        self.handoff.checkpoint = Some(checkpoint.clone());
+        let mut value = serde_json::to_value(checkpoint).map_err(|_| invalid())?;
+        if std::env::var("FCP_TEST_CONNECTOR_NATIVE_CHECKPOINT_FAULT").as_deref() == Ok("digest") {
+            value["state"]["cursor"] = json!(999);
+        }
+        Ok(value)
+    }
+
+    fn handle_native_restore(
+        &mut self,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, FcpError> {
+        let invalid = || FcpError::InvalidRequest {
+            code: 1003,
+            message: "native checkpoint fixture rejected restore authority".into(),
+        };
+        let request =
+            fcp_core::ConnectorRestoreRequest::from_value(params).map_err(|_| invalid())?;
+        let binding = fcp_core::ConnectorCheckpointBinding {
+            connector_id: self.id.clone(),
+            zone_id: self
+                .handshaken_zone
+                .clone()
+                .ok_or(FcpError::NotHandshaken)?,
+            deployment_digest: self.handoff.deployment_digest.clone().ok_or_else(invalid)?,
+        };
+        request
+            .validate_for(&binding, &self.bound_authority.instance_id)
+            .map_err(|_| invalid())?;
+        if !self.configured
+            || self.handoff.checkpoint.is_some()
+            || self.handoff.restore_id.as_deref()
+                != Some(request.checkpoint.checkpoint_id.to_string().as_str())
+            || request.checkpoint.state_schema != "fcp.test.native-checkpoint.v1"
+        {
+            return Err(invalid());
+        }
+        if let Ok(ready) = std::env::var("FCP_TEST_CONNECTOR_RESTORE_READY") {
+            let release =
+                std::env::var("FCP_TEST_CONNECTOR_RESTORE_RELEASE").map_err(|_| invalid())?;
+            std::fs::write(ready, b"ready").map_err(|_| invalid())?;
+            let deadline = Instant::now() + Duration::from_millis(request.deadline_ms);
+            while !std::path::Path::new(&release).exists() {
+                if Instant::now() >= deadline {
+                    return Err(invalid());
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        self.handoff.acquire_writer()?;
+        self.handoff.state.clone_from(&request.checkpoint.state);
+        self.handoff.restored = true;
+        let receipt = fcp_core::ConnectorRestoreReceipt::new(&request).map_err(|_| invalid())?;
+        let mut value = serde_json::to_value(receipt).map_err(|_| invalid())?;
+        if std::env::var("FCP_TEST_CONNECTOR_NATIVE_CHECKPOINT_FAULT").as_deref() == Ok("receipt") {
+            value["writer_exclusive"] = json!(false);
+        }
+        Ok(value)
+    }
+
     fn handle_polling_state(
         &self,
         method: &str,
@@ -995,6 +1165,8 @@ fn handle_message(connector: &mut TestConnector, message: &str) -> serde_json::V
         "introspect" => connector.handle_introspect(),
         "invoke" => connector.handle_invoke(params),
         "simulate" => connector.handle_simulate(params),
+        "checkpoint" => connector.handle_native_checkpoint(params),
+        "restore" => connector.handle_native_restore(params),
         "state.checkpoint" | "state.restore" => connector.handle_polling_state(method, params),
         "shutdown" => connector.handle_shutdown(params),
         _ => Err(FcpError::InvalidRequest {
@@ -1162,6 +1334,7 @@ mod tests {
             handshake_count: Mutex::new(0),
             profile: test_profile(true),
             bound_authority: FixtureBoundAuthority::default(),
+            handoff: FixtureCheckpoint::default(),
         };
 
         let err = connector
@@ -1181,6 +1354,7 @@ mod tests {
             handshake_count: Mutex::new(0),
             profile: test_profile(false),
             bound_authority: FixtureBoundAuthority::default(),
+            handoff: FixtureCheckpoint::default(),
         };
 
         let err = connector
@@ -1200,6 +1374,7 @@ mod tests {
             handshake_count: Mutex::new(0),
             profile: test_profile(true),
             bound_authority: FixtureBoundAuthority::default(),
+            handoff: FixtureCheckpoint::default(),
         };
 
         assert_eq!(connector.handshake_count(), 0);
@@ -1245,6 +1420,7 @@ mod tests {
                 ..test_profile(true)
             },
             bound_authority: FixtureBoundAuthority::default(),
+            handoff: FixtureCheckpoint::default(),
         };
         connector
             .handle_handshake(bound_handshake_request(key))

@@ -198,6 +198,8 @@ mod mesh_cancel;
 mod mesh_forward_intake;
 #[path = "fcp-host/native_artifact.rs"]
 mod native_artifact;
+#[path = "fcp-host/native_checkpoint.rs"]
+mod native_checkpoint;
 #[path = "fcp-host/native_events.rs"]
 mod native_events;
 #[path = "fcp-host/native_framing.rs"]
@@ -2997,6 +2999,12 @@ impl RegistryEntry {
         {
             return false;
         }
+        // Opted-in checkpoint sources bind every managed setting at process
+        // startup. Retaining that actor under a different policy would make its
+        // next checkpoint permanently disagree with the host's current binding.
+        if native_checkpoint::opted_in(&self.config) || native_checkpoint::opted_in(candidate) {
+            return self.config == *candidate;
+        }
         let mut runtime_config = candidate.clone();
         runtime_config.allowed_operations = self.config.allowed_operations.clone();
         runtime_config.enforce_empty_allow_lists = self.config.enforce_empty_allow_lists;
@@ -3524,6 +3532,7 @@ fn validate_registry_config_for_launch(
 }
 
 fn validate_registry_config_settings(config: &ConnectorConfig) -> HostResult<()> {
+    native_checkpoint::validate_settings(config)?;
     connector_summary_from_config(config)?;
     if let Some(pin) = config.binary_sha256.as_deref() {
         ExecutableDigest::parse(pin)
@@ -3583,13 +3592,32 @@ async fn build_registry_entry_with_admission(
     resilience: Arc<ResilienceLayer>,
     capability_verifying_key: Option<[u8; PUBLIC_KEY_SIZE]>,
 ) -> HostResult<RegistryEntry> {
+    build_registry_entry_for_checkpoint(
+        config,
+        admitted,
+        resilience,
+        capability_verifying_key,
+        None,
+    )
+    .await
+}
+
+async fn build_registry_entry_for_checkpoint(
+    config: ConnectorConfig,
+    admitted: ValidatedConnectorConfig,
+    resilience: Arc<ResilienceLayer>,
+    capability_verifying_key: Option<[u8; PUBLIC_KEY_SIZE]>,
+    restore_id: Option<ObjectId>,
+) -> HostResult<RegistryEntry> {
+    let runtime_config =
+        native_checkpoint::runtime_config(&config, admitted.state_policy, restore_id)?;
     // Failure history belongs to a physical deployment. A replacement must be
     // able to prepare even if the old runtime is unhealthy or its circuit is
     // open, without clearing that old runtime's gates while it still serves.
     // The new layer retains configured limits and shares host load shedding.
     let resilience = Arc::new(resilience.for_new_deployment());
     let connector = ConnectorRuntime::spawn(
-        config.clone(),
+        runtime_config,
         &admitted,
         resilience,
         capability_verifying_key,
@@ -4398,6 +4426,13 @@ impl SubprocessRegistry {
             let dormant = matches!(&authority, lifecycle_runtime::LaunchAuthority::Dormant(_));
             let mut admitted =
                 validate_registry_config_for_launch(&plan.next_configs[connector_id], !dormant)?;
+            native_checkpoint::validate_inventory_config(
+                lifecycle,
+                connector_id,
+                &plan.next_configs[connector_id],
+                admitted.state_policy,
+            )
+            .await?;
             if dormant
                 && plan.next_configs[connector_id].runtime_network_enforcement
                     == RuntimeNetworkEnforcement::WasiSandbox
@@ -4560,6 +4595,13 @@ impl SubprocessRegistry {
             let dormant = matches!(&authority, lifecycle_runtime::LaunchAuthority::Dormant(_));
             let admitted =
                 validate_registry_config_for_launch(&plan.next_configs[connector_id], !dormant)?;
+            native_checkpoint::validate_inventory_config(
+                lifecycle,
+                connector_id,
+                &plan.next_configs[connector_id],
+                admitted.state_policy,
+            )
+            .await?;
             if self
                 .native_policy_update(connector_id, &plan.next_configs[connector_id], &admitted)
                 .await?
@@ -7052,6 +7094,10 @@ impl ConnectorProcessRunner {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        // Checkpoint authority is per child and host-owned. Never inherit a
+        // restore instruction or deployment binding from the host's shell.
+        cmd.env_remove(fcp_core::CONNECTOR_HANDOFF_DEPLOYMENT_DIGEST_ENV);
+        cmd.env_remove(fcp_core::CONNECTOR_HANDOFF_RESTORE_ID_ENV);
 
         for (key, value) in env {
             cmd.env(key, value);
@@ -21452,7 +21498,7 @@ fn parse_connector_id(raw: &str) -> Result<ConnectorId, (StatusCode, String)> {
 
 fn operation_priority(method: &str) -> RequestPriority {
     match method {
-        "configure" => RequestPriority::Critical,
+        "configure" | "checkpoint" | "restore" => RequestPriority::Critical,
         "health" | "self_check" => RequestPriority::High,
         "introspect" => RequestPriority::Normal,
         _ => RequestPriority::Normal,

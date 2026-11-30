@@ -3,11 +3,15 @@
 //! This is the host's stdio transport, not an FCPC control-plane frame. Only
 //! host-loaded operation policy can enlarge an invocation response; lifecycle
 //! replies and undeclared operations retain the small control-message budget.
+//! Checkpoint replies reserve fixed envelope space around the bounded payload.
 
 use std::collections::BTreeMap;
 use std::io;
 
 pub(super) const CONTROL_RESPONSE_BYTES: usize = 64 * 1024;
+// The checkpoint payload has its own strict 64 KiB validator. Its transport
+// frame also contains the JSON-RPC version, request id, result key and newline.
+const CHECKPOINT_RESPONSE_BYTES: usize = fcp_core::MAX_CONNECTOR_CHECKPOINT_MESSAGE_BYTES;
 const INTROSPECTION_RESPONSE_BYTES: usize = 1024 * 1024;
 pub(super) const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -22,7 +26,9 @@ pub(super) fn validate_response_envelope(response: &serde_json::Value) -> io::Re
             && match (envelope.contains_key("result"), envelope.get("error")) {
                 (true, None) => true,
                 (false, Some(error)) => error.as_object().is_some_and(|error| {
-                    error.get("message").is_some_and(serde_json::Value::is_string)
+                    error
+                        .get("message")
+                        .is_some_and(serde_json::Value::is_string)
                         && error.get("code").is_some_and(|code| {
                             code.as_str().is_some_and(|code| !code.is_empty())
                                 || code.is_i64()
@@ -74,6 +80,7 @@ impl NativeResponseLimits {
     pub(super) fn for_request(&self, method: &str, operation: Option<&str>) -> usize {
         match method {
             "introspect" => INTROSPECTION_RESPONSE_BYTES,
+            "checkpoint" => CHECKPOINT_RESPONSE_BYTES,
             "invoke" => operation
                 .and_then(|id| self.operations.get(id))
                 .copied()
@@ -195,14 +202,23 @@ mod tests {
     }
 
     #[test]
-    fn only_declared_invokes_and_introspection_receive_larger_limits() {
+    fn only_declared_invokes_introspection_and_checkpoint_receive_larger_limits() {
         let mut limits = NativeResponseLimits::default();
         limits.restrict_operation("files.download", 1024 * 1024);
         assert_eq!(
             limits.for_request("invoke", Some("files.download")),
             6 * 1024 * 1024 + CONTROL_RESPONSE_BYTES
         );
-        for method in ["health", "configure", "handshake", "simulate", "self_check"] {
+        for method in [
+            "health",
+            "configure",
+            "handshake",
+            "simulate",
+            "self_check",
+            "restore",
+            "shutdown",
+            "state.checkpoint",
+        ] {
             assert_eq!(
                 limits.for_request(method, Some("files.download")),
                 CONTROL_RESPONSE_BYTES
@@ -217,6 +233,83 @@ mod tests {
             limits.for_request("introspect", None),
             INTROSPECTION_RESPONSE_BYTES
         );
+        assert_eq!(
+            limits.for_request("checkpoint", None),
+            CHECKPOINT_RESPONSE_BYTES
+        );
+        assert_eq!(
+            limits.for_request("checkpoint", Some("files.download")),
+            CHECKPOINT_RESPONSE_BYTES
+        );
+    }
+
+    #[test]
+    fn checkpoint_frame_preserves_maximum_payload_and_enforces_transport_boundary() {
+        use fcp_core::{
+            ConnectorCheckpoint, ConnectorCheckpointBinding, ConnectorCheckpointRequest,
+            ConnectorId, MAX_CONNECTOR_CHECKPOINT_BYTES, ZoneId,
+        };
+
+        let request = ConnectorCheckpointRequest {
+            binding: ConnectorCheckpointBinding {
+                connector_id: ConnectorId::from_static("fcp.test.checkpoint"),
+                zone_id: ZoneId::work(),
+                deployment_digest: "ab".repeat(32),
+            },
+            custody_id: fcp_core::Uuid::from_u128(1),
+            source_instance_id: "inst_source".parse().unwrap(),
+            deadline_ms: 10_000,
+        };
+        let empty = ConnectorCheckpoint::new(&request, "fcp.test.cursor.v1", serde_json::json!(""))
+            .unwrap();
+        let overhead = serde_json::to_vec(&empty).unwrap().len();
+        let checkpoint = ConnectorCheckpoint::new(
+            &request,
+            "fcp.test.cursor.v1",
+            serde_json::json!("x".repeat(MAX_CONNECTOR_CHECKPOINT_BYTES - overhead)),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_vec(&checkpoint).unwrap().len(),
+            MAX_CONNECTOR_CHECKPOINT_BYTES
+        );
+        let reply = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": format!("{}:{}", u64::MAX, u64::MAX),
+            "result": checkpoint,
+        });
+        let mut wire = serde_json::to_vec(&reply).unwrap();
+        wire.push(b'\n');
+        assert!(wire.len() > CONTROL_RESPONSE_BYTES);
+        let limit = NativeResponseLimits::default().for_request("checkpoint", None);
+        let mut frame = ResponseFrame::new(limit);
+        assert_eq!(frame.append(&wire).unwrap(), (wire.len(), true));
+        let decoded: serde_json::Value = serde_json::from_slice(frame.bytes()).unwrap();
+        validate_response_envelope(&decoded).unwrap();
+        let restored = ConnectorCheckpoint::from_value(decoded["result"].clone()).unwrap();
+        restored.validate_for(&request).unwrap();
+        assert_eq!(restored, checkpoint);
+
+        // Whitespace outside result consumes transport budget, not state budget.
+        wire.pop();
+        wire.resize(limit - 1, b' ');
+        wire.push(b'\n');
+        let mut exact = ResponseFrame::new(limit);
+        assert_eq!(exact.append(&wire).unwrap(), (limit, true));
+        wire.insert(limit - 1, b' ');
+        let mut oversized = ResponseFrame::new(limit);
+        assert!(oversized.append(&wire).is_err());
+        assert!(oversized.bytes().is_empty());
+
+        let mut invalid_payload = reply["result"].clone();
+        invalid_payload["state"] =
+            serde_json::json!("x".repeat(MAX_CONNECTOR_CHECKPOINT_BYTES - overhead + 1));
+        assert!(matches!(
+            ConnectorCheckpoint::from_value(invalid_payload),
+            Err(fcp_core::ConnectorCheckpointError::TooLarge {
+                max_bytes: MAX_CONNECTOR_CHECKPOINT_BYTES,
+            }),
+        ));
     }
 
     #[test]

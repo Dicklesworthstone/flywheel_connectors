@@ -470,6 +470,35 @@ async fn transition_before(
     request: &LifecycleTransitionRequest,
     deadline: Instant,
 ) -> HostResult<LifecycleTransitionResponse> {
+    // Native handoff restoration may hold the inventory gate. Persist a
+    // newer stop immediately so its final activation guard cannot win the race.
+    let early_native_denial = if !request.dry_run
+        && matches!(
+            request.action,
+            LifecycleAction::Disable | LifecycleAction::Uninstall
+        ) {
+        match state.lifecycle.connector_state(connector_id).await {
+            Some(record) => match record.native_checkpoint.as_ref() {
+                Some(custody) => {
+                    let denial = state
+                        .lifecycle
+                        .deny_native_checkpoint_stop(
+                            connector_id,
+                            record.last_journal_sequence,
+                            Some(custody),
+                            request,
+                        )
+                        .await
+                        .map_err(map_lifecycle_host_error)?;
+                    Some((custody.custody_id, custody.attempt_sequence, denial))
+                }
+                None => None,
+            },
+            None => None,
+        }
+    } else {
+        None
+    };
     // A newer operator denial must be able to revoke a pending Telegram
     // handoff while that handoff owns the inventory transaction. Persist it
     // before waiting for the gate, then retire under the ordinary guard.
@@ -522,12 +551,58 @@ async fn transition_before(
             .map_err(map_lifecycle_host_error)?;
     }
 
+    if let Some((custody_id, attempt_sequence, denial)) = &early_native_denial {
+        previous = state
+            .lifecycle
+            .require_native_checkpoint_stop_denial(
+                connector_id,
+                *custody_id,
+                *attempt_sequence,
+                denial,
+            )
+            .await
+            .map_err(map_lifecycle_host_error)?;
+    }
+
     if request.action == LifecycleAction::Reload {
         return Err(HostError::Unavailable(
             "in-place connector reload is unavailable; apply managed configuration or explicitly restart a stateless native or WASI connector"
                 .to_owned(),
         ));
     }
+    let has_native_custody = state
+        .lifecycle
+        .connector_state(connector_id)
+        .await
+        .is_some_and(|record| record.native_checkpoint.is_some());
+    if (has_native_custody
+        || (native_checkpoint::opted_in(&entry.config)
+            && (request.action == LifecycleAction::Restart
+                || (matches!(
+                    request.action,
+                    LifecycleAction::Disable | LifecycleAction::Uninstall
+                ) && matches!(&entry.connector, ConnectorRuntime::Native(_))))))
+        && matches!(
+            request.action,
+            LifecycleAction::Restart
+                | LifecycleAction::Enable
+                | LifecycleAction::Disable
+                | LifecycleAction::Uninstall
+        )
+    {
+        return native_checkpoint::transition_selected(
+            state,
+            connector_id,
+            &entry,
+            generation,
+            &previous,
+            request,
+            early_native_denial.as_ref().map(|(_, _, denial)| denial),
+            deadline,
+        )
+        .await;
+    }
+
     // One local stateful handoff has an explicit durable custody protocol.
     // A retained uninstall checkpoint is never permission to resume polling.
     let telegram_custody = if connector_id.as_str() == "fcp.telegram" {

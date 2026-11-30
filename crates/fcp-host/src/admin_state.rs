@@ -34,11 +34,13 @@ use crate::{
 
 mod capability_usage;
 mod mesh_invocations;
+mod native_checkpoint;
 mod telegram_restart;
 mod usage_budget;
 pub use capability_usage::InvocationResponseBudget;
 use capability_usage::{CapabilityUsageLedger, CapabilityUsageScope};
 pub use mesh_invocations::*;
+pub use native_checkpoint::*;
 pub use telegram_restart::*;
 
 const HOST_ADMIN_STATE_SNAPSHOT_VERSION: u32 = 1;
@@ -3277,6 +3279,22 @@ pub enum AdminStateMutation {
         /// Native checkpoint restored into the replacement.
         checkpoint_id: String,
     },
+    /// Durable ownership advanced through a native checkpoint handoff.
+    NativeCheckpointChanged {
+        /// Stable handoff identity.
+        custody_id: fcp_core::Uuid,
+        /// Verified process/checkpoint ownership phase.
+        phase: NativeCheckpointPhase,
+    },
+    /// An exact paused restoration was verified before execution was granted.
+    NativeCheckpointRestored {
+        /// Stable handoff identity.
+        custody_id: fcp_core::Uuid,
+        /// Durable checkpoint restored into the replacement.
+        checkpoint_id: String,
+        /// Fresh authenticated target instance selected by the runtime guard.
+        target_instance_id: InstanceId,
+    },
     /// Desired runtime state changed.
     DesiredStateSet {
         /// New desired runtime target.
@@ -3359,6 +3377,9 @@ pub struct ConnectorAdminState {
     /// Pending native Telegram state custody independently denies execution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telegram_polling_restart: Option<TelegramPollingRestartCustody>,
+    /// Pending generic native checkpoint custody independently denies execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_checkpoint: Option<NativeCheckpointCustody>,
     /// Last journal sequence that mutated this connector.
     #[serde(default)]
     pub last_journal_sequence: u64,
@@ -3378,7 +3399,7 @@ impl ConnectorAdminState {
         if matches!(
             observed,
             ObservedRuntimeState::Stopped | ObservedRuntimeState::Missing
-        ) && self
+        ) && (self
             .telegram_polling_restart
             .as_ref()
             .is_some_and(|custody| {
@@ -3386,6 +3407,11 @@ impl ConnectorAdminState {
                     || !custody.source_exited
                     || custody.candidate_may_exist
             })
+            || self.native_checkpoint.as_ref().is_some_and(|custody| {
+                custody.checkpoint.is_none()
+                    || !custody.source_exited
+                    || custody.candidate_may_exist
+            }))
         {
             ObservedRuntimeState::Unknown
         } else {
@@ -3501,6 +3527,9 @@ pub struct ConnectorAdminStatus {
     /// Pending local Telegram restart phase, without deployment or cursor payloads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telegram_polling_restart: Option<TelegramPollingRestartStatus>,
+    /// Pending native handoff phase, without checkpoint or configuration payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_checkpoint: Option<NativeCheckpointStatus>,
     /// Total config revisions tracked for this connector.
     pub config_revision_count: usize,
     /// Latest journal sequence touching this connector.
@@ -3701,6 +3730,10 @@ fn connector_admin_status_from_state(
             .telegram_polling_restart
             .as_ref()
             .map(TelegramPollingRestartStatus::from),
+        native_checkpoint: state
+            .native_checkpoint
+            .as_ref()
+            .map(NativeCheckpointStatus::from),
         config_revision_count: state.config_revisions.len(),
         last_journal_sequence: state.last_journal_sequence,
         drift: connector_drift_status(state, now),
@@ -4242,10 +4275,9 @@ fn snapshot_allows_connector_execution(
     connector_id: &ConnectorId,
 ) -> bool {
     desired_state_allows_execution(snapshot_desired_state(snapshot, connector_id))
-        && snapshot
-            .connectors
-            .get(connector_id)
-            .is_none_or(|state| state.telegram_polling_restart.is_none())
+        && snapshot.connectors.get(connector_id).is_none_or(|state| {
+            state.telegram_polling_restart.is_none() && state.native_checkpoint.is_none()
+        })
 }
 
 /// Durable host-side admin-state store.
@@ -4332,6 +4364,7 @@ impl HostAdminStateStore {
         state.capability_usage.validate()?;
         state.zone_budget_usage.validate_persisted()?;
         telegram_restart::validate_persisted_restarts(&state)?;
+        native_checkpoint::validate_persisted_checkpoints(&state)?;
         // No executor job survives constructing a fresh store. Never silently
         // replay an admission that has no committed terminal observation.
         if state.recover_invocations_after_restart(Utc::now())? {
@@ -4482,6 +4515,7 @@ impl HostAdminStateStore {
         let mut snapshot = state.clone();
         let result = mutate(&mut snapshot)?;
         telegram_restart::revoke_changed_restart_intent(&state, &mut snapshot);
+        native_checkpoint::revoke_changed_checkpoint_intent(&state, &mut snapshot);
 
         if revokes_authority
             && self
@@ -4746,11 +4780,26 @@ impl HostAdminStateStore {
     ///
     /// Returns an error if the snapshot cannot be serialized.
     pub async fn export_snapshot_json(&self) -> Result<Value, LifecycleError> {
-        serde_json::to_value(self.state.read().await.clone()).map_err(|err| {
-            LifecycleError::Persistence {
-                reason: format!("could not serialize admin state export: {err}"),
+        let mut exported =
+            serde_json::to_value(self.state.read().await.clone()).map_err(|err| {
+                LifecycleError::Persistence {
+                    reason: format!("could not serialize admin state export: {err}"),
+                }
+            })?;
+        // Generic checkpoint state is opaque connector-owned data. Keep the
+        // custody identity visible, but never echo its payload into diagnostics.
+        if let Some(connectors) = exported
+            .get_mut("connectors")
+            .and_then(Value::as_object_mut)
+        {
+            for connector in connectors.values_mut() {
+                if let Some(payload) = connector.pointer_mut("/native_checkpoint/checkpoint/state")
+                {
+                    *payload = Value::String(REDACTED_CONFIG_VALUE.to_owned());
+                }
             }
-        })
+        }
+        Ok(exported)
     }
 
     /// Persist a desired runtime target for one connector.
@@ -4766,13 +4815,12 @@ impl HostAdminStateStore {
     ) -> Result<(), LifecycleError> {
         self.apply_mutation(|snapshot| {
             if desired_state_allows_execution(desired_state)
-                && snapshot
-                    .connectors
-                    .get(connector_id)
-                    .is_some_and(|state| state.telegram_polling_restart.is_some())
+                && snapshot.connectors.get(connector_id).is_some_and(|state| {
+                    state.telegram_polling_restart.is_some() || state.native_checkpoint.is_some()
+                })
             {
                 return Err(invocation_state_error(
-                    "restore the pending Telegram polling checkpoint before enabling execution",
+                    "restore the pending connector checkpoint before enabling execution",
                 ));
             }
             let sequence = snapshot.append_journal(
@@ -7498,7 +7546,10 @@ mod snapshot_publication_tests {
         let stale = directory.path().join("state.json.tmp");
         std::fs::write(&stale, b"retained interrupted attempt").unwrap();
         persist_admin_state_bytes(&path, br#"{"generation":1}"#).unwrap();
-        assert_eq!(std::fs::read(&stale).unwrap(), b"retained interrupted attempt");
+        assert_eq!(
+            std::fs::read(&stale).unwrap(),
+            b"retained interrupted attempt"
+        );
         assert_eq!(std::fs::read(&path).unwrap(), b"{\"generation\":1}\n");
 
         let other = directory.path().join("other.json");
@@ -7566,7 +7617,10 @@ mod snapshot_publication_tests {
         persist_admin_state_bytes(&path, br#"{"generation":2}"#).unwrap_err();
         assert!(path.is_dir());
         assert_eq!(std::fs::read(&retained).unwrap(), b"previous authority");
-        assert_eq!(std::fs::read(&stale).unwrap(), b"unrelated interrupted attempt");
+        assert_eq!(
+            std::fs::read(&stale).unwrap(),
+            b"unrelated interrupted attempt"
+        );
         assert_no_staging_files(directory.path());
     }
 }
@@ -10570,6 +10624,7 @@ mod tests {
             last_journal_sequence: 0,
             artifact: None,
             telegram_polling_restart: None,
+            native_checkpoint: None,
         };
         let install_drift =
             connector_drift_status(&install_state, now).expect("install should be stuck");
@@ -10600,6 +10655,7 @@ mod tests {
             last_journal_sequence: 0,
             artifact: None,
             telegram_polling_restart: None,
+            native_checkpoint: None,
         };
         let canary_drift =
             connector_drift_status(&canary_state, now).expect("canary should be stuck");
@@ -15426,6 +15482,7 @@ mod tests {
             last_journal_sequence: 0,
             artifact: None,
             telegram_polling_restart: None,
+            native_checkpoint: None,
         };
         let drift = connector_drift_status(&state, Utc::now()).expect("should drift");
         assert_eq!(drift.kind, ConnectorDriftKind::EnabledButNotRunning);
@@ -15444,6 +15501,7 @@ mod tests {
             last_journal_sequence: 0,
             artifact: None,
             telegram_polling_restart: None,
+            native_checkpoint: None,
         };
         let drift = connector_drift_status(&state, Utc::now()).expect("should drift");
         assert_eq!(drift.kind, ConnectorDriftKind::EnabledButDegraded);
@@ -15462,6 +15520,7 @@ mod tests {
             last_journal_sequence: 0,
             artifact: None,
             telegram_polling_restart: None,
+            native_checkpoint: None,
         };
         let drift = connector_drift_status(&state, Utc::now()).expect("should drift");
         assert_eq!(drift.kind, ConnectorDriftKind::EnabledButMissing);
@@ -15480,6 +15539,7 @@ mod tests {
             last_journal_sequence: 0,
             artifact: None,
             telegram_polling_restart: None,
+            native_checkpoint: None,
         };
         assert!(connector_drift_status(&state, Utc::now()).is_none());
     }
@@ -15496,6 +15556,7 @@ mod tests {
             last_journal_sequence: 0,
             artifact: None,
             telegram_polling_restart: None,
+            native_checkpoint: None,
         };
         let drift = connector_drift_status(&state, Utc::now()).expect("should drift");
         assert_eq!(drift.kind, ConnectorDriftKind::DisabledButRunning);
@@ -15514,6 +15575,7 @@ mod tests {
             last_journal_sequence: 0,
             artifact: None,
             telegram_polling_restart: None,
+            native_checkpoint: None,
         };
         let drift = connector_drift_status(&state, Utc::now()).expect("should drift");
         assert_eq!(drift.kind, ConnectorDriftKind::DisabledButRunning);
@@ -15531,6 +15593,7 @@ mod tests {
             last_journal_sequence: 0,
             artifact: None,
             telegram_polling_restart: None,
+            native_checkpoint: None,
         };
         assert!(connector_drift_status(&state, Utc::now()).is_none());
     }
@@ -15547,6 +15610,7 @@ mod tests {
             last_journal_sequence: 0,
             artifact: None,
             telegram_polling_restart: None,
+            native_checkpoint: None,
         };
         let drift = connector_drift_status(&state, Utc::now()).expect("should drift");
         assert_eq!(drift.kind, ConnectorDriftKind::UninstalledButPresent);
@@ -15565,6 +15629,7 @@ mod tests {
             last_journal_sequence: 0,
             artifact: None,
             telegram_polling_restart: None,
+            native_checkpoint: None,
         };
         assert!(connector_drift_status(&state, Utc::now()).is_none());
     }
@@ -15587,6 +15652,7 @@ mod tests {
                 last_journal_sequence: 0,
                 artifact: None,
                 telegram_polling_restart: None,
+                native_checkpoint: None,
             };
             assert!(
                 connector_drift_status(&state, Utc::now()).is_none(),
