@@ -44,13 +44,15 @@ const LIST_NOTES_SCRIPT: &str = r#"
 on run argv
   set requestedFolder to ""
   if (count of argv) ≥ 1 then set requestedFolder to item 1 of argv
+  set requestedId to ""
+  if (count of argv) ≥ 2 then set requestedId to item 2 of argv
   set outputLines to {}
   tell application "Notes"
     repeat with theAccount in accounts
       repeat with theFolder in folders of theAccount
-        if requestedFolder is "" or (name of theFolder as text) is requestedFolder then
+        if (requestedId is not "" and (id of theFolder as text) is requestedId) or (requestedId is "" and (requestedFolder is "" or (name of theFolder as text) is requestedFolder)) then
           repeat with theNote in notes of theFolder
-            set end of outputLines to {(id of theNote as text), (name of theNote as text), (name of theFolder as text)}
+            set end of outputLines to {(id of theNote as text), (name of theNote as text), (name of theFolder as text), (id of theFolder as text)}
           end repeat
         end if
       end repeat
@@ -71,7 +73,7 @@ on run argv
           set noteName to (name of theNote as text)
           set noteBody to (body of theNote as text)
           if noteName contains queryText or noteBody contains queryText then
-            set end of outputLines to {(id of theNote as text), noteName, (name of theFolder as text)}
+            set end of outputLines to {(id of theNote as text), noteName, (name of theFolder as text), (id of theFolder as text)}
           end if
         end repeat
       end repeat
@@ -89,7 +91,7 @@ on run argv
       repeat with theFolder in folders of theAccount
         repeat with theNote in notes of theFolder
           if (id of theNote as text) is noteId then
-            return my encodeResult({(id of theNote as text), (name of theNote as text), (name of theFolder as text), (body of theNote as text)})
+            return my encodeResult({(id of theNote as text), (name of theNote as text), (name of theFolder as text), (body of theNote as text), (id of theFolder as text)})
           end if
         end repeat
       end repeat
@@ -105,15 +107,25 @@ on run argv
   set noteBody to item 2 of argv
   set requestedFolder to ""
   if (count of argv) ≥ 3 then set requestedFolder to item 3 of argv
+  set requestedId to ""
+  if (count of argv) ≥ 4 then set requestedId to item 4 of argv
   tell application "Notes"
-    set targetAccount to first account
-    if requestedFolder is "" then
-      set targetFolder to first folder of targetAccount
+    if requestedFolder is "" and requestedId is "" then
+      set targetFolder to first folder of first account
     else
-      set targetFolder to folder requestedFolder of targetAccount
+      set targetFolder to missing value
+      repeat with theAccount in accounts
+        repeat with candidate in folders of theAccount
+          if (requestedId is not "" and (id of candidate as text) is requestedId) or (requestedId is "" and (name of candidate as text) is requestedFolder) then
+            if targetFolder is not missing value then error "Multiple Notes folders match; select a folder_id"
+            set targetFolder to contents of candidate
+          end if
+        end repeat
+      end repeat
+      if targetFolder is missing value then error "Notes folder was not found"
     end if
     set createdNote to make new note at targetFolder with properties {name:noteTitle, body:noteBody}
-    return my encodeResult({(id of createdNote as text), (name of createdNote as text), (name of targetFolder as text)})
+    return my encodeResult({(id of createdNote as text), (name of createdNote as text), (name of targetFolder as text), (id of targetFolder as text)})
   end tell
 end run
 "#;
@@ -250,16 +262,30 @@ impl AppleNotesClient {
     }
 
     fn parse_note_summaries(raw: &str) -> AppleNotesResult<Value> {
-        let rows: Vec<[String; 3]> = Self::decode_result(raw)?;
+        let rows: Vec<[String; 4]> = Self::decode_result(raw)?;
         let notes: Vec<_> = rows
             .into_iter()
-            .map(|[id, title, folder]| json!({ "id": id, "title": title, "folder": folder }))
+            .map(|[id, title, folder, folder_id]| json!({
+                "id": id, "title": title, "folder": folder, "folder_id": folder_id,
+            }))
             .collect();
         Ok(json!({ "notes": notes }))
     }
 
     pub fn list_notes(&self, folder: Option<&str>) -> AppleNotesResult<Value> {
-        let raw = self.run_invocation(self.list_notes_invocation(folder))?;
+        self.list_notes_in(folder, None)
+    }
+
+    pub(crate) fn list_notes_in(
+        &self,
+        folder: Option<&str>,
+        folder_id: Option<&str>,
+    ) -> AppleNotesResult<Value> {
+        let mut invocation = self.list_notes_invocation(folder);
+        if let Some(id) = folder_id {
+            invocation.args = vec![String::new(), id.to_owned()];
+        }
+        let raw = self.run_invocation(invocation)?;
         Self::parse_note_summaries(&raw)
     }
 
@@ -276,7 +302,7 @@ impl AppleNotesClient {
             return Err(AppleNotesError::Config("note_id must not be empty".into()));
         }
         let raw = self.run_invocation(self.get_note_invocation(note_id))?;
-        let [id, title, folder, body]: [String; 4] = Self::decode_result(&raw)?;
+        let [id, title, folder, body, folder_id]: [String; 5] = Self::decode_result(&raw)?;
         if id != note_id {
             return Err(AppleNotesError::Parse("Notes returned a different note id".into()));
         }
@@ -285,6 +311,7 @@ impl AppleNotesClient {
             "title": title,
             "folder": folder,
             "body": body,
+            "folder_id": folder_id,
         }))
     }
 
@@ -294,15 +321,32 @@ impl AppleNotesClient {
         body: &str,
         folder: Option<&str>,
     ) -> AppleNotesResult<Value> {
+        self.create_note_in(title, body, folder, None)
+    }
+
+    pub(crate) fn create_note_in(
+        &self,
+        title: &str,
+        body: &str,
+        folder: Option<&str>,
+        folder_id: Option<&str>,
+    ) -> AppleNotesResult<Value> {
         if title.trim().is_empty() {
             return Err(AppleNotesError::Config("title must not be empty".into()));
         }
-        let raw = self.run_invocation(self.create_note_invocation(title, body, folder))?;
-        let [id, title, folder]: [String; 3] = Self::decode_result(&raw)?;
+        let mut invocation = self.create_note_invocation(title, body, folder);
+        if let Some(id) = folder_id {
+            invocation.args = vec![title.to_owned(), body.to_owned(), String::new(), id.to_owned()];
+        }
+        let raw = self.run_invocation(invocation)?;
+        let [id, title, folder, actual_folder]: [String; 4] = Self::decode_result(&raw)?;
+        if folder_id.is_some_and(|requested| requested != actual_folder) {
+            return Err(AppleNotesError::Parse("Created note belongs to a different folder".into()));
+        }
         if id.is_empty() {
             return Err(AppleNotesError::Parse("Created note has no id".into()));
         }
-        Ok(json!({ "id": id, "title": title, "folder": folder }))
+        Ok(json!({ "id": id, "title": title, "folder": folder, "folder_id": actual_folder }))
     }
 }
 
@@ -438,7 +482,7 @@ case "$*" in
   *FCP_FAKE_NONZERO*) printf 'bounded stderr redacted\n' >&2; exit 7 ;;
   *FCP_FAKE_TIMEOUT*) exec /bin/sleep 30 ;;
   *FCP_FAKE_LARGE_STDERR*) dd if=/dev/zero bs=1024 count=1030 2>/dev/null | tr '\000' x >&2; exit 9 ;;
-  *) printf '["id-1","Fake Title","Inbox"]\n'; exit 0 ;;
+  *) printf '["id-1","Fake Title","Inbox","F1"]\n'; exit 0 ;;
 esac
 "#,
             shell_quote(&argv_log)
@@ -641,7 +685,7 @@ esac
         let stdout = client
             .run_checked_invocation(client.create_note_invocation(title, body, Some(folder)))
             .expect("fake osascript should succeed");
-        let summary: [String; 3] = AppleNotesClient::decode_result(&stdout).unwrap();
+        let summary: [String; 4] = AppleNotesClient::decode_result(&stdout).unwrap();
         assert_eq!(summary[1], "Fake Title");
 
         let argv = fs::read_to_string(&argv_log).expect("read fake argv log");
@@ -774,11 +818,11 @@ esac
     fn parse_note_summaries_preserves_every_field_and_record() {
         let title = "Title\twith \"quotes\"\r\nnext line";
         let folder = " 旅行 ";
-        let raw = json!([["1", title, folder], ["2", "", "Inbox"]]).to_string();
+        let raw = json!([["1", title, folder, "F1"], ["2", "", "Inbox", "F2"]]).to_string();
         assert_eq!(AppleNotesClient::parse_note_summaries(&raw).unwrap(), json!({
             "notes": [
-                {"id": "1", "title": title, "folder": folder},
-                {"id": "2", "title": "", "folder": "Inbox"}
+                {"id": "1", "title": title, "folder": folder, "folder_id": "F1"},
+                {"id": "2", "title": "", "folder": "Inbox", "folder_id": "F2"}
             ]
         }));
         assert_eq!(AppleNotesClient::parse_note_summaries("[]").unwrap(), json!({"notes": []}));
@@ -793,11 +837,12 @@ esac
         let client = test_client_no_folder();
         let body = "<div>旅行</div>\t\r\n ";
         let raw = client.run_checked_invocation(ScriptInvocation {
-            script: "on run argv\nreturn my encodeResult({\"1\", \"Title\", \"Folder\", item 1 of argv})\nend run",
+            script: "on run argv\nreturn my encodeResult({\"1\", \"Title\", \"Folder\", item 1 of argv, \"F2\"})\nend run",
             args: vec![body.into()],
         }).unwrap();
-        let fields: [String; 4] = AppleNotesClient::decode_result(&raw).unwrap();
+        let fields: [String; 5] = AppleNotesClient::decode_result(&raw).unwrap();
         assert_eq!(fields[3], body);
+        assert_eq!(fields[4], "F2");
     }
 
     #[test]
