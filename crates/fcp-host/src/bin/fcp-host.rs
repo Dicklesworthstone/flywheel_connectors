@@ -11210,6 +11210,10 @@ async fn async_main(telemetry_config: TelemetryConfig) -> HostResult<()> {
         )
         .route("/rpc/admin/logs", post(log_query_handler))
         .route(
+            "/rpc/admin/audit/chain/events",
+            get(audit_chain_events_handler),
+        )
+        .route(
             "/rpc/admin/audit/chain/status",
             get(audit_chain_status_handler),
         )
@@ -21371,6 +21375,17 @@ struct AuditChainStatusQuery {
     zone: Option<String>,
     max_age_seconds: Option<u64>,
     now_unix_secs: Option<u64>,
+}
+
+async fn audit_chain_events_handler(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<fcp_host::InvokeAuditPageQuery>,
+) -> Result<Json<fcp_host::InvokeAuditPage>, (StatusCode, &'static str)> {
+    state
+        .invoke_audit
+        .read_page(&query)
+        .map(Json)
+        .map_err(|error| (StatusCode::BAD_REQUEST, error))
 }
 
 fn audit_chain_status_query_zone(query: &AuditChainStatusQuery) -> String {

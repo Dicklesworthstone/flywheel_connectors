@@ -85,6 +85,47 @@ pub const SERIALIZED_COMMIT_FALLBACK_ATTEMPTS: usize = 8;
 /// Stable schema for host-backed invoke audit-chain status snapshots.
 pub const INVOKE_AUDIT_CHAIN_STATUS_SCHEMA_VERSION: &str = "fcp.host.invoke_audit_chain_status.v1";
 
+/// Maximum number of committed event summaries returned in one operator read.
+pub const INVOKE_AUDIT_PAGE_LIMIT: usize = 64;
+
+/// Read a contiguous page of one zone's chain. `since` is inclusive.
+/// `tail` chooses a starting distance from the head on the first read.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InvokeAuditPageQuery {
+    pub zone: String,
+    pub since: Option<u64>,
+    pub tail: Option<usize>,
+    pub limit: usize,
+    /// Expected ID immediately preceding `since`, for continuation reads.
+    pub previous_id: Option<String>,
+}
+
+/// Bounded event projection. Full audit metadata stays in the local journal.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct InvokeAuditEventSummary {
+    pub id: String,
+    pub prev: Option<String>,
+    pub seq: u64,
+    pub occurred_at: u64,
+    pub event_type: String,
+    pub actor: String,
+    pub connector_id: Option<String>,
+    pub operation_id: Option<String>,
+    pub correlation_id: String,
+    pub trace_id: Option<String>,
+    pub span_id: Option<String>,
+}
+
+/// A single consistent view of the zone head and requested event interval.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct InvokeAuditPage {
+    pub zone: String,
+    pub head_seq: Option<u64>,
+    pub start_seq: u64,
+    pub entries: Vec<InvokeAuditEventSummary>,
+}
+
 /// Maximum encoded audit entry size accepted by the local journal.
 pub const INVOKE_AUDIT_MAX_RECORD_BYTES: usize = 64 * 1024;
 /// Maximum journal size; reaching it refuses further appends without eviction.
@@ -944,6 +985,77 @@ impl InvokeAuditChain {
             .clone()
     }
 
+    /// Copy at most one page under the zone lock. Reading an unknown zone
+    /// never creates an entry in the chain map.
+    ///
+    /// # Errors
+    /// Refuses invalid ranges or a cursor whose preceding entry has changed.
+    pub fn read_page(&self, query: &InvokeAuditPageQuery) -> Result<InvokeAuditPage, &'static str> {
+        if query.zone.is_empty()
+            || query.zone.len() > INVOKE_AUDIT_MAX_IDENTITY_BYTES
+            || !(1..=INVOKE_AUDIT_PAGE_LIMIT).contains(&query.limit)
+            || (query.tail.is_some() && query.since.is_some())
+            || (query.previous_id.is_some() && query.since.is_none())
+        {
+            return Err("invalid audit page query");
+        }
+        let handle = self
+            .chains
+            .read()
+            .expect("audit chain map poisoned")
+            .get(&query.zone)
+            .cloned();
+        let chain = handle
+            .as_ref()
+            .map(|zone| zone.lock().expect("audit zone poisoned"));
+        let entries = chain
+            .as_ref()
+            .map_or(&[][..], |zone| zone.entries.as_slice());
+        let start_seq = query.since.unwrap_or_else(|| {
+            entries
+                .len()
+                .saturating_sub(query.tail.unwrap_or(query.limit)) as u64
+        });
+        let start = usize::try_from(start_seq).unwrap_or(usize::MAX);
+        if let Some(expected) = &query.previous_id {
+            let previous = start.checked_sub(1).and_then(|index| entries.get(index));
+            if previous.is_none_or(|event| &event.id != expected) {
+                return Err("audit cursor no longer matches the zone chain");
+            }
+        }
+        let page = entries
+            .get(start..)
+            .unwrap_or_default()
+            .iter()
+            .take(query.limit)
+            .map(|event| InvokeAuditEventSummary {
+                id: event.id.clone(),
+                prev: event.prev.clone(),
+                seq: event.seq,
+                occurred_at: event.occurred_at,
+                event_type: event.event_type.clone(),
+                actor: event.actor.clone(),
+                connector_id: event.connector_id.clone(),
+                operation_id: event.operation_id.clone(),
+                correlation_id: event.correlation_id.clone(),
+                trace_id: event
+                    .trace_context
+                    .as_ref()
+                    .map(|trace| trace.trace_id.clone()),
+                span_id: event
+                    .trace_context
+                    .as_ref()
+                    .map(|trace| trace.span_id.clone()),
+            })
+            .collect();
+        Ok(InvokeAuditPage {
+            zone: query.zone.clone(),
+            head_seq: entries.last().map(|event| event.seq),
+            start_seq,
+            entries: page,
+        })
+    }
+
     /// Number of entries appended for `zone_id`.
     ///
     /// # Panics
@@ -1001,10 +1113,24 @@ impl InvokeAuditChain {
         now_unix_secs: u64,
         max_age_seconds: u64,
     ) -> InvokeAuditChainStatusSnapshot {
-        let entries = self.entries_for_zone(zone_id);
-        let append_metrics = self.metrics_for_zone(zone_id);
+        // Count, head and append metrics describe the same instant. Polling
+        // the head must not copy the entire retained history under the lock.
+        let handle = self
+            .chains
+            .read()
+            .expect("audit chain map poisoned")
+            .get(zone_id)
+            .cloned();
+        let (count, tip, append_metrics) = handle.map_or_else(Default::default, |zone| {
+            let zone = zone.lock().expect("audit zone poisoned");
+            (
+                zone.entries.len(),
+                zone.entries.last().cloned(),
+                zone.metrics,
+            )
+        });
         let durability = self.durability_status();
-        let tip_entry = entries.last();
+        let tip_entry = tip.as_ref();
         let mut warnings = Vec::new();
         if durability.storage == "memory" {
             warnings
@@ -1068,7 +1194,7 @@ impl InvokeAuditChain {
             zone_id: zone_id.to_owned(),
             head_seq: tip_entry.map(|entry| entry.seq),
             head_entry: tip_entry.map(|entry| entry.id.clone()),
-            audit_entries: u64::try_from(entries.len()).unwrap_or(u64::MAX),
+            audit_entries: u64::try_from(count).unwrap_or(u64::MAX),
             last_observed_at: tip_entry.map(|entry| entry.occurred_at),
             quorum_signed_checkpoints: 0,
             quorum_signers: 0,
@@ -1782,6 +1908,48 @@ mod tests {
             file.write_all(&payload).unwrap();
         }
         file.sync_all().unwrap();
+    }
+
+    #[test]
+    fn audit_pages_resume_across_restart_and_reject_a_changed_chain() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("journal");
+        let chain = InvokeAuditChain::open_with_journal(&path).unwrap();
+        for id in ["a", "b", "c"] {
+            chain
+                .append(&ctx("z:work", id), InvokePhase::PreflightAllow)
+                .unwrap();
+            chain
+                .append(&ctx("z:other", id), InvokePhase::PreflightAllow)
+                .unwrap();
+        }
+        let mut query = InvokeAuditPageQuery {
+            zone: "z:work".to_string(),
+            since: None,
+            tail: Some(2),
+            limit: 1,
+            previous_id: None,
+        };
+        let page = chain.read_page(&query).unwrap();
+        assert_eq!((page.start_seq, page.head_seq), (1, Some(2)));
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].operation_id.as_deref(), Some("b"));
+        query.previous_id = Some(page.entries[0].id.clone());
+        query.since = Some(2);
+        query.tail = None;
+        drop(chain);
+        let chain = InvokeAuditChain::open_with_journal(&path).unwrap();
+        assert_eq!(
+            chain.read_page(&query).unwrap().entries[0].prev,
+            query.previous_id
+        );
+        query.zone = "z:other".to_string();
+        assert!(chain.read_page(&query).is_err());
+        query.previous_id = None;
+        query.since = Some(u64::MAX);
+        assert!(chain.read_page(&query).unwrap().entries.is_empty());
+        query.limit = INVOKE_AUDIT_PAGE_LIMIT + 1;
+        assert!(chain.read_page(&query).is_err());
     }
 
     #[test]
