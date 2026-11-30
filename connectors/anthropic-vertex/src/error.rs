@@ -171,26 +171,16 @@ pub(crate) fn extract_retry_after(response: &Response) -> Option<u64> {
 }
 
 #[derive(Debug, Deserialize)]
-struct GoogleErrorWrapper {
-    error: GoogleErrorBody,
+struct ProviderErrorWrapper {
+    error: ProviderErrorBody,
 }
 
 #[derive(Debug, Deserialize)]
-struct GoogleErrorBody {
+struct ProviderErrorBody {
     message: Option<String>,
     status: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct AnthropicErrorWrapper {
-    error: AnthropicErrorBody,
-}
-
-#[derive(Debug, Deserialize)]
-struct AnthropicErrorBody {
     #[serde(rename = "type")]
     error_type: Option<String>,
-    message: Option<String>,
 }
 
 pub fn vertex_error_from_status(
@@ -204,35 +194,13 @@ pub fn vertex_error_from_status(
         };
     }
 
-    if let Ok(wrapper) = serde_json::from_slice::<GoogleErrorWrapper>(bytes) {
+    if let Ok(wrapper) = serde_json::from_slice::<ProviderErrorWrapper>(bytes) {
         let error = wrapper.error;
-        let status_code = status.as_u16();
         let kind = error
             .status
-            .unwrap_or_else(|| format!("HTTP {status_code}"));
-        let message = error
-            .message
-            .unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned());
-        return match status {
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => VertexError::Unauthorized(message),
-            StatusCode::NOT_FOUND => VertexError::NotFound(message),
-            _ => VertexError::Api {
-                status: status_code,
-                kind,
-                message,
-                retry_after_ms,
-            },
-        };
-    }
-
-    if let Ok(wrapper) = serde_json::from_slice::<AnthropicErrorWrapper>(bytes) {
-        let error = wrapper.error;
-        let kind = error
-            .error_type
+            .or(error.error_type)
             .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
-        let message = error
-            .message
-            .unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned());
+        let message = error.message.unwrap_or_else(|| kind.clone());
         return match status {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => VertexError::Unauthorized(message),
             StatusCode::NOT_FOUND => VertexError::NotFound(message),
@@ -259,6 +227,19 @@ mod tests {
     use reqwest::StatusCode;
 
     use super::{VertexError, vertex_error_from_status};
+
+    #[test]
+    fn both_provider_error_envelopes_preserve_kind_and_wire_status() {
+        for (body, expected_kind) in [
+            (r#"{"error":{"code":429,"status":"INVALID_ARGUMENT","message":"bad"}}"#, "INVALID_ARGUMENT"),
+            (r#"{"type":"error","error":{"type":"invalid_request_error","message":"bad"}}"#, "invalid_request_error"),
+        ] {
+            let error = vertex_error_from_status(StatusCode::BAD_REQUEST, &Bytes::from(body), None);
+            assert!(!error.is_retryable());
+            assert!(matches!(error, VertexError::Api { status: 400, kind, message, .. }
+                if kind == expected_kind && message == "bad"));
+        }
+    }
 
     #[test]
     fn google_error_body_maps_auth_denial() {

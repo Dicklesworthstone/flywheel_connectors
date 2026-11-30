@@ -492,6 +492,7 @@ pub(crate) fn decode_prediction_stream(bytes: &[u8]) -> VertexResult<VertexStrea
         .map_err(|_| VertexError::ResponseBody("prediction stream contains invalid UTF-8"))?;
     let mut events = Vec::new();
     let mut started = false;
+    let mut has_prediction_data = false;
     for (name, data) in sse_data_blocks(input, false) {
         if name.as_deref() == Some("error") {
             return Err(VertexError::ResponseBody(
@@ -499,7 +500,7 @@ pub(crate) fn decode_prediction_stream(bytes: &[u8]) -> VertexResult<VertexStrea
             ));
         }
         if data == "[DONE]" && name.as_deref().is_none_or(|name| name == "message") {
-            if started {
+            if has_prediction_data {
                 return Ok(VertexStreamResponse::from_events(events));
             }
             break;
@@ -512,27 +513,28 @@ pub(crate) fn decode_prediction_stream(bytes: &[u8]) -> VertexResult<VertexStrea
             ));
         }
         let event = VertexStreamEvent::from_data(name, data);
-        let kind = event
+        let payload = event
             .payload_json
             .as_ref()
-            .and_then(|payload| payload.get("type"))
-            .and_then(Value::as_str)
+            .and_then(Value::as_object)
             .ok_or(VertexError::ResponseBody("invalid streaming prediction event"))?;
-        if kind == "error" {
+        let kind = payload.get("type").and_then(Value::as_str);
+        if kind == Some("error") || payload.get("error").is_some_and(|error| !error.is_null()) {
             return Err(VertexError::ResponseBody(
                 "provider reported a streaming prediction error",
             ));
         }
-        if event
-            .event_type
-            .as_deref()
-            .is_some_and(|name| name != kind)
+        // "message" is SSE's default event name. Gateways can use it for
+        // typed Claude events or for JSON prediction records followed by [DONE].
+        let name = event.event_type.as_deref().filter(|name| *name != "message");
+        if name.zip(kind).is_some_and(|(name, kind)| name != kind)
+            || (matches!(name, Some("message_stop" | "message_start")) && kind.is_none())
         {
             return Err(VertexError::ResponseBody(
                 "streaming prediction event type mismatch",
             ));
         }
-        if kind == "message_start" {
+        if kind == Some("message_start") {
             if started {
                 return Err(VertexError::ResponseBody(
                     "duplicate streaming prediction start",
@@ -540,7 +542,8 @@ pub(crate) fn decode_prediction_stream(bytes: &[u8]) -> VertexResult<VertexStrea
             }
             started = true;
         }
-        let complete = kind == "message_stop";
+        has_prediction_data |= kind.or(name) != Some("ping");
+        let complete = kind == Some("message_stop");
         events.push(event);
         if complete {
             if started {
@@ -643,6 +646,27 @@ mod tests {
         )
         .expect_err("beta headers are not allowed");
         assert!(error.to_string().contains("Anthropic beta headers"));
+    }
+
+    #[test]
+    fn live_decoder_preserves_gateway_records_and_rejects_embedded_errors() {
+        let result = super::decode_prediction_stream(concat!(
+            "event: message\ndata: {\"predictions\":[{\"content\":\"one\"}]}\n\n",
+            "event: extension\ndata: {\"value\":42}\n\ndata: [DONE]\n\n"
+        ).as_bytes()).expect("gateway completion");
+        assert_eq!(result.event_count, 2);
+        assert_eq!(result.events[0].payload_json.as_ref().unwrap()["predictions"][0]["content"], "one");
+
+        let native = b"event: message\ndata: {\"type\":\"message_start\"}\n\n\
+                       event: message\ndata: {\"type\":\"message_stop\"}\n\n";
+        assert_eq!(super::decode_prediction_stream(native).unwrap().event_count, 2);
+        for invalid in [
+            "data: {\"error\":{\"status\":\"UNAVAILABLE\"}}\n\ndata: [DONE]\n\n",
+            "data: {\"type\":\"ping\"}\n\ndata: [DONE]\n\n",
+            "event: message_stop\ndata: {}\n\n",
+        ] {
+            assert!(super::decode_prediction_stream(invalid.as_bytes()).is_err());
+        }
     }
 
     #[test]
