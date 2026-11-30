@@ -3190,14 +3190,13 @@ fn sanitize_diff_value_inner(path: &str, value: Value) -> Result<Value, Lifecycl
             .skip(1)
             .map(|key| key.replace("~1", "/").replace("~0", "~"))
             .collect::<Vec<_>>();
-        if keys.iter().any(|key| should_redact_config_key(key)) {
+        if keys.iter().enumerate().any(|(index, key)| {
+            should_redact_config_key(key)
+                && !(index + 1 == keys.len()
+                    && is_credential_reference_key(key)
+                    && is_credential_reference_value(&value))
+        }) {
             return Ok(Value::String(REDACTED_CONFIG_VALUE.to_string()));
-        }
-        if keys
-            .last()
-            .is_some_and(|key| is_credential_reference_key(key))
-        {
-            return Ok(value);
         }
     }
 
@@ -3854,6 +3853,30 @@ impl Default for HostAdminStateSnapshot {
 }
 
 impl HostAdminStateSnapshot {
+    fn redact_legacy_config_revisions(&mut self) -> bool {
+        let mut changed = false;
+        for state in self.connectors.values_mut() {
+            for revision in &mut state.config_revisions {
+                let sanitized = sanitize_config_payload(revision.payload.clone());
+                if revision.payload != sanitized.payload {
+                    revision.payload = sanitized.payload;
+                    changed = true;
+                }
+                for path in sanitized.redacted_fields {
+                    if !revision.redacted_fields.contains(&path) {
+                        revision.redacted_fields.push(path);
+                        changed = true;
+                    }
+                }
+                if !revision.redacted_fields.is_empty() && !revision.contains_inline_secrets {
+                    revision.contains_inline_secrets = true;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     fn needs_managed_config_revision(&self, id: &ConnectorId, digest: &str) -> bool {
         self.connectors.get(id).is_some_and(|state| {
             state.telegram_polling_restart.is_none()
@@ -4434,7 +4457,9 @@ impl HostAdminStateStore {
         native_checkpoint::validate_persisted_checkpoints(&state)?;
         // No executor job survives constructing a fresh store. Never silently
         // replay an admission that has no committed terminal observation.
-        if state.recover_invocations_after_restart(Utc::now())? {
+        let recovered_invocations = state.recover_invocations_after_restart(Utc::now())?;
+        let redacted_revisions = state.redact_legacy_config_revisions();
+        if recovered_invocations || redacted_revisions {
             persist_admin_state_snapshot(state_path.as_deref(), &state)
                 .map_err(|error| HostError::Unavailable(error.to_string()))?;
         }
@@ -7755,19 +7780,21 @@ fn sanitize_config_value(
             let mut sanitized = serde_json::Map::new();
             for (key, value) in map {
                 let child_path = extend_json_pointer(path, &key);
-                if is_credential_reference_key(&key) {
-                    collect_credential_references(&child_path, &value, credential_references);
-                    sanitized.insert(key, value);
-                    continue;
-                }
-
-                if should_redact_config_key(&key) {
+                let reference = is_credential_reference_key(&key);
+                if should_redact_config_key(&key)
+                    && !(reference && is_credential_reference_value(&value))
+                {
                     *contains_inline_secrets = true;
                     redacted_fields.push(child_path);
                     sanitized.insert(key, Value::String(REDACTED_CONFIG_VALUE.to_string()));
                     continue;
                 }
 
+                if reference {
+                    collect_credential_references(&child_path, &value, credential_references);
+                }
+                // A credential ID is public metadata. Objects nested beneath
+                // a reference-named field still require normal value redaction.
                 sanitized.insert(
                     key,
                     sanitize_config_value(
@@ -7831,14 +7858,22 @@ fn collect_credential_references(
 }
 
 fn is_credential_reference_key(key: &str) -> bool {
-    key.to_ascii_lowercase().contains("credential_id")
+    let normalized = key.to_ascii_lowercase();
+    ["credential_id", "credential_ids"].iter().any(|suffix| {
+        normalized.strip_suffix(*suffix).is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('_'))
+    })
+}
+
+fn is_credential_reference_value(value: &Value) -> bool {
+    let is_id = |entry: &Value| entry.as_str().is_some_and(|id| CredentialId::parse(id).is_ok());
+    match value {
+        Value::Array(values) => values.iter().all(is_id),
+        _ => is_id(value),
+    }
 }
 
 fn should_redact_config_key(key: &str) -> bool {
     let normalized = key.to_ascii_lowercase();
-    if is_credential_reference_key(&normalized) {
-        return false;
-    }
 
     [
         "token",
@@ -15473,6 +15508,42 @@ mod tests {
     }
 
     // ── is_credential_reference_key ─────────────────────────────────────
+
+    #[fcp_async_core::runtime::test]
+    async fn credential_reference_containers_are_sanitized_in_live_and_legacy_history() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("admin.json");
+        let id = connector_id();
+        let public_id = test_credential_id(7).to_string();
+        let raw = serde_json::json!({
+            "service_credential_ids": [public_id.clone(), {"password": "private-nested"}],
+            "credential_id_client_secret": "private-adjacent",
+            "api_key_credential_id": "private-invalid-ref",
+            "valid_token_credential_id": public_id.clone(),
+        });
+        let store = HostAdminStateStore::with_state_path(path.clone()).unwrap();
+        let record = store.append_config_revision(&id, raw.clone(), None, None).await.unwrap();
+        let diff = diff_sanitized_config_values(&serde_json::json!({}), &raw).unwrap();
+        for encoded in [serde_json::to_string(&diff).unwrap(), serde_json::to_string(&record).unwrap()] {
+            assert!(encoded.contains(&public_id));
+            assert!(!encoded.contains("private-"));
+        }
+        assert_eq!(record.payload["valid_token_credential_id"], public_id);
+        drop(store);
+
+        let mut legacy = load_admin_state_snapshot(&path).unwrap();
+        let old = &mut legacy.connectors.get_mut(&id).unwrap().config_revisions[0];
+        old.payload = raw;
+        old.redacted_fields.clear();
+        old.contains_inline_secrets = false;
+        persist_admin_state_snapshot(Some(&path), &legacy).unwrap();
+        let reopened = HostAdminStateStore::with_state_path(path.clone()).unwrap();
+        let known = reopened.connector_state(&id).await.unwrap();
+        assert_eq!(known.config_revisions[0].payload_digest, record.payload_digest);
+        assert_eq!(known.config_revisions[0].revision_id, record.revision_id);
+        assert!(!known.config_revisions[0].is_replayable());
+        assert!(!std::fs::read_to_string(path).unwrap().contains("private-"));
+    }
 
     #[test]
     fn is_credential_reference_key_matches_credential_id() {
