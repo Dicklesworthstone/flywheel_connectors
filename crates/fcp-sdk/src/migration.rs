@@ -959,6 +959,18 @@ impl RetryLoop {
                         return Err(error);
                     };
 
+                    // A wait that consumes the remaining budget cannot lead to
+                    // another attempt. Return the provider's actionable error now.
+                    if ctx.is_cancelled() {
+                        return Err(E::from_async_error(AsyncError::Cancelled));
+                    }
+                    if ctx
+                        .remaining_budget()
+                        .is_some_and(|remaining| delay >= remaining)
+                    {
+                        return Err(error);
+                    }
+
                     // `redacted_summary()`, never `%error`: a connector error
                     // that forwards a `reqwest::Error` renders the full URL,
                     // and providers that authenticate via `?key=…` would leak
@@ -1871,28 +1883,32 @@ mod tests {
     }
 
     #[test]
-    fn retry_loop_preserves_retryable_error_when_deadline_expires_during_backoff() {
+    fn retry_loop_returns_provider_error_immediately_when_backoff_cannot_fit() {
         fcp_async_core::runtime::block_on_sync(async {
-            let ctx = ExecutionContext::request_scoped(Duration::from_millis(5));
+            let ctx = ExecutionContext::request_scoped(Duration::from_secs(60));
             let policy = RetryPolicy::new()
                 .with_max_attempts(Some(3))
+                .with_max_backoff_ms(120_000)
                 .with_jitter_enabled(false);
-
-            let result: Result<&str, TestError> =
-                RetryLoop::execute(&ctx, &policy, |_attempt| async {
-                    AttemptOutcome::Retryable {
-                        error: TestError::Transient("service overloaded".into()),
-                        retry_after: Some(Duration::from_millis(50)),
-                    }
+            let mut attempts = 0;
+            let retry = RetryLoop::execute(&ctx, &policy, |_attempt| {
+                attempts += 1;
+                std::future::ready(AttemptOutcome::<(), TestError>::Retryable {
+                    error: TestError::Transient("service overloaded".into()),
+                    retry_after: Some(Duration::from_secs(90)),
                 })
-                .await;
+            });
+            let result = fcp_async_core::time::timeout(Duration::from_secs(2), retry)
+                .await
+                .expect("an impossible retry must not occupy the remaining minute");
 
-            match result.unwrap_err() {
-                TestError::Transient(message) => assert_eq!(message, "service overloaded"),
-                other => panic!("expected original retryable error, got {other:?}"),
-            }
+            assert_eq!(attempts, 1);
+            assert!(matches!(
+                result,
+                Err(TestError::Transient(message)) if message == "service overloaded"
+            ));
         })
-        .expect("runtime should preserve retryable error on backoff deadline expiry");
+        .expect("runtime should execute retry budget test");
     }
 
     #[test]
