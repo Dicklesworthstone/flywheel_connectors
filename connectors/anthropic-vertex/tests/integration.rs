@@ -107,6 +107,13 @@ fn invoke_req(
 }
 
 async fn setup_connector(mock_url: &str) -> (AnthropicVertexConnector, Ed25519SigningKey) {
+    setup_connector_with_retries(mock_url, 0).await
+}
+
+async fn setup_connector_with_retries(
+    mock_url: &str,
+    max_retries: u32,
+) -> (AnthropicVertexConnector, Ed25519SigningKey) {
     let mut connector = AnthropicVertexConnector::new();
     let signing_key = Ed25519SigningKey::generate();
     connector
@@ -117,7 +124,7 @@ async fn setup_connector(mock_url: &str) -> (AnthropicVertexConnector, Ed25519Si
             "quota_project_id": "billing-project",
             "base_url": mock_url,
             "retry": {
-                "max_retries": 0,
+                "max_retries": max_retries,
                 "initial_delay_ms": 1,
                 "max_delay_ms": 1,
                 "jitter_enabled": false
@@ -414,28 +421,7 @@ async fn retryable_vertex_error_retries_once() {
         .mount(&server)
         .await;
 
-    let mut connector = AnthropicVertexConnector::new();
-    let signing_key = Ed25519SigningKey::generate();
-    connector
-        .configure(json!({
-            "project_id": TEST_PROJECT,
-            "location": TEST_LOCATION,
-            "access_token": TEST_ACCESS_TOKEN,
-            "base_url": server.uri(),
-            "retry": {
-                "max_retries": 1,
-                "initial_delay_ms": 1,
-                "max_delay_ms": 1,
-                "jitter_enabled": false
-            },
-            "request_timeout_ms": 5_000
-        }))
-        .await
-        .expect("configure");
-    connector
-        .handshake(handshake_req(signing_key.verifying_key().to_bytes()))
-        .await
-        .expect("handshake");
+    let (connector, signing_key) = setup_connector_with_retries(&server.uri(), 1).await;
     let capability = generate_valid_capability(
         &signing_key,
         connector.instance_id().as_str(),
@@ -590,4 +576,51 @@ async fn caller_deadline_bounds_predictions_and_rejects_zero_before_dispatch() {
             }
         }
     }
+}
+
+#[fcp_async_core::test]
+async fn billed_predictions_stay_at_the_configured_endpoint_and_stop_on_ambiguous_status() {
+    let destination = MockServer::start().await;
+    for status in [307_u16, 308, 408, 500, 502, 503, 504, 400] {
+        let server = MockServer::start().await;
+        let location = format!("{}/redirected", destination.uri());
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("location", location.as_str())
+                    .insert_header("retry-after", "0")
+                    .set_body_json(json!({
+                        "error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "busy"}
+                    })),
+            )
+            .mount(&server)
+            .await;
+        let (connector, key) = setup_connector_with_retries(&server.uri(), 2).await;
+        for op in [OP_MESSAGES_CREATE, OP_MESSAGES_STREAM] {
+            let error = connector
+                .invoke(invoke_req(
+                    op,
+                    json!({
+                        "model": "sonnet-4.6",
+                        "messages": [{"role": "user", "content": "test"}],
+                        "max_tokens": 8
+                    }),
+                    generate_valid_capability(&key, connector.instance_id().as_str(), op),
+                ))
+                .await
+                .expect_err("only a genuine 429 refusal can authorize replay");
+            assert!(matches!(
+                error,
+                fcp_prelude::FcpError::External {
+                    status_code: Some(actual),
+                    retryable: false,
+                    retry_after: None,
+                    ..
+                } if actual == status
+            ));
+        }
+        let requests = server.received_requests().await.expect("recorded requests");
+        assert_eq!(requests.len(), 2, "one POST per invocation for HTTP {status}");
+    }
+    assert!(destination.received_requests().await.expect("redirect log").is_empty());
 }

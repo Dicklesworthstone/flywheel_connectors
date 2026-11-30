@@ -14,6 +14,9 @@ pub enum VertexError {
     #[error("HTTP transport error: {0}")]
     Http(#[from] reqwest::Error),
 
+    #[error("prediction outcome unknown after dispatch")]
+    OutcomeUnknown { status: Option<u16> },
+
     #[error("Vertex response body error: {0}")]
     ResponseBody(&'static str),
 
@@ -49,39 +52,12 @@ pub enum VertexError {
 
 impl VertexError {
     pub fn is_retryable(&self) -> bool {
-        match self {
-            Self::Http(error) => error.is_timeout() || error.is_connect(),
-            Self::RateLimited { .. } => true,
-            Self::Api { status, kind, .. } => {
-                *status == 408
-                    || *status == 429
-                    || matches!(*status, 500 | 502 | 503 | 504)
-                    || matches!(
-                        kind.as_str(),
-                        "RESOURCE_EXHAUSTED"
-                            | "UNAVAILABLE"
-                            | "DEADLINE_EXCEEDED"
-                            | "overloaded_error"
-                            | "rate_limit_error"
-                    )
-            }
-            Self::ResponseBody(_)
-            | Self::Json(_)
-            | Self::Unauthorized(_)
-            | Self::NotFound(_)
-            | Self::Async(_)
-            | Self::Config(_)
-            | Self::InvalidInput(_) => false,
-        }
+        matches!(self, Self::RateLimited { .. })
     }
 
     pub const fn retry_after(&self) -> Option<Duration> {
         match self {
-            Self::RateLimited { retry_after_ms }
-            | Self::Api {
-                retry_after_ms: Some(retry_after_ms),
-                ..
-            } => Some(Duration::from_millis(*retry_after_ms)),
+            Self::RateLimited { retry_after_ms } => Some(Duration::from_millis(*retry_after_ms)),
             _ => None,
         }
     }
@@ -94,6 +70,13 @@ impl VertexError {
                 status_code: error.status().map(|status| status.as_u16()),
                 retryable: self.is_retryable(),
                 retry_after: self.retry_after(),
+            },
+            Self::OutcomeUnknown { status } => FcpError::External {
+                service: "anthropic-vertex".into(),
+                message: "prediction outcome unknown after dispatch; automatic retry disabled".into(),
+                status_code: *status,
+                retryable: false,
+                retry_after: None,
             },
             Self::ResponseBody(message) => FcpError::External {
                 service: "anthropic-vertex".into(),
@@ -202,7 +185,6 @@ struct GoogleErrorWrapper {
 
 #[derive(Debug, Deserialize)]
 struct GoogleErrorBody {
-    code: Option<u16>,
     message: Option<String>,
     status: Option<String>,
 }
@@ -232,7 +214,7 @@ pub fn vertex_error_from_status(
 
     if let Ok(wrapper) = serde_json::from_slice::<GoogleErrorWrapper>(bytes) {
         let error = wrapper.error;
-        let status_code = error.code.unwrap_or(status.as_u16());
+        let status_code = status.as_u16();
         let kind = error
             .status
             .unwrap_or_else(|| format!("HTTP {status_code}"));

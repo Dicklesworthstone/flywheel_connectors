@@ -60,6 +60,8 @@ impl AnthropicVertexClient {
             ));
         }
         let http = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .timeout(Duration::from_millis(config.request_timeout_ms))
             .build()
             .map_err(VertexError::Http)?;
@@ -113,8 +115,12 @@ impl AnthropicVertexClient {
         input: &Value,
     ) -> VertexResult<Value> {
         let prepared = prepare_vertex_request(input, false)?;
-        self.post_prepared_json(ctx, prepared, "messages.create")
-            .await
+        self.post_prediction(ctx, prepared, false, |bytes| {
+            serde_json::from_slice(bytes).map_err(|_| VertexError::ResponseBody(
+                "invalid prediction JSON; provider outcome may be unknown",
+            ))
+        })
+        .await
     }
 
     pub async fn message_stream(
@@ -132,7 +138,10 @@ impl AnthropicVertexClient {
         input: &Value,
     ) -> VertexResult<VertexStreamResponse> {
         let prepared = prepare_vertex_request(input, true)?;
-        self.post_prepared_stream(ctx, prepared).await
+        self.post_prediction(ctx, prepared, true, |bytes| {
+            Ok(parse_sse_events(&String::from_utf8_lossy(bytes)))
+        })
+        .await
     }
 
     fn endpoint_url(&self, model: &str, stream: bool) -> VertexResult<String> {
@@ -143,99 +152,62 @@ impl AnthropicVertexClient {
         Ok(format!("{}{}", self.base_url, path))
     }
 
-    async fn post_prepared_json(
+    async fn post_prediction<T>(
         &self,
         ctx: &ExecutionContext,
         prepared: PreparedVertexRequest,
-        op: &'static str,
-    ) -> VertexResult<Value> {
-        let url = self.endpoint_url(&prepared.model, false)?;
-        let body = prepared.body;
+        stream: bool,
+        decode: fn(&[u8]) -> VertexResult<T>,
+    ) -> VertexResult<T> {
+        let url = self.endpoint_url(&prepared.model, stream)?;
+        let accept = if stream { "text/event-stream" } else { "application/json" };
         let policy = self.retry_config.to_retry_policy();
 
         RetryLoop::execute(ctx, &policy, |attempt| {
-            let client = self.http.clone();
-            let url = url.clone();
-            let auth = self.auth.clone();
-            let body = body.clone();
+            let builder = self.http.post(&url).header("accept", accept).json(&prepared.body);
+            let request = apply_google_auth(builder, &self.auth);
             async move {
-                debug!(attempt, op, "Claude on Vertex JSON request");
-                let request = client
-                    .post(&url)
-                    .header("accept", "application/json")
-                    .header("content-type", "application/json")
-                    .json(&body);
-                let request = match apply_google_auth(request, &auth) {
+                debug!(attempt, stream, "Claude on Vertex prediction");
+                let request = match request {
                     Ok(request) => request,
                     Err(error) => return AttemptOutcome::Terminal(error),
                 };
-                match request.send().await {
-                    Ok(response) => match handle_json_response(response).await {
-                        Ok(value) => AttemptOutcome::Success(value),
-                        Err(error) if error.is_retryable() => AttemptOutcome::Retryable {
-                            retry_after: error.retry_after(),
-                            error,
-                        },
-                        Err(error) => AttemptOutcome::Terminal(error),
-                    },
-                    Err(error) if error.is_timeout() || error.is_connect() => {
-                        AttemptOutcome::Retryable {
-                            retry_after: None,
-                            error: VertexError::Http(error),
-                        }
+                let response = match request.send().await {
+                    Ok(response) => response,
+                    Err(error) if error.is_builder() => {
+                        return AttemptOutcome::Terminal(VertexError::Http(error));
                     }
-                    Err(error) => AttemptOutcome::Terminal(VertexError::Http(error)),
+                    Err(_) => {
+                        return AttemptOutcome::Terminal(VertexError::OutcomeUnknown { status: None });
+                    }
+                };
+                let status = response.status();
+                let retry_after = extract_retry_after(&response);
+                if status.is_server_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT {
+                    return AttemptOutcome::Terminal(VertexError::OutcomeUnknown {
+                        status: Some(status.as_u16()),
+                    });
                 }
-            }
-        })
-        .await
-    }
-
-    async fn post_prepared_stream(
-        &self,
-        ctx: &ExecutionContext,
-        prepared: PreparedVertexRequest,
-    ) -> VertexResult<VertexStreamResponse> {
-        let url = self.endpoint_url(&prepared.model, true)?;
-        let body = prepared.body;
-        let policy = self.retry_config.to_retry_policy();
-
-        RetryLoop::execute(ctx, &policy, |attempt| {
-            let client = self.http.clone();
-            let url = url.clone();
-            let auth = self.auth.clone();
-            let body = body.clone();
-            async move {
-                debug!(
-                    attempt,
-                    op = "messages.stream",
-                    "Claude on Vertex stream request"
-                );
-                let request = client
-                    .post(&url)
-                    .header("accept", "text/event-stream")
-                    .header("content-type", "application/json")
-                    .json(&body);
-                let request = match apply_google_auth(request, &auth) {
-                    Ok(request) => request,
+                let bytes = match read_prediction_body(response).await {
+                    Ok(bytes) => bytes,
                     Err(error) => return AttemptOutcome::Terminal(error),
                 };
-                match request.send().await {
-                    Ok(response) => match handle_sse_response(response).await {
+                if status.is_success() {
+                    return match decode(&bytes) {
                         Ok(value) => AttemptOutcome::Success(value),
-                        Err(error) if error.is_retryable() => AttemptOutcome::Retryable {
-                            retry_after: error.retry_after(),
-                            error,
-                        },
                         Err(error) => AttemptOutcome::Terminal(error),
-                    },
-                    Err(error) if error.is_timeout() || error.is_connect() => {
-                        AttemptOutcome::Retryable {
-                            retry_after: None,
-                            error: VertexError::Http(error),
-                        }
+                    };
+                }
+                let error = vertex_error_from_status(status, &bytes, retry_after);
+                // Both endpoints can incur cost. Only a wire-level rate-limit
+                // refusal establishes that this POST can be resubmitted.
+                if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    AttemptOutcome::Retryable {
+                        retry_after: error.retry_after(),
+                        error,
                     }
-                    Err(error) => AttemptOutcome::Terminal(VertexError::Http(error)),
+                } else {
+                    AttemptOutcome::Terminal(error)
                 }
             }
         })
@@ -281,29 +253,6 @@ async fn read_prediction_body(mut response: reqwest::Response) -> VertexResult<B
         body.extend_from_slice(&chunk);
     }
     Ok(body.freeze())
-}
-
-async fn handle_json_response(response: reqwest::Response) -> VertexResult<Value> {
-    let status = response.status();
-    let retry_after = extract_retry_after(&response);
-    let bytes = read_prediction_body(response).await?;
-    if status.is_success() {
-        serde_json::from_slice(&bytes).map_err(VertexError::Json)
-    } else {
-        Err(vertex_error_from_status(status, &bytes, retry_after))
-    }
-}
-
-async fn handle_sse_response(response: reqwest::Response) -> VertexResult<VertexStreamResponse> {
-    let status = response.status();
-    let retry_after = extract_retry_after(&response);
-    let bytes = read_prediction_body(response).await?;
-    if status.is_success() {
-        let body = String::from_utf8_lossy(&bytes);
-        Ok(parse_sse_events(&body))
-    } else {
-        Err(vertex_error_from_status(status, &bytes, retry_after))
-    }
 }
 
 #[cfg(test)]

@@ -686,3 +686,33 @@ async fn chunked_prediction_enforces_the_limit_without_a_declared_length() {
         writer.join().expect("chunked response writer");
     }
 }
+
+#[fcp_async_core::test]
+async fn dropped_connection_after_prediction_upload_reports_unknown_outcome_once() {
+    for op in [OP_MESSAGES_CREATE, OP_MESSAGES_STREAM] {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind provider");
+        let url = format!("http://{}", listener.local_addr().expect("provider address"));
+        let acceptor = listener.try_clone().expect("clone listener");
+        let observed = thread::spawn(move || {
+            let (mut stream, _) = acceptor.accept().expect("accept submitted prediction");
+            stream.set_read_timeout(Some(StdDuration::from_secs(5))).unwrap();
+            let request = read_http_message(&mut stream);
+            // Drop the connection after reading the full POST, before sending headers.
+            String::from_utf8(request).expect("text prediction request")
+        });
+        let key = Ed25519SigningKey::generate();
+        let mut connector = AnthropicVertexConnector::new();
+        setup_connector(&mut connector, &key, &url, 2).await;
+        let error = invoke(&connector, &key, op, json!({
+            "model": "sonnet-4.6",
+            "messages": [{"role": "user", "content": "receipt-lost"}],
+            "max_tokens": 8
+        })).await.expect_err("provider outcome is ambiguous");
+        assert!(matches!(error, FcpError::External {
+            status_code: None, retryable: false, message, ..
+        } if message.contains("outcome unknown")));
+        assert!(observed.join().unwrap().contains("receipt-lost"));
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+}
