@@ -5,7 +5,7 @@ min_mesh_version = "2.0.0"
 min_protocol = "fcp2-sym/2.0"
 protocol_features = []
 max_datagram_bytes = 65000
-interface_hash = "blake3-256:fcp.interface.v2:12251d8502b681df897e17af903244de5ac0dda48b3bcf8fa1f99fb78806fb8e"
+interface_hash = "blake3-256:fcp.interface.v2:7c4431690de3bd9281b5ac82a985699c52c4ac44b5b538e5c3f24e09805fc621"
 
 [connector]
 id = "fcp.obsidian"
@@ -36,8 +36,8 @@ forbidden = [
 ]
 
 [capabilities]
-required = ["filesystem.read"]
-optional = ["filesystem.write"]
+required = ["filesystem.read", "obsidian.read"]
+optional = ["filesystem.write", "obsidian.write"]
 forbidden = [
     "system.exec",
     "system.privileged",

@@ -93,9 +93,12 @@ async fn handle_message(connector: &mut ObsidianConnector, message: &str) -> ser
             }
             "handshake" => {
                 let req: HandshakeRequest =
-                    serde_json::from_value(params).map_err(|e| FcpError::InvalidRequest {
-                        code: 1003,
-                        message: format!("Invalid handshake request: {e}"),
+                    serde_json::from_value(params).map_err(|e| {
+                        connector.invalidate_session();
+                        FcpError::InvalidRequest {
+                            code: 1003,
+                            message: format!("Invalid handshake request: {e}"),
+                        }
                     })?;
                 encode(&connector.handshake(req).await?)
             }

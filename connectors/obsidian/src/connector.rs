@@ -1,14 +1,15 @@
 //! Obsidian connector implementation.
 
+use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use fcp_prelude::{
-    AgentHint, ApprovalMode, BaseConnector, CapabilityGrant, CapabilityId, CapabilityVerifier,
+    AgentHint, ApprovalMode, BaseConnector, CapabilityId,
     ConnectorId, EventCaps, FcpError, FcpResult, HandshakeRequest, HandshakeResponse,
     HealthSnapshot, IdempotencyClass, Introspection, InvokeRequest, InvokeResponse, OperationId,
-    OperationInfo, RiskLevel, SafetyTier, SelfCheckReport, SessionId, ShutdownRequest,
+    OperationInfo, RiskLevel, SafetyTier, SelfCheckReport, ShutdownRequest,
     SimulateRequest, SimulateResponse,
 };
 use fcp_sdk::prelude::*;
@@ -19,6 +20,7 @@ use sha2::{Digest, Sha256};
 
 use crate::client::ObsidianClient;
 
+const VAULT_RESOURCE: &str = "obsidian:vault";
 const MANIFEST_TOML: &str = include_str!("../manifest.toml");
 
 // Operation IDs
@@ -166,17 +168,68 @@ impl DoctorResult {
 }
 
 /// Obsidian connector state.
-#[derive(Debug)]
 pub struct ObsidianConnector {
     base: BaseConnector,
     config: Option<ObsidianConfig>,
     client: Option<ObsidianClient>,
     runtime: Option<ConnectorRuntime>,
     started_at: Instant,
-    verifier: Option<CapabilityVerifier>,
+    authority: Option<StandaloneSession>,
+}
+
+impl std::fmt::Debug for ObsidianConnector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObsidianConnector")
+            .field("instance_id", &self.base.instance_id)
+            .field("configured", &self.config.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+fn operation_contracts() -> FcpResult<&'static OperationContractSet> {
+    static CONTRACTS: OnceLock<FcpResult<OperationContractSet>> = OnceLock::new();
+    CONTRACTS
+        .get_or_init(|| OperationContractSet::from_manifest_toml(MANIFEST_TOML))
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+fn validate_input(operation: &OperationId, input: &serde_json::Value) -> FcpResult<()> {
+    operation_contracts()?.validate_input(operation, input)?;
+    // The same lexical checks apply to preflight and to real vault operations.
+    let path_field = match operation.as_str() {
+        OP_NOTES_CREATE | OP_NOTES_UPDATE | OP_NOTES_GET | OP_NOTES_DELETE | OP_BACKLINKS_GET => "path",
+        OP_NOTES_LIST => "folder",
+        _ => return Ok(()),
+    };
+    if let Some(path) = input.get(path_field).and_then(serde_json::Value::as_str) {
+        crate::client::sanitize_path_segment(path).map_err(|error| error.to_fcp_error())?;
+    }
+    Ok(())
 }
 
 impl ObsidianConnector {
+    /// Revoke negotiated grants, including when a replacement handshake is malformed.
+    pub fn invalidate_session(&mut self) {
+        self.base.set_handshaken(false);
+        self.authority = None;
+    }
+
+    fn clear_configuration(&mut self) {
+        self.invalidate_session();
+        self.base.set_configured(false);
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown();
+        }
+        self.config = None;
+        self.client = None;
+    }
+
+    fn session(&self) -> FcpResult<&StandaloneSession> {
+        self.base.check_ready()?;
+        self.authority.as_ref().ok_or(FcpError::NotHandshaken)
+    }
+
     /// Create a new connector instance.
     #[must_use]
     pub fn new() -> Self {
@@ -186,7 +239,7 @@ impl ObsidianConnector {
             client: None,
             runtime: None,
             started_at: Instant::now(),
-            verifier: None,
+            authority: None,
         }
     }
 
@@ -662,22 +715,23 @@ impl FcpConnector for ObsidianConnector {
     }
 
     async fn configure(&mut self, config: serde_json::Value) -> FcpResult<()> {
+        self.clear_configuration();
         let config: ObsidianConfig =
             serde_json::from_value(config).map_err(|e| FcpError::InvalidRequest {
                 code: 1001,
                 message: format!("Invalid Obsidian config: {e}"),
             })?;
 
-        self.runtime = Some(ConnectorRuntime::new(
-            ConnectorRuntimeConfig::default()
-                .with_request_timeout(Duration::from_millis(config.request_timeout_ms)),
-        ));
-
         let client =
             ObsidianClient::new(&config.vault_path).map_err(|e| FcpError::InvalidRequest {
                 code: 1001,
                 message: format!("Failed to open vault: {e}"),
             })?;
+
+        self.runtime = Some(ConnectorRuntime::new(
+            ConnectorRuntimeConfig::default()
+                .with_request_timeout(Duration::from_millis(config.request_timeout_ms)),
+        ));
 
         self.client = Some(client);
         self.config = Some(config);
@@ -686,61 +740,48 @@ impl FcpConnector for ObsidianConnector {
     }
 
     async fn handshake(&mut self, req: HandshakeRequest) -> FcpResult<HandshakeResponse> {
-        if let Some(requested_instance_id) = req.requested_instance_id {
-            self.base.instance_id = requested_instance_id;
+        self.invalidate_session();
+        if self.client.is_none() {
+            return Err(FcpError::NotConfigured);
         }
-
+        if req.zone.as_str() != "z:local" {
+            return Err(FcpError::CapabilityDenied {
+                capability: "obsidian.handshake".into(),
+                reason: "The vault is bound to its local manifest zone".into(),
+            });
+        }
+        operation_contracts()?;
+        let mut authority = StandaloneSession::new(MANIFEST_TOML)?;
+        let response = authority.handshake(req)?;
+        self.base.instance_id = authority.instance_id().clone();
+        self.authority = Some(authority);
         self.base.set_handshaken(true);
-        self.verifier = Some(CapabilityVerifier::new(
-            req.host_public_key,
-            req.zone.clone(),
-            self.base.instance_id.clone(),
-        ));
-
-        let capabilities_granted = req
-            .capabilities_requested
-            .into_iter()
-            .map(|cap| CapabilityGrant {
-                capability: cap,
-                operation: None,
-            })
-            .collect();
-
-        Ok(HandshakeResponse {
-            status: "accepted".into(),
-            capabilities_granted,
-            session_id: SessionId::new(),
-            manifest_hash: Self::manifest_hash(),
-            nonce: req.nonce,
-            event_caps: Some(EventCaps {
-                streaming: false,
-                replay: false,
-                min_buffer_events: 0,
-                requires_ack: false,
-            }),
-            auth_caps: None,
-            op_catalog_hash: None,
-        })
+        Ok(response)
     }
 
     async fn health(&self) -> HealthSnapshot {
         let provisioning = self.provisioning_readiness();
+        let mut vault_writable = None;
         let mut snapshot = match &self.client {
             None if self.config.is_none() => HealthSnapshot::degraded("not configured"),
             None => HealthSnapshot::error("vault client not initialized"),
             Some(_) if self.runtime.is_none() => HealthSnapshot::error("runtime not initialized"),
+            Some(_) if self.authority.is_none() => HealthSnapshot::degraded("handshake required"),
             Some(client) => match client.vault_health() {
                 Ok(health) if !health.readable => HealthSnapshot::degraded("vault not readable"),
-                Ok(health) if !health.writable => {
-                    HealthSnapshot::degraded("vault is readable but not writable")
+                Ok(health) => {
+                    vault_writable = Some(health.writable);
+                    HealthSnapshot::ready()
                 }
-                Ok(_) => HealthSnapshot::ready(),
                 Err(error) => HealthSnapshot::error(format!("vault health check failed: {error}")),
             },
         };
         snapshot.uptime_ms =
             u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         snapshot.details = Some(json!({
+            "instance_id": self.base.instance_id,
+            "resource_uri": VAULT_RESOURCE,
+            "vault_writable": vault_writable,
             "configured": self.config.is_some(),
             "client_initialized": self.client.is_some(),
             "runtime_initialized": self.runtime.is_some(),
@@ -789,7 +830,26 @@ impl FcpConnector for ObsidianConnector {
     }
 
     async fn simulate(&self, req: SimulateRequest) -> FcpResult<SimulateResponse> {
-        Ok(SimulateResponse::allowed(req.id))
+        if req.r#type != "simulate" || req.id.0.is_empty() {
+            return Err(FcpError::InvalidRequest {
+                code: 1003,
+                message: "Simulation requires type simulate and a nonempty request ID".into(),
+            });
+        }
+        let result = self.session().and_then(|session| {
+            validate_input(&req.operation, &req.input)?;
+            session.authorize(
+                &req.connector_id,
+                &req.zone_id,
+                &req.operation,
+                req.capability_token,
+                &[VAULT_RESOURCE.to_owned()],
+            )
+        });
+        Ok(match result {
+            Ok(_) => SimulateResponse::allowed(req.id),
+            Err(error) => SimulateResponse::denied(req.id, error.to_string(), error.error_code()),
+        })
     }
 
     fn metrics(&self) -> ConnectorMetrics {
@@ -797,9 +857,7 @@ impl FcpConnector for ObsidianConnector {
     }
 
     async fn shutdown(&mut self, _req: ShutdownRequest) -> FcpResult<()> {
-        if let Some(runtime) = &self.runtime {
-            runtime.shutdown();
-        }
+        self.clear_configuration();
         Ok(())
     }
 
@@ -836,28 +894,10 @@ impl FcpConnector for ObsidianConnector {
 impl ObsidianConnector {
     #[allow(clippy::too_many_lines)]
     fn invoke_inner(&self, req: InvokeRequest) -> FcpResult<InvokeResponse> {
-        self.base.check_ready()?;
+        let session = self.session()?;
+        validate_input(&req.operation, &req.input)?;
+        let admission = session.admit_bounded(&req, &[VAULT_RESOURCE.to_owned()], u64::MAX)?;
         let operation = req.operation.as_str();
-
-        let verifier = self.verifier.as_ref().ok_or_else(|| FcpError::Internal {
-            message: "Capability verifier missing after successful handshake".into(),
-        })?;
-        let required_cap = match operation {
-            OP_NOTES_LIST | OP_NOTES_GET | OP_SEARCH | OP_TAGS_LIST | OP_BACKLINKS_GET
-            | OP_HEALTH => CapabilityId::from_static(CAP_READ),
-            OP_NOTES_CREATE | OP_NOTES_UPDATE | OP_NOTES_DELETE => {
-                CapabilityId::from_static(CAP_WRITE)
-            }
-            _ => {
-                return Err(FcpError::InvalidRequest {
-                    code: 1004,
-                    message: format!("Unknown operation: {operation}"),
-                });
-            }
-        };
-        // dja9u.1.c: typestate handoff via verify_bound.
-        let _bound =
-            verifier.verify_bound(req.capability_token, &required_cap, &req.operation, &[])?;
 
         let client = self.client.as_ref().ok_or_else(|| FcpError::Internal {
             message: "Obsidian client missing after configure".into(),
@@ -981,10 +1021,16 @@ impl ObsidianConnector {
                     message: format!("Failed to serialize health: {e}"),
                 })?
             }
-            _ => unreachable!(),
+            _ => return Err(FcpError::InvalidRequest {
+                code: 1004,
+                message: format!("Unknown Obsidian operation: {operation}"),
+            }),
         };
 
-        Ok(InvokeResponse::ok(req.id, output))
+        let response = InvokeResponse::ok(req.id.clone(), output);
+        operation_contracts()?.validate_response(&req.operation, &req.id, &response)?;
+        admission.finish_response(&response)?;
+        Ok(response)
     }
 }
 
@@ -1112,7 +1158,7 @@ mod tests {
     }
 
     #[fcp_async_core::runtime::test]
-    async fn simulate_allowed() {
+    async fn simulation_requires_an_established_session() {
         use fcp_prelude::{CapabilityToken, ZoneId};
         let connector = ObsidianConnector::new();
         let req = SimulateRequest::new(
@@ -1123,7 +1169,7 @@ mod tests {
             CapabilityToken::test_token(),
         );
         let resp = connector.simulate(req).await.unwrap();
-        assert!(matches!(resp, SimulateResponse { .. }));
+        assert!(!resp.would_succeed);
     }
 
     #[fcp_async_core::runtime::test]

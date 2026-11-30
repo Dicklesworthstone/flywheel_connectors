@@ -18,7 +18,7 @@ use fcp_crypto::{cose::CapabilityTokenBuilder, ed25519::Ed25519SigningKey};
 use fcp_obsidian::connector::ObsidianConnector;
 use fcp_prelude::{
     CapabilityConstraints, CapabilityId, CapabilityToken, ConnectorId, FcpConnector, FcpError,
-    HandshakeRequest, InstanceId, InvokeRequest, InvokeStatus, OperationId, RequestId, ZoneId,
+    HandshakeRequest, InstanceId, InvokeRequest, InvokeStatus, OperationId, RequestId,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -51,10 +51,10 @@ fn seed_vault(dir: &TempDir) {
     .expect("seed project note");
 }
 
-fn handshake_request(host_public_key: [u8; 32], instance_id: &InstanceId) -> HandshakeRequest {
+fn handshake_request(host_public_key: [u8; 32]) -> HandshakeRequest {
     HandshakeRequest {
         protocol_version: "2.0.0".into(),
-        zone: ZoneId::work(),
+        zone: "z:local".parse().unwrap(),
         zone_dir: None,
         host_public_key,
         nonce: [38_u8; 32],
@@ -64,7 +64,7 @@ fn handshake_request(host_public_key: [u8; 32], instance_id: &InstanceId) -> Han
         ],
         host: None,
         transport_caps: None,
-        requested_instance_id: Some(instance_id.clone()),
+        requested_instance_id: None,
     }
 }
 
@@ -84,7 +84,7 @@ fn capability_token(
     let now = Utc::now();
     let raw = CapabilityTokenBuilder::new()
         .capability_id(capability_id)
-        .zone_id("z:work")
+        .zone_id("z:local")
         .target_instance(instance_id.as_str())
         .principal("user:local-obsidian-acceptance")
         .operations(&[operation_id])
@@ -107,7 +107,7 @@ fn invoke_request(
         id: RequestId::new("obsidian-local-non-mock-1"),
         connector_id: ConnectorId::from_static("fcp.obsidian"),
         operation: OperationId::from_static(operation_id),
-        zone_id: ZoneId::work(),
+        zone_id: "z:local".parse().unwrap(),
         input,
         capability_token,
         holder_proof: None,
@@ -127,7 +127,6 @@ async fn setup_connector() -> (TempDir, ObsidianConnector, Ed25519SigningKey, In
 
     let mut connector = ObsidianConnector::new();
     let signing_key = Ed25519SigningKey::generate();
-    let instance_id = InstanceId::new();
     connector
         .configure(json!({
             "vault_path": dir.path().to_str().expect("vault path utf8"),
@@ -136,13 +135,12 @@ async fn setup_connector() -> (TempDir, ObsidianConnector, Ed25519SigningKey, In
         .await
         .expect("configure connector");
     connector
-        .handshake(handshake_request(
-            signing_key.verifying_key().to_bytes(),
-            &instance_id,
-        ))
+        .handshake(handshake_request(signing_key.verifying_key().to_bytes()))
         .await
         .expect("handshake connector");
 
+    let details = connector.health().await.details.expect("negotiated health");
+    let instance_id = serde_json::from_value(details["instance_id"].clone()).expect("instance ID");
     (dir, connector, signing_key, instance_id)
 }
 

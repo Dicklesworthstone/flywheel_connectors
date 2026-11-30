@@ -16,7 +16,7 @@ use fcp_crypto::{cose::CapabilityTokenBuilder, ed25519::Ed25519SigningKey};
 use fcp_obsidian::connector::{ObsidianConnector, operations_info};
 use fcp_prelude::{
     ApprovalMode, CapabilityConstraints, CapabilityId, CapabilityToken, ConnectorId, FcpConnector,
-    HandshakeRequest, InvokeRequest, InvokeStatus, OperationId, RequestId, ZoneId,
+    HandshakeRequest, InvokeRequest, InvokeStatus, OperationId, RequestId, SimulateRequest, ZoneId,
 };
 use fcp_testkit::readiness_helpers::{assert_doctor_response_valid, assert_self_check_ready};
 use serde_json::json;
@@ -117,7 +117,7 @@ fn integer_field(constraints: &toml::map::Map<String, toml::Value>, field_name: 
 fn handshake_req(host_public_key: [u8; 32]) -> HandshakeRequest {
     HandshakeRequest {
         protocol_version: "2.0.0".into(),
-        zone: ZoneId::work(),
+        zone: "z:local".parse().unwrap(),
         zone_dir: None,
         host_public_key,
         nonce: [11u8; 32],
@@ -142,7 +142,7 @@ fn generate_delete_token(signing_key: &Ed25519SigningKey, instance_id: &str) -> 
     ciborium::into_writer(&constraints, &mut cbor).expect("serialize constraints");
     let raw = CapabilityTokenBuilder::new()
         .capability_id("obsidian.write")
-        .zone_id("z:work")
+        .zone_id("z:local")
         .principal("user:test")
         .operations(&[OP_NOTES_DELETE])
         .issuer("node:test")
@@ -198,7 +198,7 @@ fn invoke_req(
         id: RequestId::new("obsidian-integration-1"),
         connector_id: ConnectorId::from_static("fcp.obsidian"),
         operation: OperationId::from_static(op),
-        zone_id: ZoneId::work(),
+        zone_id: "z:local".parse().unwrap(),
         input,
         capability_token,
         holder_proof: None,
@@ -318,11 +318,28 @@ async fn invoke_delete_note_removes_target_file() {
     fs::create_dir_all(dir.path().join("scratch")).unwrap();
     fs::write(dir.path().join(note_path), "# Delete Me\n").unwrap();
 
+    let health = connector.health().await;
+    assert!(health.is_ready());
+    let details = health.details.expect("ready instance details");
+    assert_eq!(details["configured"], true);
+    assert_eq!(details["handshaken"], true);
+    let instance = details["instance_id"].as_str().expect("host-visible instance");
+    let token = generate_delete_token(&signing_key, instance);
+    let preflight = SimulateRequest::new(
+        ConnectorId::from_static("fcp.obsidian"),
+        OperationId::from_static(OP_NOTES_DELETE),
+        "z:local".parse().unwrap(),
+        json!({ "path": note_path }),
+        token.clone(),
+    );
+    assert!(connector.simulate(preflight).await.unwrap().would_succeed);
+    assert!(dir.path().join(note_path).exists());
+
     let response = connector
         .invoke(invoke_req(
             OP_NOTES_DELETE,
             json!({ "path": note_path }),
-            generate_delete_token(&signing_key, connector.instance_id()),
+            token,
         ))
         .await
         .unwrap();
@@ -362,4 +379,27 @@ fn introspection_emits_v3_compliance_evidence() {
         "obsidian_introspection_evidence={}",
         serde_json::to_string_pretty(&value).unwrap()
     );
+}
+
+#[fcp_async_core::runtime::test]
+async fn replacement_sessions_revoke_old_vault_authority() {
+    let (dir, mut connector, key) = setup_connector().await;
+    let path = "projects/flywheel.md";
+    let old_instance = connector.instance_id().to_owned();
+    let old_token = generate_delete_token(&key, &old_instance);
+    let mut forbidden = handshake_req(key.verifying_key().to_bytes());
+    forbidden.zone = ZoneId::work();
+    assert!(connector.handshake(forbidden).await.is_err());
+    assert!(!connector.health().await.is_ready());
+    let request = || invoke_req(OP_NOTES_DELETE, json!({ "path": path }), old_token.clone());
+    assert!(connector.invoke(request()).await.is_err());
+
+    connector.handshake(handshake_req(key.verifying_key().to_bytes())).await.unwrap();
+    assert_ne!(connector.instance_id(), old_instance);
+    assert!(connector.invoke(request()).await.is_err());
+    assert!(dir.path().join(path).exists());
+
+    assert!(connector.configure(json!({})).await.is_err());
+    assert!(!connector.health().await.is_ready());
+    assert!(connector.handshake(handshake_req(key.verifying_key().to_bytes())).await.is_err());
 }
