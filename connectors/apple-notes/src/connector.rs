@@ -147,6 +147,18 @@ impl AppleNotesConnector {
                 output_schema: json!({
                     "type": "object",
                     "properties": {
+                        "folders": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": { "type": "string" },
+                                    "name": { "type": "string" },
+                                    "account_id": { "type": "string" },
+                                    "account": { "type": "string" }
+                                }
+                            }
+                        },
                         "notes": {
                             "type": "array",
                             "items": {
@@ -167,7 +179,7 @@ impl AppleNotesConnector {
                 idempotency: IdempotencyClass::Strict,
                 ai_hints: AgentHint {
                     when_to_use:
-                        "Use this when an agent needs a browseable inventory of Apple Notes before choosing a specific note to read."
+                        "List notes and folders, including empty folders. Select a folder by its account and stable id before creating a note."
                             .into(),
                     common_mistakes: vec![
                         "Assuming summaries include full note bodies; use apple_notes.get_note after selecting a note identifier."

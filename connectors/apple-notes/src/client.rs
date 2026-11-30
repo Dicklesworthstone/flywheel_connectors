@@ -47,18 +47,22 @@ on run argv
   set requestedId to ""
   if (count of argv) ≥ 2 then set requestedId to item 2 of argv
   set outputLines to {}
+  set matchingFolders to {}
   tell application "Notes"
     repeat with theAccount in accounts
       repeat with theFolder in folders of theAccount
         if (requestedId is not "" and (id of theFolder as text) is requestedId) or (requestedId is "" and (requestedFolder is "" or (name of theFolder as text) is requestedFolder)) then
+          set folderId to id of theFolder as text
+          set folderName to name of theFolder as text
+          set end of matchingFolders to {folderId, folderName, (id of theAccount as text), (name of theAccount as text)}
           repeat with theNote in notes of theFolder
-            set end of outputLines to {(id of theNote as text), (name of theNote as text), (name of theFolder as text), (id of theFolder as text)}
+            set end of outputLines to {(id of theNote as text), (name of theNote as text), folderName, folderId}
           end repeat
         end if
       end repeat
     end repeat
   end tell
-  return my encodeResult(outputLines)
+  return my encodeResult({matchingFolders, outputLines})
 end run
 "#;
 
@@ -261,15 +265,25 @@ impl AppleNotesClient {
             .map_err(|_| AppleNotesError::Parse("Invalid or incomplete Notes result".into()))
     }
 
-    fn parse_note_summaries(raw: &str) -> AppleNotesResult<Value> {
-        let rows: Vec<[String; 4]> = Self::decode_result(raw)?;
-        let notes: Vec<_> = rows
-            .into_iter()
+    fn note_summaries(rows: Vec<[String; 4]>) -> Vec<Value> {
+        rows.into_iter()
             .map(|[id, title, folder, folder_id]| json!({
                 "id": id, "title": title, "folder": folder, "folder_id": folder_id,
             }))
-            .collect();
-        Ok(json!({ "notes": notes }))
+            .collect()
+    }
+
+    fn parse_note_summaries(raw: &str) -> AppleNotesResult<Value> {
+        let rows = Self::decode_result(raw)?;
+        Ok(json!({ "notes": Self::note_summaries(rows) }))
+    }
+
+    fn parse_folder_inventory(raw: &str) -> AppleNotesResult<Value> {
+        let (folders, notes): (Vec<[String; 4]>, Vec<[String; 4]>) = Self::decode_result(raw)?;
+        let folders: Vec<_> = folders.into_iter().map(|[id, name, account_id, account]| {
+            json!({ "id": id, "name": name, "account_id": account_id, "account": account })
+        }).collect();
+        Ok(json!({ "folders": folders, "notes": Self::note_summaries(notes) }))
     }
 
     pub fn list_notes(&self, folder: Option<&str>) -> AppleNotesResult<Value> {
@@ -286,7 +300,7 @@ impl AppleNotesClient {
             invocation.args = vec![String::new(), id.to_owned()];
         }
         let raw = self.run_invocation(invocation)?;
-        Self::parse_note_summaries(&raw)
+        Self::parse_folder_inventory(&raw)
     }
 
     pub fn search_notes(&self, query: &str) -> AppleNotesResult<Value> {
@@ -812,6 +826,19 @@ esac
             AppleNotesError::Process(message)
                 if message.contains("try_wait failed after child exit")
         ));
+    }
+
+    #[test]
+    fn inventory_keeps_empty_folders_and_identifies_the_account_for_duplicate_names() {
+        let raw = json!([
+            [["F1", "Notes", "A1", "Work"], ["F2", "Notes", "A2", "Personal"]],
+            [["N2", "Existing", "Notes", "F2"]],
+        ]);
+        let inventory = AppleNotesClient::parse_folder_inventory(&raw.to_string()).unwrap();
+        assert_eq!(inventory["folders"][0]["id"], "F1");
+        assert_eq!(inventory["folders"][1]["account_id"], "A2");
+        assert_eq!(inventory["notes"][0]["folder_id"], "F2");
+        assert!(AppleNotesClient::parse_folder_inventory("[[],").is_err());
     }
 
     #[test]

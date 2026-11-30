@@ -125,6 +125,24 @@ minLength = 1
 [provides.operations."apple_notes.list_notes".output_schema]
 type = "object"
 
+[provides.operations."apple_notes.list_notes".output_schema.properties.folders]
+type = "array"
+
+[provides.operations."apple_notes.list_notes".output_schema.properties.folders.items]
+type = "object"
+
+[provides.operations."apple_notes.list_notes".output_schema.properties.folders.items.properties.id]
+type = "string"
+
+[provides.operations."apple_notes.list_notes".output_schema.properties.folders.items.properties.name]
+type = "string"
+
+[provides.operations."apple_notes.list_notes".output_schema.properties.folders.items.properties.account_id]
+type = "string"
+
+[provides.operations."apple_notes.list_notes".output_schema.properties.folders.items.properties.account]
+type = "string"
+
 [provides.operations."apple_notes.list_notes".output_schema.properties.notes]
 type = "array"
 
@@ -144,7 +162,7 @@ type = "string"
 type = "string"
 
 [provides.operations."apple_notes.list_notes".ai_hints]
-when_to_use = "Use this when an agent needs a browseable inventory of Apple Notes before choosing a specific note to read."
+when_to_use = "List notes and folders, including empty folders. Select a folder by its account and stable id before creating a note."
 common_mistakes = [
     "Assuming summaries include full note bodies; use apple_notes.get_note after selecting the note identifier.",
     "Using a display folder name that does not exist in the local Notes app and treating the empty result as global absence.",
