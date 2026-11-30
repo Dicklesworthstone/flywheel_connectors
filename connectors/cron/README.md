@@ -24,9 +24,9 @@ The current crate exposes these operations:
 Important runtime truths the contract preserves:
 
 - Package and binary name are `fcp-cron`.
-- Runtime `BaseConnector` ID is `cron`.
+- Runtime connector ID is `fcp.cron`. The manifest declares native execution. After handshake, `health.details.instance_id` identifies the process to which the host binds its tokens.
 - Manifest connector ID is `fcp.cron`.
-- Manifest interface hash is all zeroes.
+- The embedded manifest declares the BLAKE3 interface hash validated at configuration.
 - Runtime manifest proof computes a SHA-256 hash over `manifest.toml`.
 - Runtime configuration accepts a typed provisioning policy under `state_store` and `clock`.
 - Default state store backend is `memory`.
@@ -43,11 +43,11 @@ Important runtime truths the contract preserves:
 - Default `max_clock_skew_seconds` is `30`; configured values above `300` are rejected.
 - Timezone is normalized to uppercase and must be `UTC`.
 - `configure` marks the connector configured.
-- `handshake` requires prior configuration, installs a `CapabilityVerifier`, and returns the runtime manifest hash.
+- `handshake` requires prior configuration, negotiates declared operation capabilities in `z:work`, and returns the manifest hash and fresh instance ID.
 - `invoke` requires the connector to be configured and handshaken through `base.check_ready()`.
-- `invoke` uses the `operation_id` request field, not `operation`.
-- `invoke` currently does not read or verify a `capability_token`.
-- `simulate` checks only whether `operation_id` is present in the runtime operation inventory.
+- `invoke` accepts the canonical FCP envelope with `operation`, `id`, `zone_id`, `connector_id`, `lease_seq`, and a signed `capability_token`.
+- The connector returns a correlated `InvokeResponse` carrying the authorized resource URI. The native process uses bounded JSONL frames and flushes a successful shutdown acknowledgement before exit.
+- `simulate` checks the operation schema, session authority, resource scope and catalog state without consuming a call or changing the catalog.
 - `cron.schedules.create` validates minutes (0–59), hours (0–23), days of month (1–31), months (1–12), and weekdays (0–7, Sunday at either end). Fields accept comma-separated values, ascending ranges, wildcards, and positive steps on ranges and wildcards. Months and weekdays also accept three-letter English names regardless of case.
 - `cron.schedules.create` rejects duplicate schedule names.
 - `cron.schedules.create` generates `sched_<uuid>` IDs and stores schedules in process memory.
@@ -56,24 +56,19 @@ Important runtime truths the contract preserves:
 - `cron.trigger` does not dispatch or invoke the stored `target_operation`.
 - `cron.executions.list` returns most recent execution records first.
 - `cron.executions.list` defaults to limit `50` and caps requested limits at `100`.
-- `handle_shutdown()` clears configured and handshaken base flags but leaves in-memory schedules, executions, and verifier state in the object.
+- Shutdown, reconfiguration and replacement handshakes invalidate the previous instance binding. The work-zone catalog remains in memory until process exit.
 
 ## Drift Visible In This Checkout
 
 This README documents the runtime truth and keeps current drift visible:
 
-- Manifest interface hash is `blake3-256:fcp.interface.v2:` followed by zeroes, while runtime handshake reports a SHA-256 hash over `manifest.toml`.
 - Manifest state hints say schedules, last-run timestamps, and execution history are stored, but runtime configuration rejects disk persistence and keeps schedule/execution data in process memory.
-- Handshake installs a `CapabilityVerifier`, but `handle_invoke` and `handle_simulate` do not verify capability tokens.
-- Runtime request shape uses `operation_id`; many other connectors use `operation`.
-- Runtime `simulate` checks operation existence only; it does not validate input, configured state, handshake state, or capability grants.
-- Manifest marks schedule create/trigger as policy approval and schedule delete as interactive approval, but runtime introspection sets `requires_approval = None` for every Cron operation.
 - `cron.trigger` currently records a local execution only; it does not invoke `target_operation`.
 - `target_operation` is stored as provided and is not resolved, invoked, or capability-checked.
-- `handle_shutdown()` does not clear schedule/execution vectors or verifier state.
+- Process-local schedules and executions can survive a same-process work-zone reconfiguration.
 - There is no dedicated tracked verification shell script for this connector.
 
-A follow-up parity bead should decide whether Cron is a durable scheduler or a process-local catalog, align manifest proof, add capability-token enforcement, reconcile approval metadata, validate target operations, and implement or rename the non-dispatching trigger path.
+Timer dispatch and durable scheduling remain separate from this process-local catalog.
 
 ## First-Slice Scope
 
@@ -89,7 +84,7 @@ The current Cron README slice documents the existing runtime surface:
 
 ## Auth And Scope Boundary
 
-- Authentication mechanisms: none in this crate slice.
+- The host supplies the handshake key over the private control channel.
 - Home zone: `z:work`.
 - Allowed source zones: `z:owner`, `z:private`, and `z:work`.
 - Allowed target zone: `z:work`.
@@ -101,7 +96,7 @@ The current Cron README slice documents the existing runtime surface:
   - `cron.schedules.read` gates schedule listing in introspection metadata.
   - `cron.schedules.write` gates create, delete, and trigger in introspection metadata.
   - `cron.executions.read` gates execution listing in introspection metadata.
-- Runtime invoke does not currently enforce those capabilities with a token check.
+- Invoke and simulate verify the signed operation, zone, instance and resource scope.
 - Cron data can include operation IDs, static payloads, schedule names, trigger times, and execution history. Treat live output as work-zone operational data.
 
 ## Network And Runtime Invariants
@@ -140,9 +135,9 @@ The current Cron README slice documents the existing runtime surface:
 
 ## Resource URIs
 
-Runtime invoke does not currently perform capability-token verification, so there are no runtime resource URI bindings for Cron operations in this slice.
+Schedule creation and unfiltered schedule listing require `cron:schedules`. Delete, trigger and filtered execution history use `cron:schedule:<schedule_id>`. Unfiltered execution history uses `cron:executions`. The host enforces approvals and singleton placement before dispatch. The connector rejects stale lease sequences and meters signed calls and message bytes.
 
-Schedule IDs, execution IDs, target operation IDs, payloads, and schedule names are not currently represented as resource URIs in a bound token check.
+Target operations and payloads remain inert catalog data. A cron capability grants access to the local catalog.
 
 ## Explicit Non-Goals
 
@@ -174,7 +169,7 @@ These are excluded on purpose:
 - current in-memory schedule and execution counts
 - request and error counters
 - operation metadata with capability, risk, safety tier, idempotency, schemas, and hints
-- simulation allow/deny based on operation inventory only
+- signed preflight results with correlated IDs and denial reasons
 
 The deterministic integration evidence is anchored on connector-local tests covering:
 
@@ -182,7 +177,7 @@ The deterministic integration evidence is anchored on connector-local tests cove
 - schedule create/list/delete behavior, duplicate-name rejection, basic expression rejection, and not-found errors
 - manual trigger record creation and schedule existence checks
 - execution-list filtering, default limit, maximum limit cap, and reverse chronological ordering
-- request-shape errors for missing or unknown `operation_id`
+- request-shape errors for unsigned envelopes and missing or unknown `operation`
 - drift-sensitive assertions for operation count and metadata
 
 ## Source Notes

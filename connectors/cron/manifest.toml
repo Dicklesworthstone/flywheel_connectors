@@ -5,7 +5,7 @@ min_mesh_version = "2.0.0"
 min_protocol = "fcp2-sym/2.0"
 protocol_features = []
 max_datagram_bytes = 65000
-interface_hash = "blake3-256:fcp.interface.v2:0000000000000000000000000000000000000000000000000000000000000000"
+interface_hash = "blake3-256:fcp.interface.v2:be351d4276711c19dbfa702864bc0ec4e1a7b877c00d332269650de6ab85c911"
 
 [connector]
 id = "fcp.cron"
@@ -13,7 +13,7 @@ name = "Cron Connector"
 version = "0.1.0"
 description = "FCP connector for scheduling and triggering timed jobs on the mesh"
 archetypes = ["operational"]
-format = "wasi"
+format = "native"
 
 [connector.state]
 model = "singleton_writer"

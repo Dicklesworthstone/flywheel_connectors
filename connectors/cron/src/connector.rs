@@ -4,20 +4,21 @@
 //! in memory. No external API calls are needed.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use async_trait::async_trait;
 use chrono::Utc;
 use fcp_prelude::{
-    AgentHint, BaseConnector, CapabilityGrant, CapabilityId, CapabilityVerifier, ConnectorId,
-    ConnectorMetrics, EventCaps, FcpConnector, FcpError, FcpResult, HandshakeRequest,
-    HandshakeResponse, HealthSnapshot, IdempotencyClass, Introspection, InvokeRequest,
-    InvokeResponse, OperationId, OperationInfo, RiskLevel, SafetyTier, SelfCheckReport, SessionId,
-    ShutdownRequest, SimulateRequest, SimulateResponse, SubscribeRequest, SubscribeResponse,
-    UnsubscribeRequest,
+    AgentHint, ApprovalMode, BaseConnector, CapabilityId, ConnectorId, ConnectorMetrics,
+    FcpConnector, FcpError, FcpResult, HandshakeRequest, HandshakeResponse, HealthSnapshot,
+    IdempotencyClass, InstanceId, Introspection, InvokeRequest, InvokeResponse, OperationId,
+    OperationInfo, RiskLevel, SafetyTier, SelfCheckReport, ShutdownRequest, SimulateRequest,
+    SimulateResponse, SubscribeRequest, SubscribeResponse, UnsubscribeRequest, ZoneId,
 };
+use fcp_sdk::prelude::{OperationContractSet, StandaloneSession};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -225,30 +226,65 @@ impl ProvisioningPolicy {
 ///
 /// Manages cron schedules and execution history entirely in memory.
 pub struct CronConnector {
-    base: Arc<BaseConnector>,
+    base: BaseConnector,
     configured: bool,
     session_id: Option<String>,
-    verifier: Option<CapabilityVerifier>,
+    authority: Option<StandaloneSession>,
     started_at: Instant,
+    catalog: Mutex<CronCatalog>,
+    request_count: AtomicU64,
+    error_count: AtomicU64,
+}
+
+#[derive(Default)]
+struct CronCatalog {
     provisioning: ProvisioningPolicy,
     schedules: Vec<Schedule>,
     executions: VecDeque<Execution>,
-    request_count: AtomicU64,
-    error_count: AtomicU64,
+    lease_seq: Option<u64>,
+}
+
+fn contracts() -> FcpResult<&'static OperationContractSet> {
+    static CONTRACTS: OnceLock<FcpResult<OperationContractSet>> = OnceLock::new();
+    CONTRACTS
+        .get_or_init(|| OperationContractSet::from_manifest_toml(MANIFEST_TOML))
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+fn invalid(message: &str) -> FcpError {
+    FcpError::InvalidRequest {
+        code: 1003,
+        message: message.to_owned(),
+    }
+}
+
+fn encode(value: impl Serialize) -> FcpResult<serde_json::Value> {
+    serde_json::to_value(value).map_err(|error| FcpError::Internal {
+        message: error.to_string(),
+    })
+}
+
+fn resource(operation: &str, input: &serde_json::Value) -> String {
+    match (operation, input["schedule_id"].as_str()) {
+        ("cron.schedules.delete" | "cron.trigger" | "cron.executions.list", Some(id)) => {
+            format!("cron:schedule:{id}")
+        }
+        ("cron.executions.list", _) => "cron:executions".into(),
+        _ => "cron:schedules".into(),
+    }
 }
 
 impl CronConnector {
     /// Create a new Cron connector.
     pub fn new() -> Self {
         Self {
-            base: Arc::new(BaseConnector::new(ConnectorId::from_static("cron"))),
+            base: BaseConnector::new(ConnectorId::from_static("fcp.cron")),
             configured: false,
             session_id: None,
-            verifier: None,
+            authority: None,
             started_at: Instant::now(),
-            provisioning: ProvisioningPolicy::default(),
-            schedules: Vec::new(),
-            executions: VecDeque::new(),
+            catalog: Mutex::default(),
             request_count: AtomicU64::new(0),
             error_count: AtomicU64::new(0),
         }
@@ -262,6 +298,19 @@ impl Default for CronConnector {
 }
 
 impl CronConnector {
+    /// Instance identifier to bind in a signed cron capability.
+    #[must_use]
+    pub const fn instance_id(&self) -> &InstanceId {
+        &self.base.instance_id
+    }
+
+    fn invalidate(&mut self) {
+        self.authority = None;
+        self.base.instance_id = InstanceId::new();
+        self.session_id = None;
+        self.base.set_handshaken(false);
+    }
+
     fn manifest_hash() -> String {
         let mut hasher = Sha256::new();
         hasher.update(MANIFEST_TOML.as_bytes());
@@ -277,6 +326,9 @@ impl CronConnector {
         &mut self,
         params: serde_json::Value,
     ) -> FcpResult<serde_json::Value> {
+        self.invalidate();
+        contracts()?;
+        let catalog = self.catalog.get_mut();
         let provisioning: ProvisioningPolicy =
             serde_json::from_value(params).map_err(|e| FcpError::InvalidRequest {
                 code: 1003,
@@ -284,36 +336,36 @@ impl CronConnector {
             })?;
         let provisioning = provisioning.normalize();
         provisioning.validate()?;
-        if self.schedules.len() > provisioning.state_store.max_schedules {
+        if catalog.schedules.len() > provisioning.state_store.max_schedules {
             return Err(FcpError::Conflict {
                 message: format!(
                     "Cannot lower max_schedules below the {} existing schedules",
-                    self.schedules.len()
+                    catalog.schedules.len()
                 ),
             });
         }
 
         info!("Configuring Cron connector (local meta-connector, no external auth)");
-        let expired = self
+        let expired = catalog
             .executions
             .len()
             .saturating_sub(provisioning.state_store.max_executions);
-        self.executions.drain(..expired);
-        self.provisioning = provisioning;
+        catalog.executions.drain(..expired);
+        catalog.provisioning = provisioning;
         self.configured = true;
         self.base.set_configured(true);
         Ok(json!({
             "status": "configured",
             "state_store": {
-                "backend": self.provisioning.state_store.backend.as_str(),
-                "max_schedules": self.provisioning.state_store.max_schedules,
-                "max_executions": self.provisioning.state_store.max_executions,
-                "persist_to_disk": self.provisioning.state_store.persist_to_disk,
+                "backend": catalog.provisioning.state_store.backend.as_str(),
+                "max_schedules": catalog.provisioning.state_store.max_schedules,
+                "max_executions": catalog.provisioning.state_store.max_executions,
+                "persist_to_disk": catalog.provisioning.state_store.persist_to_disk,
             },
             "clock": {
-                "source": self.provisioning.clock.source.as_str(),
-                "timezone": self.provisioning.clock.timezone.as_str(),
-                "max_clock_skew_seconds": self.provisioning.clock.max_clock_skew_seconds,
+                "source": catalog.provisioning.clock.source.as_str(),
+                "timezone": catalog.provisioning.clock.timezone.as_str(),
+                "max_clock_skew_seconds": catalog.provisioning.clock.max_clock_skew_seconds,
             }
         }))
     }
@@ -323,52 +375,23 @@ impl CronConnector {
         &mut self,
         params: serde_json::Value,
     ) -> FcpResult<serde_json::Value> {
-        if !self.configured {
-            return Err(FcpError::InvalidRequest {
-                code: 1004,
-                message: "Connector not configured".into(),
-            });
-        }
-
-        let request: HandshakeRequest =
-            serde_json::from_value(params).map_err(|error| FcpError::InvalidRequest {
-                code: 1004,
-                message: format!("Invalid handshake params: {error}"),
-            })?;
-
-        let response = HandshakeResponse {
-            status: "accepted".into(),
-            capabilities_granted: request
-                .capabilities_requested
-                .into_iter()
-                .map(|capability| CapabilityGrant {
-                    capability,
-                    operation: None,
-                })
-                .collect(),
-            session_id: SessionId::new(),
-            manifest_hash: Self::manifest_hash(),
-            nonce: request.nonce,
-            event_caps: Some(EventCaps {
-                streaming: false,
-                replay: false,
-                min_buffer_events: 0,
-                requires_ack: false,
-            }),
-            auth_caps: None,
-            op_catalog_hash: None,
-        };
-
-        self.session_id = Some(response.session_id.to_string());
-        self.base.set_handshaken(true);
-
-        serde_json::to_value(response).map_err(|error| FcpError::Internal {
-            message: format!("failed to serialize handshake response: {error}"),
-        })
+        self.invalidate();
+        let request =
+            serde_json::from_value(params).map_err(|_| invalid("Invalid FCP handshake request"))?;
+        let mut response = encode(self.handshake(request).await?)?;
+        response["instance_id"] = json!(self.base.instance_id);
+        response["connector_id"] = json!(self.base.id);
+        response["protocol_version"] = json!("2.0");
+        Ok(response)
     }
 
     /// Handle the `health` method.
     pub async fn handle_health(&self) -> FcpResult<serde_json::Value> {
+        encode(self.health_snapshot())
+    }
+
+    fn health_snapshot(&self) -> HealthSnapshot {
+        let catalog = self.catalog.lock();
         let handshaken = self.session_id.is_some();
 
         let mut snapshot = if !self.configured {
@@ -383,32 +406,32 @@ impl CronConnector {
         snapshot.details = Some(json!({
             "configured": self.configured,
             "handshaken": handshaken,
+            "instance_id": self.base.instance_id,
             "session_id": self.session_id.as_deref(),
-            "schedules": self.schedules.len(),
-            "executions": self.executions.len(),
+            "schedules": catalog.schedules.len(),
+            "executions": catalog.executions.len(),
             "requests": self.request_count.load(Ordering::Relaxed),
             "errors": self.error_count.load(Ordering::Relaxed),
             "manifest_hash": Self::manifest_hash(),
             "state_store": {
-                "backend": self.provisioning.state_store.backend.as_str(),
-                "max_schedules": self.provisioning.state_store.max_schedules,
-                "max_executions": self.provisioning.state_store.max_executions,
-                "persist_to_disk": self.provisioning.state_store.persist_to_disk,
+                "backend": catalog.provisioning.state_store.backend.as_str(),
+                "max_schedules": catalog.provisioning.state_store.max_schedules,
+                "max_executions": catalog.provisioning.state_store.max_executions,
+                "persist_to_disk": catalog.provisioning.state_store.persist_to_disk,
             },
             "clock": {
-                "source": self.provisioning.clock.source.as_str(),
-                "timezone": self.provisioning.clock.timezone.as_str(),
-                "max_clock_skew_seconds": self.provisioning.clock.max_clock_skew_seconds,
+                "source": catalog.provisioning.clock.source.as_str(),
+                "timezone": catalog.provisioning.clock.timezone.as_str(),
+                "max_clock_skew_seconds": catalog.provisioning.clock.max_clock_skew_seconds,
             }
         }));
 
-        serde_json::to_value(snapshot).map_err(|error| FcpError::Internal {
-            message: format!("failed to serialize health snapshot: {error}"),
-        })
+        snapshot
     }
 
     /// Handle the `doctor` method.
     pub async fn handle_doctor(&self) -> FcpResult<serde_json::Value> {
+        let catalog = self.catalog.lock();
         let mut checks = Vec::new();
 
         checks.push(DoctorCheck {
@@ -435,20 +458,20 @@ impl CronConnector {
         });
 
         let state_store_ok = self.configured
-            && self.provisioning.state_store.backend == StateStoreBackend::Memory
-            && !self.provisioning.state_store.persist_to_disk;
+            && catalog.provisioning.state_store.backend == StateStoreBackend::Memory
+            && !catalog.provisioning.state_store.persist_to_disk;
         checks.push(DoctorCheck {
             name: "state_store".into(),
             passed: state_store_ok,
             message: if self.configured {
                 Some(format!(
                     "backend={}, max_schedules={}, max_executions={}, persist_to_disk={}, current=({} schedules, {} executions)",
-                    self.provisioning.state_store.backend.as_str(),
-                    self.provisioning.state_store.max_schedules,
-                    self.provisioning.state_store.max_executions,
-                    self.provisioning.state_store.persist_to_disk,
-                    self.schedules.len(),
-                    self.executions.len()
+                    catalog.provisioning.state_store.backend.as_str(),
+                    catalog.provisioning.state_store.max_schedules,
+                    catalog.provisioning.state_store.max_executions,
+                    catalog.provisioning.state_store.persist_to_disk,
+                    catalog.schedules.len(),
+                    catalog.executions.len()
                 ))
             } else {
                 Some("State store policy unavailable until configured".into())
@@ -457,18 +480,18 @@ impl CronConnector {
         });
 
         let clock_policy_ok = self.configured
-            && self.provisioning.clock.source == ClockSource::SystemUtc
-            && self.provisioning.clock.timezone == "UTC"
-            && self.provisioning.clock.max_clock_skew_seconds <= MAX_CLOCK_SKEW_SECONDS;
+            && catalog.provisioning.clock.source == ClockSource::SystemUtc
+            && catalog.provisioning.clock.timezone == "UTC"
+            && catalog.provisioning.clock.max_clock_skew_seconds <= MAX_CLOCK_SKEW_SECONDS;
         checks.push(DoctorCheck {
             name: "clock_policy".into(),
             passed: clock_policy_ok,
             message: if self.configured {
                 Some(format!(
                     "source={}, timezone={}, max_clock_skew_seconds={}",
-                    self.provisioning.clock.source.as_str(),
-                    self.provisioning.clock.timezone,
-                    self.provisioning.clock.max_clock_skew_seconds
+                    catalog.provisioning.clock.source.as_str(),
+                    catalog.provisioning.clock.timezone,
+                    catalog.provisioning.clock.max_clock_skew_seconds
                 ))
             } else {
                 Some("Clock policy unavailable until configured".into())
@@ -507,53 +530,16 @@ impl CronConnector {
         &mut self,
         params: serde_json::Value,
     ) -> FcpResult<serde_json::Value> {
-        self.base.check_ready()?;
-
-        let operation = params
-            .get("operation_id")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| FcpError::InvalidRequest {
-                code: 1003,
-                message: "Missing operation_id".into(),
-            })?;
-
-        let input = params.get("input").cloned().unwrap_or(json!({}));
-
-        self.request_count.fetch_add(1, Ordering::Relaxed);
-
-        let result = match operation {
-            "cron.schedules.list" => self.invoke_schedules_list(),
-            "cron.schedules.create" => self.invoke_schedules_create(&input),
-            "cron.schedules.delete" => self.invoke_schedules_delete(&input),
-            "cron.trigger" => self.invoke_trigger(&input),
-            "cron.executions.list" => self.invoke_executions_list(&input),
-            _ => {
-                return Err(FcpError::InvalidRequest {
-                    code: 1002,
-                    message: format!("Unknown operation: {operation}"),
-                });
-            }
-        };
-
-        result.map_err(|e| {
-            self.error_count.fetch_add(1, Ordering::Relaxed);
-            e.to_fcp_error()
-        })
+        let request =
+            serde_json::from_value(params).map_err(|_| invalid("Invalid FCP invoke request"))?;
+        encode(self.invoke(request).await?)
     }
 
-    /// Handle the `simulate` method.
+    /// Verify the same operation and resource scope without spending the grant.
     pub async fn handle_simulate(&self, params: serde_json::Value) -> FcpResult<serde_json::Value> {
-        let operation = params
-            .get("operation_id")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-
-        let allowed = operations_info().iter().any(|o| o.id.as_ref() == operation);
-
-        Ok(json!({
-            "allowed": allowed,
-            "reason": if allowed { "Operation supported" } else { "Unknown operation" },
-        }))
+        let request =
+            serde_json::from_value(params).map_err(|_| invalid("Invalid FCP simulate request"))?;
+        encode(self.simulate(request).await?)
     }
 
     /// Handle the `shutdown` method.
@@ -562,14 +548,97 @@ impl CronConnector {
         _params: serde_json::Value,
     ) -> FcpResult<serde_json::Value> {
         info!("Cron connector shutting down");
+        self.invalidate();
         self.configured = false;
-        self.session_id = None;
         self.base.set_configured(false);
-        self.base.set_handshaken(false);
         Ok(json!({}))
     }
 
-    // -- Operation implementations --
+    // -- Accessors for testing --
+
+    /// Get the number of schedules.
+    #[must_use]
+    pub fn schedule_count(&self) -> usize {
+        self.catalog.lock().schedules.len()
+    }
+
+    /// Get the number of executions.
+    #[must_use]
+    pub fn execution_count(&self) -> usize {
+        self.catalog.lock().executions.len()
+    }
+}
+
+enum CatalogEdit {
+    None,
+    Create(Schedule),
+    Delete(usize),
+    Trigger(Execution),
+}
+
+impl CatalogEdit {
+    fn apply(self, catalog: &mut CronCatalog) {
+        match self {
+            Self::None => {}
+            Self::Create(schedule) => catalog.schedules.push(schedule),
+            Self::Delete(index) => {
+                catalog.schedules.remove(index);
+            }
+            Self::Trigger(execution) => {
+                if catalog.executions.len() == catalog.provisioning.state_store.max_executions {
+                    catalog.executions.pop_front();
+                }
+                catalog.executions.push_back(execution);
+            }
+        }
+    }
+}
+
+impl CronCatalog {
+    fn prepare_result(
+        &self,
+        operation: &str,
+        input: &serde_json::Value,
+    ) -> Result<(serde_json::Value, CatalogEdit), CronError> {
+        Ok(match operation {
+            "cron.schedules.create" => {
+                let schedule = self.prepare_create(input)?;
+                (
+                    json!({ "schedule_id": schedule.id }),
+                    CatalogEdit::Create(schedule),
+                )
+            }
+            "cron.schedules.delete" => {
+                (json!({}), CatalogEdit::Delete(self.prepare_delete(input)?))
+            }
+            "cron.trigger" => {
+                let execution = self.prepare_trigger(input)?;
+                (
+                    json!({ "execution_id": execution.id }),
+                    CatalogEdit::Trigger(execution),
+                )
+            }
+            "cron.schedules.list" => (self.invoke_schedules_list()?, CatalogEdit::None),
+            "cron.executions.list" => (self.invoke_executions_list(input)?, CatalogEdit::None),
+            _ => {
+                return Err(CronError::Internal {
+                    message: "Unknown cron operation".into(),
+                });
+            }
+        })
+    }
+
+    fn validate_operation(&self, operation: &str, input: &serde_json::Value) -> FcpResult<()> {
+        match operation {
+            "cron.schedules.create" => self.validate_create(
+                input["expression"].as_str().unwrap_or_default(),
+                input["name"].as_str().unwrap_or_default(),
+            ),
+            "cron.trigger" | "cron.schedules.delete" => self.prepare_delete(input).map(|_| ()),
+            _ => Ok(()),
+        }
+        .map_err(|error| error.to_fcp_error())
+    }
 
     #[allow(clippy::unnecessary_wraps)]
     fn invoke_schedules_list(&self) -> Result<serde_json::Value, CronError> {
@@ -581,10 +650,7 @@ impl CronConnector {
         Ok(json!({ "schedules": schedules }))
     }
 
-    fn invoke_schedules_create(
-        &mut self,
-        input: &serde_json::Value,
-    ) -> Result<serde_json::Value, CronError> {
+    fn prepare_create(&self, input: &serde_json::Value) -> Result<Schedule, CronError> {
         let name = input
             .get("name")
             .and_then(serde_json::Value::as_str)
@@ -606,6 +672,32 @@ impl CronConnector {
                 message: "Missing required field: target_operation".into(),
             })?;
 
+        self.validate_create(expression, name)?;
+
+        let enabled = input
+            .get("enabled")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+
+        let payload = input.get("payload").cloned();
+
+        let schedule_id = format!("sched_{}", Uuid::new_v4());
+        let now = Utc::now().to_rfc3339();
+
+        let schedule = Schedule {
+            id: schedule_id,
+            name: name.into(),
+            expression: expression.into(),
+            target_operation: target_operation.into(),
+            payload,
+            enabled,
+            created_at: now,
+        };
+
+        Ok(schedule)
+    }
+
+    fn validate_create(&self, expression: &str, name: &str) -> Result<(), CronError> {
         // Validate cron expression
         if !validate_cron_expression(expression) {
             return Err(CronError::InvalidExpression {
@@ -623,35 +715,10 @@ impl CronConnector {
             });
         }
 
-        let enabled = input
-            .get("enabled")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(true);
-
-        let payload = input.get("payload").cloned();
-
-        let schedule_id = format!("sched_{}", Uuid::new_v4());
-        let now = Utc::now().to_rfc3339();
-
-        let schedule = Schedule {
-            id: schedule_id.clone(),
-            name: name.into(),
-            expression: expression.into(),
-            target_operation: target_operation.into(),
-            payload,
-            enabled,
-            created_at: now,
-        };
-
-        self.schedules.push(schedule);
-
-        Ok(json!({ "schedule_id": schedule_id }))
+        Ok(())
     }
 
-    fn invoke_schedules_delete(
-        &mut self,
-        input: &serde_json::Value,
-    ) -> Result<serde_json::Value, CronError> {
+    fn prepare_delete(&self, input: &serde_json::Value) -> Result<usize, CronError> {
         let schedule_id = input
             .get("schedule_id")
             .and_then(serde_json::Value::as_str)
@@ -659,23 +726,15 @@ impl CronConnector {
                 message: "Missing required field: schedule_id".into(),
             })?;
 
-        let idx = self
-            .schedules
+        self.schedules
             .iter()
             .position(|s| s.id == schedule_id)
             .ok_or_else(|| CronError::ScheduleNotFound {
                 schedule_id: schedule_id.into(),
-            })?;
-
-        self.schedules.remove(idx);
-
-        Ok(json!({}))
+            })
     }
 
-    fn invoke_trigger(
-        &mut self,
-        input: &serde_json::Value,
-    ) -> Result<serde_json::Value, CronError> {
+    fn prepare_trigger(&self, input: &serde_json::Value) -> Result<Execution, CronError> {
         let schedule_id = input
             .get("schedule_id")
             .and_then(serde_json::Value::as_str)
@@ -694,18 +753,13 @@ impl CronConnector {
         let now = Utc::now().to_rfc3339();
 
         let execution = Execution {
-            id: execution_id.clone(),
+            id: execution_id,
             schedule_id: schedule_id.into(),
             triggered_at: now,
             status: "triggered".into(),
         };
 
-        if self.executions.len() == self.provisioning.state_store.max_executions {
-            self.executions.pop_front();
-        }
-        self.executions.push_back(execution);
-
-        Ok(json!({ "execution_id": execution_id }))
+        Ok(execution)
     }
 
     #[allow(clippy::unnecessary_wraps)]
@@ -732,20 +786,6 @@ impl CronConnector {
 
         Ok(json!({ "executions": executions }))
     }
-
-    // -- Accessors for testing --
-
-    /// Get the number of schedules.
-    #[must_use]
-    pub fn schedule_count(&self) -> usize {
-        self.schedules.len()
-    }
-
-    /// Get the number of executions.
-    #[must_use]
-    pub fn execution_count(&self) -> usize {
-        self.executions.len()
-    }
 }
 
 /// Build a single [`OperationInfo`].
@@ -770,7 +810,11 @@ fn op_info(
         risk_level,
         description: None,
         rate_limit: None,
-        requires_approval: None,
+        requires_approval: Some(match id {
+            "cron.schedules.create" | "cron.trigger" => ApprovalMode::Policy,
+            "cron.schedules.delete" => ApprovalMode::Interactive,
+            _ => ApprovalMode::None,
+        }),
         safety_tier,
         idempotency,
         ai_hints,
@@ -929,57 +973,27 @@ impl FcpConnector for CronConnector {
     }
 
     async fn handshake(&mut self, req: HandshakeRequest) -> FcpResult<HandshakeResponse> {
+        self.invalidate();
         if !self.configured {
-            return Err(FcpError::InvalidRequest {
-                code: 1004,
-                message: "Connector not configured".into(),
+            return Err(FcpError::NotConfigured);
+        }
+        if req.zone != ZoneId::work() {
+            return Err(FcpError::CapabilityDenied {
+                capability: "cron.handshake".into(),
+                reason: "The cron catalog belongs to the manifest work zone".into(),
             });
         }
-
-        self.verifier = Some(CapabilityVerifier::new(
-            req.host_public_key,
-            req.zone.clone(),
-            self.base.instance_id.clone(),
-        ));
-
-        let response = HandshakeResponse {
-            status: "accepted".into(),
-            capabilities_granted: req
-                .capabilities_requested
-                .into_iter()
-                .map(|capability| CapabilityGrant {
-                    capability,
-                    operation: None,
-                })
-                .collect(),
-            session_id: SessionId::new(),
-            manifest_hash: Self::manifest_hash(),
-            nonce: req.nonce,
-            event_caps: Some(EventCaps {
-                streaming: false,
-                replay: false,
-                min_buffer_events: 0,
-                requires_ack: false,
-            }),
-            auth_caps: None,
-            op_catalog_hash: None,
-        };
-
+        let mut authority = StandaloneSession::new(MANIFEST_TOML)?;
+        let response = authority.handshake(req)?;
+        self.base.instance_id = authority.instance_id().clone();
         self.session_id = Some(response.session_id.to_string());
+        self.authority = Some(authority);
         self.base.set_handshaken(true);
         Ok(response)
     }
 
     async fn health(&self) -> HealthSnapshot {
-        let handshaken = self.session_id.is_some();
-
-        if !self.configured {
-            HealthSnapshot::degraded("not configured")
-        } else if !handshaken {
-            HealthSnapshot::degraded("not handshaken")
-        } else {
-            HealthSnapshot::ready()
-        }
+        self.health_snapshot()
     }
 
     async fn self_check(&self) -> FcpResult<SelfCheckReport> {
@@ -1002,12 +1016,7 @@ impl FcpConnector for CronConnector {
     }
 
     async fn shutdown(&mut self, _req: ShutdownRequest) -> FcpResult<()> {
-        info!("Cron connector shutting down (FcpConnector trait)");
-        self.configured = false;
-        self.session_id = None;
-        self.verifier = None;
-        self.base.set_configured(false);
-        self.base.set_handshaken(false);
+        self.handle_shutdown(json!({})).await?;
         Ok(())
     }
 
@@ -1023,50 +1032,41 @@ impl FcpConnector for CronConnector {
 
     async fn invoke(&self, req: InvokeRequest) -> FcpResult<InvokeResponse> {
         self.base.check_ready()?;
-
-        let operation = req.operation.as_ref();
-        let input = req.input.clone();
-
         self.request_count.fetch_add(1, Ordering::Relaxed);
-
-        // SAFETY: invoke takes &self but we need &mut for schedule/execution
-        // mutation. The cron connector is single-threaded (stdio loop), so
-        // interior mutability would be the proper fix. For now, delegate to
-        // the handle_invoke path which has &mut self.
-        let result_value = match operation {
-            "cron.schedules.list" => self.invoke_schedules_list_readonly(),
-            "cron.executions.list" => self.invoke_executions_list_readonly(&input),
-            _ => {
-                return Err(FcpError::InvalidRequest {
-                    code: 1002,
-                    message: format!(
-                        "Operation {operation} requires mutable access; use handle_invoke"
-                    ),
-                });
-            }
-        };
-
-        match result_value {
-            Ok(data) => Ok(InvokeResponse::ok(req.id, data)),
-            Err(e) => {
-                self.error_count.fetch_add(1, Ordering::Relaxed);
-                Err(e.to_fcp_error())
-            }
+        let result = self.invoke_admitted(&req);
+        if result.is_err() {
+            self.error_count.fetch_add(1, Ordering::Relaxed);
         }
+        result
     }
 
     async fn simulate(&self, req: SimulateRequest) -> FcpResult<SimulateResponse> {
-        let operation = req.operation.as_ref();
-        let allowed = operations_info().iter().any(|o| o.id.as_ref() == operation);
-        if allowed {
-            Ok(SimulateResponse::allowed(req.id))
-        } else {
-            Ok(SimulateResponse::denied(
-                req.id,
-                format!("Unknown operation: {operation}"),
-                "unknown_operation",
-            ))
+        if req.r#type != "simulate" || req.id.0.is_empty() {
+            return Err(invalid("Invalid simulation envelope"));
         }
+        let result = (|| {
+            self.base.check_ready()?;
+            contracts()?.validate_input(&req.operation, &req.input)?;
+            let resources = [resource(req.operation.as_str(), &req.input)];
+            let _verified = self
+                .authority
+                .as_ref()
+                .ok_or(FcpError::NotHandshaken)?
+                .authorize(
+                    &req.connector_id,
+                    &req.zone_id,
+                    &req.operation,
+                    req.capability_token,
+                    &resources,
+                )?;
+            self.catalog
+                .lock()
+                .validate_operation(req.operation.as_str(), &req.input)
+        })();
+        Ok(match result {
+            Ok(()) => SimulateResponse::allowed(req.id),
+            Err(error) => SimulateResponse::denied(req.id, error.to_string(), error.error_code()),
+        })
     }
 
     async fn subscribe(&self, _req: SubscribeRequest) -> FcpResult<SubscribeResponse> {
@@ -1085,49 +1085,54 @@ impl FcpConnector for CronConnector {
 }
 
 impl CronConnector {
-    /// Read-only schedule list for trait-based invoke (&self).
-    #[allow(clippy::unnecessary_wraps)]
-    fn invoke_schedules_list_readonly(&self) -> Result<serde_json::Value, CronError> {
-        let schedules: Vec<serde_json::Value> = self
-            .schedules
-            .iter()
-            .map(|s| serde_json::to_value(s).unwrap_or(serde_json::Value::Null))
-            .collect();
-        Ok(json!({ "schedules": schedules }))
-    }
-
-    /// Read-only execution list for trait-based invoke (&self).
-    #[allow(clippy::unnecessary_wraps)]
-    fn invoke_executions_list_readonly(
-        &self,
-        input: &serde_json::Value,
-    ) -> Result<serde_json::Value, CronError> {
-        let schedule_id = input.get("schedule_id").and_then(serde_json::Value::as_str);
-        let limit = input
-            .get("limit")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(DEFAULT_EXECUTION_LIMIT)
-            .min(MAX_EXECUTION_LIMIT);
-
-        let executions: Vec<&Execution> = self
-            .executions
-            .iter()
-            .filter(|ex| schedule_id.is_none() || schedule_id == Some(ex.schedule_id.as_str()))
-            .rev()
-            .take(limit as usize)
-            .collect();
-
-        let values: Vec<serde_json::Value> = executions
-            .iter()
-            .map(|e| serde_json::to_value(e).unwrap_or(serde_json::Value::Null))
-            .collect();
-        Ok(json!({ "executions": values }))
+    fn invoke_admitted(&self, req: &InvokeRequest) -> FcpResult<InvokeResponse> {
+        let operation = req.operation.as_str();
+        contracts()?.validate_input(&req.operation, &req.input)?;
+        let resources = vec![resource(operation, &req.input)];
+        let sequence = req
+            .lease_seq
+            .ok_or_else(|| invalid("Cron singleton invocation requires lease_seq"))?;
+        let mut catalog = self.catalog.lock();
+        if catalog.lease_seq.is_some_and(|current| sequence < current) {
+            return Err(FcpError::CapabilityDenied {
+                capability: "cron.lease".into(),
+                reason: "Stale cron catalog lease sequence".into(),
+            });
+        }
+        let witness = self
+            .authority
+            .as_ref()
+            .ok_or(FcpError::NotHandshaken)?
+            .admit_bounded(req, &resources, 16 * 1024 * 1024)?;
+        catalog.lease_seq = Some(sequence);
+        let (output, edit) = catalog
+            .prepare_result(operation, &req.input)
+            .map_err(|e| e.to_fcp_error())?;
+        let mut response = InvokeResponse::ok(req.id.clone(), output);
+        response.resource_uris = resources;
+        contracts()?.validate_response(&req.operation, &req.id, &response)?;
+        witness.finish_response(&response)?;
+        // Publish only once the complete correlated response fits the grant.
+        edit.apply(&mut catalog);
+        Ok(response)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl CronCatalog {
+        fn apply_operation(
+            &mut self,
+            operation: &str,
+            input: &serde_json::Value,
+        ) -> Result<serde_json::Value, CronError> {
+            let (output, edit) = self.prepare_result(operation, input)?;
+            edit.apply(self);
+            Ok(output)
+        }
+    }
 
     // -- Constructor / Default --
 
@@ -1136,8 +1141,8 @@ mod tests {
         let c = CronConnector::new();
         assert!(!c.configured);
         assert!(c.session_id.is_none());
-        assert!(c.schedules.is_empty());
-        assert!(c.executions.is_empty());
+        assert!(c.catalog.lock().schedules.is_empty());
+        assert!(c.catalog.lock().executions.is_empty());
     }
 
     #[test]
@@ -1151,12 +1156,15 @@ mod tests {
     fn connector_default_provisioning_policy() {
         let c = CronConnector::new();
         assert_eq!(
-            c.provisioning.state_store.backend,
+            c.catalog.lock().provisioning.state_store.backend,
             StateStoreBackend::Memory
         );
-        assert_eq!(c.provisioning.clock.source, ClockSource::SystemUtc);
-        assert_eq!(c.provisioning.clock.timezone, "UTC");
-        assert!(!c.provisioning.state_store.persist_to_disk);
+        assert_eq!(
+            c.catalog.lock().provisioning.clock.source,
+            ClockSource::SystemUtc
+        );
+        assert_eq!(c.catalog.lock().provisioning.clock.timezone, "UTC");
+        assert!(!c.catalog.lock().provisioning.state_store.persist_to_disk);
     }
 
     #[test]
@@ -1400,11 +1408,16 @@ mod tests {
         let mut c = CronConnector::new();
         c.configured = true;
         let result = c
-            .invoke_schedules_create(&json!({
-                "name": "hourly-sync",
-                "expression": "0 * * * *",
-                "target_operation": "slack.channels.list"
-            }))
+            .catalog
+            .lock()
+            .apply_operation(
+                "cron.schedules.create",
+                &json!({
+                    "name": "hourly-sync",
+                    "expression": "0 * * * *",
+                    "target_operation": "slack.channels.list"
+                }),
+            )
             .unwrap();
         assert!(
             result["schedule_id"]
@@ -1412,10 +1425,10 @@ mod tests {
                 .unwrap()
                 .starts_with("sched_")
         );
-        assert_eq!(c.schedules.len(), 1);
-        assert_eq!(c.schedules[0].name, "hourly-sync");
-        assert_eq!(c.schedules[0].expression, "0 * * * *");
-        assert!(c.schedules[0].enabled);
+        assert_eq!(c.catalog.lock().schedules.len(), 1);
+        assert_eq!(c.catalog.lock().schedules[0].name, "hourly-sync");
+        assert_eq!(c.catalog.lock().schedules[0].expression, "0 * * * *");
+        assert!(c.catalog.lock().schedules[0].enabled);
     }
 
     #[test]
@@ -1423,29 +1436,42 @@ mod tests {
         let mut c = CronConnector::new();
         c.configured = true;
         let result = c
-            .invoke_schedules_create(&json!({
-                "name": "test",
-                "expression": "*/5 * * * *",
-                "target_operation": "op.test",
-                "payload": {"channel": "general"}
-            }))
+            .catalog
+            .lock()
+            .apply_operation(
+                "cron.schedules.create",
+                &json!({
+                    "name": "test",
+                    "expression": "*/5 * * * *",
+                    "target_operation": "op.test",
+                    "payload": {"channel": "general"}
+                }),
+            )
             .unwrap();
         assert!(result["schedule_id"].as_str().is_some());
-        assert_eq!(c.schedules[0].payload, Some(json!({"channel": "general"})));
+        assert_eq!(
+            c.catalog.lock().schedules[0].payload,
+            Some(json!({"channel": "general"}))
+        );
     }
 
     #[test]
     fn create_schedule_disabled() {
         let mut c = CronConnector::new();
         c.configured = true;
-        c.invoke_schedules_create(&json!({
-            "name": "disabled-job",
-            "expression": "0 0 * * *",
-            "target_operation": "op.test",
-            "enabled": false
-        }))
-        .unwrap();
-        assert!(!c.schedules[0].enabled);
+        c.catalog
+            .lock()
+            .apply_operation(
+                "cron.schedules.create",
+                &json!({
+                    "name": "disabled-job",
+                    "expression": "0 0 * * *",
+                    "target_operation": "op.test",
+                    "enabled": false
+                }),
+            )
+            .unwrap();
+        assert!(!c.catalog.lock().schedules[0].enabled);
     }
 
     #[test]
@@ -1453,11 +1479,16 @@ mod tests {
         let mut c = CronConnector::new();
         c.configured = true;
         let err = c
-            .invoke_schedules_create(&json!({
-                "name": "bad",
-                "expression": "not a cron expr",
-                "target_operation": "op.test"
-            }))
+            .catalog
+            .lock()
+            .apply_operation(
+                "cron.schedules.create",
+                &json!({
+                    "name": "bad",
+                    "expression": "not a cron expr",
+                    "target_operation": "op.test"
+                }),
+            )
             .unwrap_err();
         assert!(matches!(err, CronError::InvalidExpression { .. }));
     }
@@ -1467,11 +1498,16 @@ mod tests {
         let mut c = CronConnector::new();
         c.configured = true;
         let err = c
-            .invoke_schedules_create(&json!({
-                "name": "bad",
-                "expression": "* *",
-                "target_operation": "op.test"
-            }))
+            .catalog
+            .lock()
+            .apply_operation(
+                "cron.schedules.create",
+                &json!({
+                    "name": "bad",
+                    "expression": "* *",
+                    "target_operation": "op.test"
+                }),
+            )
             .unwrap_err();
         assert!(matches!(err, CronError::InvalidExpression { .. }));
     }
@@ -1480,18 +1516,28 @@ mod tests {
     fn create_schedule_duplicate_name() {
         let mut c = CronConnector::new();
         c.configured = true;
-        c.invoke_schedules_create(&json!({
-            "name": "my-job",
-            "expression": "0 * * * *",
-            "target_operation": "op.a"
-        }))
-        .unwrap();
+        c.catalog
+            .lock()
+            .apply_operation(
+                "cron.schedules.create",
+                &json!({
+                    "name": "my-job",
+                    "expression": "0 * * * *",
+                    "target_operation": "op.a"
+                }),
+            )
+            .unwrap();
         let err = c
-            .invoke_schedules_create(&json!({
-                "name": "my-job",
-                "expression": "0 0 * * *",
-                "target_operation": "op.b"
-            }))
+            .catalog
+            .lock()
+            .apply_operation(
+                "cron.schedules.create",
+                &json!({
+                    "name": "my-job",
+                    "expression": "0 0 * * *",
+                    "target_operation": "op.b"
+                }),
+            )
             .unwrap_err();
         assert!(matches!(err, CronError::DuplicateName { .. }));
     }
@@ -1501,10 +1547,15 @@ mod tests {
         let mut c = CronConnector::new();
         c.configured = true;
         let err = c
-            .invoke_schedules_create(&json!({
-                "expression": "0 * * * *",
-                "target_operation": "op.test"
-            }))
+            .catalog
+            .lock()
+            .apply_operation(
+                "cron.schedules.create",
+                &json!({
+                    "expression": "0 * * * *",
+                    "target_operation": "op.test"
+                }),
+            )
             .unwrap_err();
         assert!(matches!(err, CronError::Internal { .. }));
     }
@@ -1514,10 +1565,15 @@ mod tests {
         let mut c = CronConnector::new();
         c.configured = true;
         let err = c
-            .invoke_schedules_create(&json!({
-                "name": "test",
-                "target_operation": "op.test"
-            }))
+            .catalog
+            .lock()
+            .apply_operation(
+                "cron.schedules.create",
+                &json!({
+                    "name": "test",
+                    "target_operation": "op.test"
+                }),
+            )
             .unwrap_err();
         assert!(matches!(err, CronError::Internal { .. }));
     }
@@ -1527,10 +1583,15 @@ mod tests {
         let mut c = CronConnector::new();
         c.configured = true;
         let err = c
-            .invoke_schedules_create(&json!({
-                "name": "test",
-                "expression": "0 * * * *"
-            }))
+            .catalog
+            .lock()
+            .apply_operation(
+                "cron.schedules.create",
+                &json!({
+                    "name": "test",
+                    "expression": "0 * * * *"
+                }),
+            )
             .unwrap_err();
         assert!(matches!(err, CronError::Internal { .. }));
     }
@@ -1538,7 +1599,7 @@ mod tests {
     #[test]
     fn list_schedules_empty() {
         let c = CronConnector::new();
-        let result = c.invoke_schedules_list().unwrap();
+        let result = c.catalog.lock().invoke_schedules_list().unwrap();
         assert_eq!(result["schedules"].as_array().unwrap().len(), 0);
     }
 
@@ -1553,32 +1614,62 @@ mod tests {
                 "name": name, "expression": "* * * * *", "target_operation": "test.run",
             })
         };
-        let first = c.invoke_schedules_create(&create("first")).unwrap();
-        let second = c.invoke_schedules_create(&create("second")).unwrap();
+        let first = c
+            .catalog
+            .lock()
+            .apply_operation("cron.schedules.create", &create("first"))
+            .unwrap();
+        let second = c
+            .catalog
+            .lock()
+            .apply_operation("cron.schedules.create", &create("second"))
+            .unwrap();
         assert!(matches!(
-            c.invoke_schedules_create(&create("third"))
+            c.catalog
+                .lock()
+                .apply_operation("cron.schedules.create", &create("third"))
                 .unwrap_err()
                 .to_fcp_error(),
             FcpError::ResourceExhausted { .. }
         ));
-        c.invoke_trigger(&first).unwrap();
-        let older = c.invoke_trigger(&second).unwrap();
-        let latest = c.invoke_trigger(&first).unwrap();
-        assert_eq!(c.executions.len(), 2);
-        assert_eq!(json!(c.executions[0].id), older["execution_id"]);
+        c.catalog
+            .lock()
+            .apply_operation("cron.trigger", &first)
+            .unwrap();
+        let older = c
+            .catalog
+            .lock()
+            .apply_operation("cron.trigger", &second)
+            .unwrap();
+        let latest = c
+            .catalog
+            .lock()
+            .apply_operation("cron.trigger", &first)
+            .unwrap();
+        assert_eq!(c.catalog.lock().executions.len(), 2);
+        assert_eq!(
+            json!(c.catalog.lock().executions[0].id),
+            older["execution_id"]
+        );
         assert!(
             c.handle_configure(json!({"state_store": {"max_schedules": 1, "max_executions": 1}}))
                 .await
                 .is_err()
         );
-        assert_eq!(c.executions.len(), 2);
-        assert_eq!(c.provisioning.state_store.max_executions, 2);
-        c.invoke_schedules_delete(&first).unwrap();
-        c.invoke_schedules_create(&create("third")).unwrap();
+        assert_eq!(c.catalog.lock().executions.len(), 2);
+        assert_eq!(c.catalog.lock().provisioning.state_store.max_executions, 2);
+        c.catalog
+            .lock()
+            .apply_operation("cron.schedules.delete", &first)
+            .unwrap();
+        c.catalog
+            .lock()
+            .apply_operation("cron.schedules.create", &create("third"))
+            .unwrap();
         c.handle_configure(json!({"state_store": {"max_schedules": 2, "max_executions": 1}}))
             .await
             .unwrap();
-        let history = c.invoke_executions_list(&json!({})).unwrap();
+        let history = c.catalog.lock().invoke_executions_list(&json!({})).unwrap();
         assert_eq!(history["executions"].as_array().unwrap().len(), 1);
         assert_eq!(history["executions"][0]["id"], latest["execution_id"]);
     }
@@ -1587,19 +1678,29 @@ mod tests {
     fn list_schedules_after_create() {
         let mut c = CronConnector::new();
         c.configured = true;
-        c.invoke_schedules_create(&json!({
-            "name": "a",
-            "expression": "0 * * * *",
-            "target_operation": "op.a"
-        }))
-        .unwrap();
-        c.invoke_schedules_create(&json!({
-            "name": "b",
-            "expression": "0 0 * * *",
-            "target_operation": "op.b"
-        }))
-        .unwrap();
-        let result = c.invoke_schedules_list().unwrap();
+        c.catalog
+            .lock()
+            .apply_operation(
+                "cron.schedules.create",
+                &json!({
+                    "name": "a",
+                    "expression": "0 * * * *",
+                    "target_operation": "op.a"
+                }),
+            )
+            .unwrap();
+        c.catalog
+            .lock()
+            .apply_operation(
+                "cron.schedules.create",
+                &json!({
+                    "name": "b",
+                    "expression": "0 0 * * *",
+                    "target_operation": "op.b"
+                }),
+            )
+            .unwrap();
+        let result = c.catalog.lock().invoke_schedules_list().unwrap();
         assert_eq!(result["schedules"].as_array().unwrap().len(), 2);
     }
 
@@ -1608,25 +1709,37 @@ mod tests {
         let mut c = CronConnector::new();
         c.configured = true;
         let created = c
-            .invoke_schedules_create(&json!({
-                "name": "to-delete",
-                "expression": "0 * * * *",
-                "target_operation": "op.test"
-            }))
+            .catalog
+            .lock()
+            .apply_operation(
+                "cron.schedules.create",
+                &json!({
+                    "name": "to-delete",
+                    "expression": "0 * * * *",
+                    "target_operation": "op.test"
+                }),
+            )
             .unwrap();
         let sched_id = created["schedule_id"].as_str().unwrap();
-        assert_eq!(c.schedules.len(), 1);
+        assert_eq!(c.catalog.lock().schedules.len(), 1);
 
-        c.invoke_schedules_delete(&json!({ "schedule_id": sched_id }))
+        c.catalog
+            .lock()
+            .apply_operation("cron.schedules.delete", &json!({ "schedule_id": sched_id }))
             .unwrap();
-        assert!(c.schedules.is_empty());
+        assert!(c.catalog.lock().schedules.is_empty());
     }
 
     #[test]
     fn delete_schedule_not_found() {
         let mut c = CronConnector::new();
         let err = c
-            .invoke_schedules_delete(&json!({ "schedule_id": "nonexistent" }))
+            .catalog
+            .lock()
+            .apply_operation(
+                "cron.schedules.delete",
+                &json!({ "schedule_id": "nonexistent" }),
+            )
             .unwrap_err();
         assert!(matches!(err, CronError::ScheduleNotFound { .. }));
     }
@@ -1634,7 +1747,11 @@ mod tests {
     #[test]
     fn delete_schedule_missing_id() {
         let mut c = CronConnector::new();
-        let err = c.invoke_schedules_delete(&json!({})).unwrap_err();
+        let err = c
+            .catalog
+            .lock()
+            .apply_operation("cron.schedules.delete", &json!({}))
+            .unwrap_err();
         assert!(matches!(err, CronError::Internal { .. }));
     }
 
@@ -1643,16 +1760,23 @@ mod tests {
         let mut c = CronConnector::new();
         c.configured = true;
         let created = c
-            .invoke_schedules_create(&json!({
-                "name": "trigger-me",
-                "expression": "0 * * * *",
-                "target_operation": "op.test"
-            }))
+            .catalog
+            .lock()
+            .apply_operation(
+                "cron.schedules.create",
+                &json!({
+                    "name": "trigger-me",
+                    "expression": "0 * * * *",
+                    "target_operation": "op.test"
+                }),
+            )
             .unwrap();
         let sched_id = created["schedule_id"].as_str().unwrap();
 
         let result = c
-            .invoke_trigger(&json!({ "schedule_id": sched_id }))
+            .catalog
+            .lock()
+            .apply_operation("cron.trigger", &json!({ "schedule_id": sched_id }))
             .unwrap();
         assert!(
             result["execution_id"]
@@ -1660,16 +1784,21 @@ mod tests {
                 .unwrap()
                 .starts_with("exec_")
         );
-        assert_eq!(c.executions.len(), 1);
-        assert_eq!(c.executions[0].schedule_id, sched_id);
-        assert_eq!(c.executions[0].status, "triggered");
+        assert_eq!(c.catalog.lock().executions.len(), 1);
+        assert_eq!(c.catalog.lock().executions[0].schedule_id, sched_id);
+        assert_eq!(c.catalog.lock().executions[0].status, "triggered");
     }
 
     #[test]
     fn trigger_nonexistent_schedule() {
         let mut c = CronConnector::new();
         let err = c
-            .invoke_trigger(&json!({ "schedule_id": "sched_nonexistent" }))
+            .catalog
+            .lock()
+            .apply_operation(
+                "cron.trigger",
+                &json!({ "schedule_id": "sched_nonexistent" }),
+            )
             .unwrap_err();
         assert!(matches!(err, CronError::ScheduleNotFound { .. }));
     }
@@ -1677,14 +1806,18 @@ mod tests {
     #[test]
     fn trigger_missing_schedule_id() {
         let mut c = CronConnector::new();
-        let err = c.invoke_trigger(&json!({})).unwrap_err();
+        let err = c
+            .catalog
+            .lock()
+            .apply_operation("cron.trigger", &json!({}))
+            .unwrap_err();
         assert!(matches!(err, CronError::Internal { .. }));
     }
 
     #[test]
     fn executions_list_empty() {
         let c = CronConnector::new();
-        let result = c.invoke_executions_list(&json!({})).unwrap();
+        let result = c.catalog.lock().invoke_executions_list(&json!({})).unwrap();
         assert_eq!(result["executions"].as_array().unwrap().len(), 0);
     }
 
@@ -1693,20 +1826,29 @@ mod tests {
         let mut c = CronConnector::new();
         c.configured = true;
         let created = c
-            .invoke_schedules_create(&json!({
-                "name": "test",
-                "expression": "0 * * * *",
-                "target_operation": "op.test"
-            }))
+            .catalog
+            .lock()
+            .apply_operation(
+                "cron.schedules.create",
+                &json!({
+                    "name": "test",
+                    "expression": "0 * * * *",
+                    "target_operation": "op.test"
+                }),
+            )
             .unwrap();
         let sched_id = created["schedule_id"].as_str().unwrap();
 
-        c.invoke_trigger(&json!({ "schedule_id": sched_id }))
+        c.catalog
+            .lock()
+            .apply_operation("cron.trigger", &json!({ "schedule_id": sched_id }))
             .unwrap();
-        c.invoke_trigger(&json!({ "schedule_id": sched_id }))
+        c.catalog
+            .lock()
+            .apply_operation("cron.trigger", &json!({ "schedule_id": sched_id }))
             .unwrap();
 
-        let result = c.invoke_executions_list(&json!({})).unwrap();
+        let result = c.catalog.lock().invoke_executions_list(&json!({})).unwrap();
         assert_eq!(result["executions"].as_array().unwrap().len(), 2);
     }
 
@@ -1716,33 +1858,56 @@ mod tests {
         c.configured = true;
 
         let s1 = c
-            .invoke_schedules_create(&json!({
-                "name": "a",
-                "expression": "0 * * * *",
-                "target_operation": "op.a"
-            }))
+            .catalog
+            .lock()
+            .apply_operation(
+                "cron.schedules.create",
+                &json!({
+                    "name": "a",
+                    "expression": "0 * * * *",
+                    "target_operation": "op.a"
+                }),
+            )
             .unwrap();
         let s2 = c
-            .invoke_schedules_create(&json!({
-                "name": "b",
-                "expression": "0 0 * * *",
-                "target_operation": "op.b"
-            }))
+            .catalog
+            .lock()
+            .apply_operation(
+                "cron.schedules.create",
+                &json!({
+                    "name": "b",
+                    "expression": "0 0 * * *",
+                    "target_operation": "op.b"
+                }),
+            )
             .unwrap();
 
         let sid1 = s1["schedule_id"].as_str().unwrap();
         let sid2 = s2["schedule_id"].as_str().unwrap();
 
-        c.invoke_trigger(&json!({ "schedule_id": sid1 })).unwrap();
-        c.invoke_trigger(&json!({ "schedule_id": sid1 })).unwrap();
-        c.invoke_trigger(&json!({ "schedule_id": sid2 })).unwrap();
+        c.catalog
+            .lock()
+            .apply_operation("cron.trigger", &json!({ "schedule_id": sid1 }))
+            .unwrap();
+        c.catalog
+            .lock()
+            .apply_operation("cron.trigger", &json!({ "schedule_id": sid1 }))
+            .unwrap();
+        c.catalog
+            .lock()
+            .apply_operation("cron.trigger", &json!({ "schedule_id": sid2 }))
+            .unwrap();
 
         let filtered = c
+            .catalog
+            .lock()
             .invoke_executions_list(&json!({ "schedule_id": sid1 }))
             .unwrap();
         assert_eq!(filtered["executions"].as_array().unwrap().len(), 2);
 
         let filtered2 = c
+            .catalog
+            .lock()
             .invoke_executions_list(&json!({ "schedule_id": sid2 }))
             .unwrap();
         assert_eq!(filtered2["executions"].as_array().unwrap().len(), 1);
@@ -1753,20 +1918,31 @@ mod tests {
         let mut c = CronConnector::new();
         c.configured = true;
         let created = c
-            .invoke_schedules_create(&json!({
-                "name": "test",
-                "expression": "0 * * * *",
-                "target_operation": "op.test"
-            }))
+            .catalog
+            .lock()
+            .apply_operation(
+                "cron.schedules.create",
+                &json!({
+                    "name": "test",
+                    "expression": "0 * * * *",
+                    "target_operation": "op.test"
+                }),
+            )
             .unwrap();
         let sched_id = created["schedule_id"].as_str().unwrap();
 
         for _ in 0..10 {
-            c.invoke_trigger(&json!({ "schedule_id": sched_id }))
+            c.catalog
+                .lock()
+                .apply_operation("cron.trigger", &json!({ "schedule_id": sched_id }))
                 .unwrap();
         }
 
-        let result = c.invoke_executions_list(&json!({ "limit": 3 })).unwrap();
+        let result = c
+            .catalog
+            .lock()
+            .invoke_executions_list(&json!({ "limit": 3 }))
+            .unwrap();
         assert_eq!(result["executions"].as_array().unwrap().len(), 3);
     }
 
@@ -1775,21 +1951,32 @@ mod tests {
         let mut c = CronConnector::new();
         c.configured = true;
         let created = c
-            .invoke_schedules_create(&json!({
-                "name": "test",
-                "expression": "0 * * * *",
-                "target_operation": "op.test"
-            }))
+            .catalog
+            .lock()
+            .apply_operation(
+                "cron.schedules.create",
+                &json!({
+                    "name": "test",
+                    "expression": "0 * * * *",
+                    "target_operation": "op.test"
+                }),
+            )
             .unwrap();
         let sched_id = created["schedule_id"].as_str().unwrap();
 
         // Create 5 executions and request limit 200 (should be capped to 100)
         for _ in 0..5 {
-            c.invoke_trigger(&json!({ "schedule_id": sched_id }))
+            c.catalog
+                .lock()
+                .apply_operation("cron.trigger", &json!({ "schedule_id": sched_id }))
                 .unwrap();
         }
 
-        let result = c.invoke_executions_list(&json!({ "limit": 200 })).unwrap();
+        let result = c
+            .catalog
+            .lock()
+            .invoke_executions_list(&json!({ "limit": 200 }))
+            .unwrap();
         // Only 5 exist, so 5 returned (limit capped at 100 but only 5 available)
         assert_eq!(result["executions"].as_array().unwrap().len(), 5);
     }
@@ -1799,21 +1986,28 @@ mod tests {
         let mut c = CronConnector::new();
         c.configured = true;
         let created = c
-            .invoke_schedules_create(&json!({
-                "name": "test",
-                "expression": "0 * * * *",
-                "target_operation": "op.test"
-            }))
+            .catalog
+            .lock()
+            .apply_operation(
+                "cron.schedules.create",
+                &json!({
+                    "name": "test",
+                    "expression": "0 * * * *",
+                    "target_operation": "op.test"
+                }),
+            )
             .unwrap();
         let sched_id = created["schedule_id"].as_str().unwrap();
 
         // Create 3 executions, no limit specified (defaults to 50)
         for _ in 0..3 {
-            c.invoke_trigger(&json!({ "schedule_id": sched_id }))
+            c.catalog
+                .lock()
+                .apply_operation("cron.trigger", &json!({ "schedule_id": sched_id }))
                 .unwrap();
         }
 
-        let result = c.invoke_executions_list(&json!({})).unwrap();
+        let result = c.catalog.lock().invoke_executions_list(&json!({})).unwrap();
         assert_eq!(result["executions"].as_array().unwrap().len(), 3);
     }
 
@@ -1822,20 +2016,29 @@ mod tests {
         let mut c = CronConnector::new();
         c.configured = true;
         let created = c
-            .invoke_schedules_create(&json!({
-                "name": "test",
-                "expression": "0 * * * *",
-                "target_operation": "op.test"
-            }))
+            .catalog
+            .lock()
+            .apply_operation(
+                "cron.schedules.create",
+                &json!({
+                    "name": "test",
+                    "expression": "0 * * * *",
+                    "target_operation": "op.test"
+                }),
+            )
             .unwrap();
         let sched_id = created["schedule_id"].as_str().unwrap();
 
-        c.invoke_trigger(&json!({ "schedule_id": sched_id }))
+        c.catalog
+            .lock()
+            .apply_operation("cron.trigger", &json!({ "schedule_id": sched_id }))
             .unwrap();
-        c.invoke_trigger(&json!({ "schedule_id": sched_id }))
+        c.catalog
+            .lock()
+            .apply_operation("cron.trigger", &json!({ "schedule_id": sched_id }))
             .unwrap();
 
-        let result = c.invoke_executions_list(&json!({})).unwrap();
+        let result = c.catalog.lock().invoke_executions_list(&json!({})).unwrap();
         let execs = result["executions"].as_array().unwrap();
         // Most recent first (second trigger should be first in the list)
         let id0 = execs[0]["id"].as_str().unwrap();
@@ -1850,12 +2053,17 @@ mod tests {
         let mut c = CronConnector::new();
         c.configured = true;
         assert_eq!(c.schedule_count(), 0);
-        c.invoke_schedules_create(&json!({
-            "name": "a",
-            "expression": "0 * * * *",
-            "target_operation": "op.a"
-        }))
-        .unwrap();
+        c.catalog
+            .lock()
+            .apply_operation(
+                "cron.schedules.create",
+                &json!({
+                    "name": "a",
+                    "expression": "0 * * * *",
+                    "target_operation": "op.a"
+                }),
+            )
+            .unwrap();
         assert_eq!(c.schedule_count(), 1);
     }
 
@@ -1864,15 +2072,22 @@ mod tests {
         let mut c = CronConnector::new();
         c.configured = true;
         let created = c
-            .invoke_schedules_create(&json!({
-                "name": "a",
-                "expression": "0 * * * *",
-                "target_operation": "op.a"
-            }))
+            .catalog
+            .lock()
+            .apply_operation(
+                "cron.schedules.create",
+                &json!({
+                    "name": "a",
+                    "expression": "0 * * * *",
+                    "target_operation": "op.a"
+                }),
+            )
             .unwrap();
         assert_eq!(c.execution_count(), 0);
         let sched_id = created["schedule_id"].as_str().unwrap();
-        c.invoke_trigger(&json!({ "schedule_id": sched_id }))
+        c.catalog
+            .lock()
+            .apply_operation("cron.trigger", &json!({ "schedule_id": sched_id }))
             .unwrap();
         assert_eq!(c.execution_count(), 1);
     }
@@ -1884,25 +2099,37 @@ mod tests {
         let mut c = CronConnector::new();
         c.configured = true;
         let s1 = c
-            .invoke_schedules_create(&json!({
-                "name": "a",
-                "expression": "0 * * * *",
-                "target_operation": "op.a"
-            }))
+            .catalog
+            .lock()
+            .apply_operation(
+                "cron.schedules.create",
+                &json!({
+                    "name": "a",
+                    "expression": "0 * * * *",
+                    "target_operation": "op.a"
+                }),
+            )
             .unwrap();
-        c.invoke_schedules_create(&json!({
-            "name": "b",
-            "expression": "0 0 * * *",
-            "target_operation": "op.b"
-        }))
-        .unwrap();
-        assert_eq!(c.schedules.len(), 2);
+        c.catalog
+            .lock()
+            .apply_operation(
+                "cron.schedules.create",
+                &json!({
+                    "name": "b",
+                    "expression": "0 0 * * *",
+                    "target_operation": "op.b"
+                }),
+            )
+            .unwrap();
+        assert_eq!(c.catalog.lock().schedules.len(), 2);
 
         let sid1 = s1["schedule_id"].as_str().unwrap();
-        c.invoke_schedules_delete(&json!({ "schedule_id": sid1 }))
+        c.catalog
+            .lock()
+            .apply_operation("cron.schedules.delete", &json!({ "schedule_id": sid1 }))
             .unwrap();
-        assert_eq!(c.schedules.len(), 1);
-        assert_eq!(c.schedules[0].name, "b");
+        assert_eq!(c.catalog.lock().schedules.len(), 1);
+        assert_eq!(c.catalog.lock().schedules[0].name, "b");
     }
 
     #[test]
@@ -1910,56 +2137,78 @@ mod tests {
         let mut c = CronConnector::new();
         c.configured = true;
         let s1 = c
-            .invoke_schedules_create(&json!({
-                "name": "recycled",
-                "expression": "0 * * * *",
-                "target_operation": "op.a"
-            }))
+            .catalog
+            .lock()
+            .apply_operation(
+                "cron.schedules.create",
+                &json!({
+                    "name": "recycled",
+                    "expression": "0 * * * *",
+                    "target_operation": "op.a"
+                }),
+            )
             .unwrap();
         let sid1 = s1["schedule_id"].as_str().unwrap();
-        c.invoke_schedules_delete(&json!({ "schedule_id": sid1 }))
+        c.catalog
+            .lock()
+            .apply_operation("cron.schedules.delete", &json!({ "schedule_id": sid1 }))
             .unwrap();
 
         // Should succeed since the name is no longer taken
         let s2 = c
-            .invoke_schedules_create(&json!({
-                "name": "recycled",
-                "expression": "0 0 * * *",
-                "target_operation": "op.b"
-            }))
+            .catalog
+            .lock()
+            .apply_operation(
+                "cron.schedules.create",
+                &json!({
+                    "name": "recycled",
+                    "expression": "0 0 * * *",
+                    "target_operation": "op.b"
+                }),
+            )
             .unwrap();
         assert!(s2["schedule_id"].as_str().is_some());
-        assert_eq!(c.schedules.len(), 1);
+        assert_eq!(c.catalog.lock().schedules.len(), 1);
     }
 
     #[test]
     fn create_schedule_with_null_payload() {
         let mut c = CronConnector::new();
         c.configured = true;
-        c.invoke_schedules_create(&json!({
-            "name": "null-payload",
-            "expression": "0 * * * *",
-            "target_operation": "op.test",
-            "payload": null
-        }))
-        .unwrap();
+        c.catalog
+            .lock()
+            .apply_operation(
+                "cron.schedules.create",
+                &json!({
+                    "name": "null-payload",
+                    "expression": "0 * * * *",
+                    "target_operation": "op.test",
+                    "payload": null
+                }),
+            )
+            .unwrap();
         // null payload is stored as Some(Value::Null)
-        assert!(c.schedules[0].payload.is_some());
+        assert!(c.catalog.lock().schedules[0].payload.is_some());
     }
 
     #[test]
     fn create_schedule_has_created_at() {
         let mut c = CronConnector::new();
         c.configured = true;
-        c.invoke_schedules_create(&json!({
-            "name": "timestamped",
-            "expression": "0 * * * *",
-            "target_operation": "op.test"
-        }))
-        .unwrap();
-        assert!(!c.schedules[0].created_at.is_empty());
+        c.catalog
+            .lock()
+            .apply_operation(
+                "cron.schedules.create",
+                &json!({
+                    "name": "timestamped",
+                    "expression": "0 * * * *",
+                    "target_operation": "op.test"
+                }),
+            )
+            .unwrap();
+        assert!(!c.catalog.lock().schedules[0].created_at.is_empty());
         // Should be a valid ISO 8601 timestamp
-        assert!(c.schedules[0].created_at.contains('T'));
+        assert!(c.catalog.lock().schedules[0].created_at.contains('T'));
     }
 
     #[test]
@@ -1967,19 +2216,26 @@ mod tests {
         let mut c = CronConnector::new();
         c.configured = true;
         let created = c
-            .invoke_schedules_create(&json!({
-                "name": "test",
-                "expression": "0 * * * *",
-                "target_operation": "op.test"
-            }))
+            .catalog
+            .lock()
+            .apply_operation(
+                "cron.schedules.create",
+                &json!({
+                    "name": "test",
+                    "expression": "0 * * * *",
+                    "target_operation": "op.test"
+                }),
+            )
             .unwrap();
         let sched_id = created["schedule_id"].as_str().unwrap();
 
-        c.invoke_trigger(&json!({ "schedule_id": sched_id }))
+        c.catalog
+            .lock()
+            .apply_operation("cron.trigger", &json!({ "schedule_id": sched_id }))
             .unwrap();
 
-        assert!(!c.executions[0].triggered_at.is_empty());
-        assert!(c.executions[0].triggered_at.contains('T'));
+        assert!(!c.catalog.lock().executions[0].triggered_at.is_empty());
+        assert!(c.catalog.lock().executions[0].triggered_at.contains('T'));
     }
 
     // -- DoctorStatus serde --
@@ -2127,11 +2383,14 @@ mod tests {
         let mut c = CronConnector::new();
         c.configured = true;
         // An empty target_operation is accepted (validation not enforced on content)
-        let result = c.invoke_schedules_create(&json!({
-            "name": "empty-target",
-            "expression": "0 * * * *",
-            "target_operation": ""
-        }));
+        let result = c.catalog.lock().apply_operation(
+            "cron.schedules.create",
+            &json!({
+                "name": "empty-target",
+                "expression": "0 * * * *",
+                "target_operation": ""
+            }),
+        );
         assert!(result.is_ok());
     }
 
@@ -2140,16 +2399,23 @@ mod tests {
         let mut c = CronConnector::new();
         c.configured = true;
         let s = c
-            .invoke_schedules_create(&json!({
-                "name": "temp",
-                "expression": "0 * * * *",
-                "target_operation": "op.test"
-            }))
+            .catalog
+            .lock()
+            .apply_operation(
+                "cron.schedules.create",
+                &json!({
+                    "name": "temp",
+                    "expression": "0 * * * *",
+                    "target_operation": "op.test"
+                }),
+            )
             .unwrap();
         let sid = s["schedule_id"].as_str().unwrap();
-        c.invoke_schedules_delete(&json!({ "schedule_id": sid }))
+        c.catalog
+            .lock()
+            .apply_operation("cron.schedules.delete", &json!({ "schedule_id": sid }))
             .unwrap();
-        let list = c.invoke_schedules_list().unwrap();
+        let list = c.catalog.lock().invoke_schedules_list().unwrap();
         assert_eq!(list["schedules"].as_array().unwrap().len(), 0);
     }
 
@@ -2157,6 +2423,8 @@ mod tests {
     fn executions_list_filter_nonexistent_schedule() {
         let c = CronConnector::new();
         let result = c
+            .catalog
+            .lock()
             .invoke_executions_list(&json!({ "schedule_id": "sched_ghost" }))
             .unwrap();
         assert_eq!(result["executions"].as_array().unwrap().len(), 0);
