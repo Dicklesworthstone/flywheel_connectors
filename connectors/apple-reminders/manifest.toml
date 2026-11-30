@@ -78,6 +78,10 @@ type = "object"
 [provides.operations."apple_reminders.health".output_schema.properties.status]
 type = "string"
 
+[provides.operations."apple_reminders.health".output_schema.properties.automation_access]
+type = "string"
+description = "Lightweight health leaves automation access unchecked. Run self_check to verify access."
+
 [provides.operations."apple_reminders.health".output_schema.properties.platform]
 type = "string"
 

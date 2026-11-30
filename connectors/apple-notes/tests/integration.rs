@@ -43,10 +43,10 @@ async fn lifecycle_health_simulate_shutdown_and_jsonl_logging() {
     let (mut connector, signing_key) = configure_and_handshake(&instance_id).await;
 
     assert_eq!(connector.id().as_str(), CONNECTOR_ID);
-    assert!(matches!(
-        connector.health().await.status,
-        HealthState::Ready
-    ));
+    assert_eq!(
+        matches!(connector.health().await.status, HealthState::Ready),
+        cfg!(target_os = "macos")
+    );
     let doctor = serde_json::to_value(connector.doctor()).expect("doctor should serialize");
     assert!(
         doctor["checks"]
@@ -75,7 +75,8 @@ async fn lifecycle_health_simulate_shutdown_and_jsonl_logging() {
         .expect("health invoke should succeed without touching Notes.app")
         .result
         .expect("health invoke should include output");
-    assert_eq!(output["status"], "ok");
+    assert_eq!(output["status"], if cfg!(target_os = "macos") { "ok" } else { "unsupported_platform" });
+    assert_eq!(output["automation_access"], "unchecked");
     assert_eq!(output["platform"], std::env::consts::OS);
     assert!(
         output["manifest_hash"]
@@ -100,6 +101,18 @@ async fn lifecycle_health_simulate_shutdown_and_jsonl_logging() {
         .await
         .expect("health simulation should be policy-evaluable");
     assert!(simulation.would_succeed);
+    let list_op = "apple_notes.list_notes";
+    let mut available = SimulateRequest::new(
+        connector.id().clone(),
+        OperationId::from_static(list_op),
+        ZoneId::private(),
+        json!({}),
+        valid_token(&signing_key, &instance_id, list_op, CAP_READ, &ZoneId::private()),
+    );
+    available.check_availability = true;
+    let checked = connector.simulate(available).await.expect("simulate availability");
+    assert_eq!(checked.would_succeed, cfg!(target_os = "macos"));
+
 
     connector
         .shutdown(ShutdownRequest {

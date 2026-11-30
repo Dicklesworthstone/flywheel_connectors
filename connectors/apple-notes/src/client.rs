@@ -286,6 +286,19 @@ impl AppleNotesClient {
         Ok(json!({ "folders": folders, "notes": Self::note_summaries(notes) }))
     }
 
+    /// Read collection metadata to verify that this process can send Apple events.
+    pub(crate) fn check_automation_access(&self) -> AppleNotesResult<()> {
+        let raw = self.run_invocation(ScriptInvocation {
+            script: r#"tell application "Notes"
+  set collectionCount to count of accounts
+end tell
+return my encodeResult({collectionCount})"#,
+            args: Vec::new(),
+        })?;
+        let _: [u64; 1] = Self::decode_result(&raw)?;
+        Ok(())
+    }
+
     pub fn list_notes(&self, folder: Option<&str>) -> AppleNotesResult<Value> {
         self.list_notes_in(folder, None)
     }

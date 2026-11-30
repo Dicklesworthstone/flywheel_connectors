@@ -127,8 +127,9 @@ impl AppleRemindersConnector {
         let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
         let output = match req.operation.as_str() {
             OP_HEALTH => json!({
-                "status": "ok",
+                "status": if cfg!(target_os = "macos") { "ok" } else { "unsupported_platform" },
                 "platform": std::env::consts::OS,
+                "automation_access": "unchecked",
                 "manifest_hash": Self::manifest_hash(),
             }),
             OP_LIST_LISTS => client.list_lists().map_err(|error| error.to_fcp_error())?,
@@ -238,10 +239,12 @@ impl FcpConnector for AppleRemindersConnector {
     }
 
     async fn health(&self) -> HealthSnapshot {
-        let mut snapshot = if self.client.is_some() {
+        let mut snapshot = if self.client.is_none() {
+            HealthSnapshot::degraded("not configured")
+        } else if cfg!(target_os = "macos") {
             HealthSnapshot::ready()
         } else {
-            HealthSnapshot::degraded("not configured")
+            HealthSnapshot::degraded("requires macOS")
         };
         snapshot.uptime_ms =
             u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -254,21 +257,28 @@ impl FcpConnector for AppleRemindersConnector {
     }
 
     async fn self_check(&self) -> FcpResult<SelfCheckReport> {
-        if self.client.is_none() {
+        let Some(client) = &self.client else {
             return Ok(SelfCheckReport::degraded(
                 "not_configured",
                 "Connector is not configured",
             ));
-        }
+        };
         if std::env::consts::OS != "macos" {
             return Ok(SelfCheckReport::failed(
                 "unsupported_platform",
                 "Apple Reminders connector requires macOS",
             ));
         }
+        if client.check_automation_access().is_err() {
+            return Ok(SelfCheckReport::failed(
+                "automation_unavailable",
+                "Could not read Reminders using osascript. Check app availability and Automation permission for the connector process.",
+            ));
+        }
         Ok(SelfCheckReport {
             details: Some(json!({
                 "platform": std::env::consts::OS,
+                "automation_access": "verified",
                 "automation_permission_hint": "Grant Reminders access if prompted",
             })),
             ..SelfCheckReport::ok()
@@ -348,6 +358,16 @@ impl FcpConnector for AppleRemindersConnector {
         if matches!(req.operation.as_str(), OP_LIST_REMINDERS | OP_CREATE_REMINDER)
             && let Err(error) = list_selector(&req.input)
         {
+            return Ok(SimulateResponse::denied(req.id, error.to_string(), error.error_code()));
+        }
+        if req.check_availability
+            && req.operation.as_str() != OP_HEALTH
+            && !cfg!(target_os = "macos")
+        {
+            let error = FcpError::ConnectorUnavailable {
+                code: 5001,
+                message: "Apple Reminders connector requires macOS".into(),
+            };
             return Ok(SimulateResponse::denied(req.id, error.to_string(), error.error_code()));
         }
         Ok(SimulateResponse::allowed(req.id))
@@ -659,6 +679,8 @@ mod tests {
             })
             .await
             .expect("health should succeed");
-        assert_eq!(response.result.expect("result")["status"], "ok");
+        let result = response.result.expect("result");
+        assert_eq!(result["automation_access"], "unchecked");
+        assert_eq!(result["status"], if cfg!(target_os = "macos") { "ok" } else { "unsupported_platform" });
     }
 }

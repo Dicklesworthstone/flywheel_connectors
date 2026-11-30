@@ -269,6 +269,19 @@ impl AppleRemindersClient {
         command
     }
 
+    /// Read collection metadata to verify that this process can send Apple events.
+    pub(crate) fn check_automation_access(&self) -> AppleRemindersResult<()> {
+        let raw = self.run_invocation(ScriptInvocation {
+            script: r#"tell application "Reminders"
+  set collectionCount to count of lists
+end tell
+return my encodeResult({collectionCount})"#,
+            args: Vec::new(),
+        })?;
+        let _: [u64; 1] = decode_result(&raw)?;
+        Ok(())
+    }
+
     pub fn list_lists(&self) -> AppleRemindersResult<Value> {
         let raw = self.run_invocation(self.list_lists_invocation())?;
         let lists = parse_list_output(&raw)?;
