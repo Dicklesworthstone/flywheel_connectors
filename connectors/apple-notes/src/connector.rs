@@ -138,8 +138,10 @@ impl AppleNotesConnector {
                 description: Some("List note summaries, optionally scoped to a folder.".into()),
                 input_schema: json!({
                     "type": "object",
+                    "not": { "required": ["folder", "folder_id"] },
                     "properties": {
-                        "folder": { "type": "string" }
+                        "folder": { "type": "string", "minLength": 1 },
+                        "folder_id": { "type": "string", "minLength": 1 }
                     }
                 }),
                 output_schema: json!({
@@ -152,7 +154,8 @@ impl AppleNotesConnector {
                                 "properties": {
                                     "id": { "type": "string" },
                                     "title": { "type": "string" },
-                                    "folder": { "type": "string" }
+                                    "folder": { "type": "string" },
+                                    "folder_id": { "type": "string" }
                                 }
                             }
                         }
@@ -199,7 +202,8 @@ impl AppleNotesConnector {
                                 "properties": {
                                     "id": { "type": "string" },
                                     "title": { "type": "string" },
-                                    "folder": { "type": "string" }
+                                    "folder": { "type": "string" },
+                                    "folder_id": { "type": "string" }
                                 }
                             }
                         }
@@ -242,6 +246,7 @@ impl AppleNotesConnector {
                         "id": { "type": "string" },
                         "title": { "type": "string" },
                         "folder": { "type": "string" },
+                        "folder_id": { "type": "string" },
                         "body": { "type": "string" }
                     }
                 }),
@@ -271,11 +276,13 @@ impl AppleNotesConnector {
                 description: Some("Create a new note in the default or requested folder.".into()),
                 input_schema: json!({
                     "type": "object",
+                    "not": { "required": ["folder", "folder_id"] },
                     "required": ["title", "body"],
                     "properties": {
                         "title": { "type": "string" },
                         "body": { "type": "string" },
-                        "folder": { "type": "string" }
+                        "folder": { "type": "string", "minLength": 1 },
+                        "folder_id": { "type": "string", "minLength": 1 }
                     }
                 }),
                 output_schema: json!({
@@ -283,7 +290,8 @@ impl AppleNotesConnector {
                     "properties": {
                         "id": { "type": "string" },
                         "title": { "type": "string" },
-                        "folder": { "type": "string" }
+                        "folder": { "type": "string" },
+                        "folder_id": { "type": "string" }
                     }
                 }),
                 capability: CapabilityId::from_static(CAP_WRITE),
@@ -336,9 +344,9 @@ impl AppleNotesConnector {
                 "manifest_hash": Self::manifest_hash(),
             }),
             OP_LIST_NOTES => {
-                let folder = req.input.get("folder").and_then(|value| value.as_str());
+                let (folder, folder_id) = folder_selector(&req.input)?;
                 client
-                    .list_notes(folder)
+                    .list_notes_in(folder, folder_id)
                     .map_err(|error| error.to_fcp_error())?
             }
             OP_SEARCH_NOTES => {
@@ -384,9 +392,9 @@ impl AppleNotesConnector {
                         code: 1005,
                         message: "Missing body".into(),
                     })?;
-                let folder = req.input.get("folder").and_then(|value| value.as_str());
+                let (folder, folder_id) = folder_selector(&req.input)?;
                 client
-                    .create_note(title, body, folder)
+                    .create_note_in(title, body, folder, folder_id)
                     .map_err(|error| error.to_fcp_error())?
             }
             operation => {
@@ -569,6 +577,11 @@ impl FcpConnector for AppleNotesConnector {
             }
             return Ok(response);
         }
+        if matches!(req.operation.as_str(), OP_LIST_NOTES | OP_CREATE_NOTE)
+            && let Err(error) = folder_selector(&req.input)
+        {
+            return Ok(SimulateResponse::denied(req.id, error.to_string(), error.error_code()));
+        }
         Ok(SimulateResponse::allowed(req.id))
     }
 
@@ -578,6 +591,21 @@ impl FcpConnector for AppleNotesConnector {
 
     async fn unsubscribe(&self, _req: UnsubscribeRequest) -> FcpResult<()> {
         Err(FcpError::StreamingNotSupported)
+    }
+}
+
+fn folder_selector(input: &serde_json::Value) -> FcpResult<(Option<&str>, Option<&str>)> {
+    let invalid = || FcpError::InvalidRequest {
+        code: 1005,
+        message: "Select a folder using one nonempty folder or folder_id".into(),
+    };
+    match (input.get("folder"), input.get("folder_id")) {
+        (None, None) => Ok((None, None)),
+        (Some(value), None) => value.as_str().filter(|s| !s.trim().is_empty())
+            .map(|name| (Some(name), None)).ok_or_else(invalid),
+        (None, Some(value)) => value.as_str().filter(|s| !s.trim().is_empty())
+            .map(|id| (None, Some(id))).ok_or_else(invalid),
+        (Some(_), Some(_)) => Err(invalid()),
     }
 }
 
@@ -660,6 +688,18 @@ mod tests {
             .sign(signing_key)
             .expect("token should sign");
         CapabilityToken::from_raw(raw)
+    }
+
+    #[test]
+    fn folder_ids_are_discoverable_and_cannot_fall_back_to_a_name() {
+        let operations = AppleNotesConnector::operations_info();
+        for id in [OP_LIST_NOTES, OP_CREATE_NOTE] {
+            let operation = operations.iter().find(|op| op.id.as_str() == id).unwrap();
+            assert_eq!(operation.input_schema["properties"]["folder_id"]["type"], "string");
+        }
+        assert_eq!(folder_selector(&json!({"folder_id":"F2"})).unwrap(), (None, Some("F2")));
+        assert!(folder_selector(&json!({"folder_id":"F2", "folder":"Notes"})).is_err());
+        assert!(folder_selector(&json!({"folder_id":null})).is_err());
     }
 
     #[test]
