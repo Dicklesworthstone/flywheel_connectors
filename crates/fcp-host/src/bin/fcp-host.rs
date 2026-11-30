@@ -4691,7 +4691,12 @@ impl SubprocessRegistry {
             .prepare_configs_with_lifecycle(next.to_vec(), lifecycle)
             .await?;
         let staged = stage_connector_configs_file(path, next)?;
-        self.publish_configs_after(prepared, || {
+        // Opening the directory is fallible. Do that before publishing anything.
+        #[cfg(unix)]
+        let directory = std::fs::File::open(connector_inventory_parent(path)).map_err(|error| {
+            HostError::Internal(format!("failed to open managed inventory directory: {error}"))
+        })?;
+        let report = self.publish_configs_after(prepared, || {
             if read_connector_configs_file(path)? != previous {
                 return Err(HostError::Unavailable(
                     "managed inventory changed during preparation; reload it before retrying".into(),
@@ -4699,7 +4704,16 @@ impl SubprocessRegistry {
             }
             persist_connector_configs_file(path, staged)
         })
-        .await
+        .await?;
+        // The rename and map swap already succeeded. Synchronize the directory
+        // before returning success to a caller that may commit lifecycle data.
+        #[cfg(unix)]
+        directory.sync_all().map_err(|error| {
+            HostError::Unavailable(format!(
+                "inventory and live runtimes were published, but the inventory rename could not be synchronized: {error}; inspect the deployment before retrying"
+            ))
+        })?;
+        Ok(report)
     }
 
     /// Runtime preparation may wait for process startup. Publish only against
@@ -10407,16 +10421,43 @@ fn read_connector_configs_file(path: &std::path::Path) -> HostResult<Vec<Connect
         .map_err(|err| HostError::InvalidFilter(format!("invalid connector config json: {err}")))
 }
 
+fn connector_inventory_parent(path: &StdPath) -> &StdPath {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| StdPath::new("."))
+}
+
+// An ACL's group mode is a mask, not necessarily the owning group's rights.
+// Keep named entries (or remove an inherited default ACL) before restoring mode.
+#[cfg(target_os = "linux")]
+fn copy_inventory_access_acl(path: &StdPath, staged: &std::fs::File) -> std::io::Result<()> {
+    use rustix::fs::{XattrFlags, fremovexattr, fsetxattr, getxattr};
+
+    const ACL: &str = "system.posix_acl_access";
+    // Linux limits an extended attribute value to 64 KiB.
+    let mut value = vec![0_u8; 65_536];
+    match getxattr(path, ACL, value.as_mut_slice()) {
+        Ok(length) => fsetxattr(staged, ACL, &value[..length], XattrFlags::empty())?,
+        Err(error) if error.raw_os_error() == libc::ENODATA => {
+            match fremovexattr(staged, ACL) {
+                Ok(()) => {}
+                Err(error) if error.raw_os_error() == libc::ENODATA => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(error) if error.raw_os_error() == libc::EOPNOTSUPP => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
 fn stage_connector_configs_file(
     path: &StdPath,
     configs: &[ConnectorConfig],
 ) -> HostResult<tempfile::NamedTempFile> {
     use std::io::Write;
 
-    let parent = path
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| StdPath::new("."));
+    let parent = connector_inventory_parent(path);
     let stage_error = |error: std::io::Error| {
         HostError::Internal(format!(
             "failed to stage connector inventory '{}': {error}",
@@ -10433,11 +10474,30 @@ fn stage_connector_configs_file(
         writer.write_all(b"\n").map_err(stage_error)?;
         writer.flush().map_err(stage_error)?;
     }
-    if let Ok(metadata) = std::fs::metadata(path) {
-        staged
-            .as_file()
-            .set_permissions(metadata.permissions())
-            .map_err(stage_error)?;
+    match std::fs::metadata(path) {
+        Ok(original) => {
+            // A copied group mode must continue to refer to the same group.
+            // Set ownership before applying the original access mode.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, fchown};
+
+                let created = staged.as_file().metadata().map_err(stage_error)?;
+                let uid = (created.uid() != original.uid()).then_some(original.uid());
+                let gid = (created.gid() != original.gid()).then_some(original.gid());
+                if uid.is_some() || gid.is_some() {
+                    fchown(staged.as_file(), uid, gid).map_err(stage_error)?;
+                }
+            }
+            #[cfg(target_os = "linux")]
+            copy_inventory_access_acl(path, staged.as_file()).map_err(stage_error)?;
+            staged
+                .as_file()
+                .set_permissions(original.permissions())
+                .map_err(stage_error)?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(stage_error(error)),
     }
     staged.as_file().sync_all().map_err(stage_error)?;
     Ok(staged)
@@ -41131,6 +41191,61 @@ done"#;
         let committed = read_connector_configs_file(path).unwrap();
         assert_eq!(committed[0].config, Some(json!({"timeout": 20})));
         assert_eq!(state.registry.inventory().await, committed);
+    }
+
+    #[cfg(unix)]
+    #[fcp_async_core::runtime::test]
+    async fn managed_config_replacement_preserves_inventory_owner_group_and_access_mode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let (_directory, state, id) = config_patch_fixture(json!({"timeout": 10})).await;
+        let path = state.connectors_file.as_ref().unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let previous = std::fs::metadata(path).unwrap();
+        apply_connector_config_payload(&state, &id, json!({"timeout": 20}), None, None, None)
+            .await
+            .unwrap();
+        let current = std::fs::metadata(path).unwrap();
+        assert_eq!(current.uid(), previous.uid());
+        assert_eq!(current.gid(), previous.gid());
+        assert_eq!(current.mode() & 0o7777, 0o640);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inventory_replacement_preserves_posix_acl_group_mask() {
+        use rustix::fs::{XattrFlags, getxattr, setxattr};
+        use std::os::unix::fs::MetadataExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("inventory.json");
+        write_connector_configs_file(&path, &[]).unwrap();
+        let uid = std::fs::metadata(&path).unwrap().uid();
+        let undefined = u32::MAX;
+        // Access ACL version 2. A named user may read, the owning group may
+        // not, and mode's group-read bit reports the effective rights mask.
+        let mut acl = 2_u32.to_le_bytes().to_vec();
+        for (tag, permissions, id) in [
+            (1_u16, 6_u16, undefined),
+            (2, 4, uid),
+            (4, 0, undefined),
+            (16, 4, undefined),
+            (32, 0, undefined),
+        ] {
+            acl.extend_from_slice(&tag.to_le_bytes());
+            acl.extend_from_slice(&permissions.to_le_bytes());
+            acl.extend_from_slice(&id.to_le_bytes());
+        }
+        const ACCESS_ACL: &str = "system.posix_acl_access";
+        match setxattr(&path, ACCESS_ACL, &acl, XattrFlags::empty()) {
+            Ok(()) => {}
+            Err(error) if error.raw_os_error() == libc::EOPNOTSUPP => return,
+            Err(error) => panic!("fixture ACL: {error}"),
+        }
+        write_connector_configs_file(&path, &[]).unwrap();
+        let mut actual = vec![0_u8; acl.len()];
+        assert_eq!(getxattr(&path, ACCESS_ACL, &mut actual).unwrap(), acl.len());
+        assert_eq!(actual, acl);
     }
 
     #[fcp_async_core::runtime::test]
