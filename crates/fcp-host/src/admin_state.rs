@@ -3829,6 +3829,48 @@ impl Default for HostAdminStateSnapshot {
 }
 
 impl HostAdminStateSnapshot {
+    fn needs_managed_config_revision(&self, id: &ConnectorId, digest: &str) -> bool {
+        self.connectors.get(id).is_some_and(|state| {
+            state.telegram_polling_restart.is_none()
+                && state.native_checkpoint.is_none()
+                && state.active_config_revision().is_none_or(|record| record.payload_digest != digest)
+        })
+    }
+
+    fn append_config_revision(
+        &mut self,
+        connector_id: &ConnectorId,
+        payload: Value,
+        created_by: Option<String>,
+        change_reason: Option<String>,
+    ) -> Result<ConfigRevisionRecord, LifecycleError> {
+        let previous_revision_id = self
+            .connectors
+            .get(connector_id)
+            .and_then(|state| state.active_config_revision_id);
+        let revision_id = self.next_config_revision_id();
+        let revision = ConfigRevisionRecord::new(
+            revision_id,
+            previous_revision_id,
+            payload,
+            created_by.clone(),
+            change_reason,
+        )?;
+        let sequence = self.append_journal(
+            connector_id,
+            AdminStateMutation::ConfigRevisionAppended {
+                revision_id,
+                payload_digest: revision.payload_digest.clone(),
+            },
+            created_by,
+        );
+        let state = self.connector_state_mut(connector_id);
+        state.config_revisions.push(revision.clone());
+        state.active_config_revision_id = Some(revision_id);
+        state.last_journal_sequence = sequence;
+        Ok(revision)
+    }
+
     fn recover_invocations_after_restart(&mut self, now: DateTime<Utc>) -> HostResult<bool> {
         if self
             .invocations
@@ -4905,31 +4947,47 @@ impl HostAdminStateStore {
         change_reason: Option<String>,
     ) -> Result<ConfigRevisionRecord, LifecycleError> {
         self.apply_mutation(|snapshot| {
-            let previous_revision_id = snapshot
-                .connectors
-                .get(connector_id)
-                .and_then(|state| state.active_config_revision_id);
-            let revision_id = snapshot.next_config_revision_id();
-            let revision = ConfigRevisionRecord::new(
-                revision_id,
-                previous_revision_id,
-                payload,
-                created_by.clone(),
-                change_reason,
-            )?;
-            let sequence = snapshot.append_journal(
-                connector_id,
-                AdminStateMutation::ConfigRevisionAppended {
-                    revision_id,
-                    payload_digest: revision.payload_digest.clone(),
-                },
-                created_by,
-            );
-            let state = snapshot.connector_state_mut(connector_id);
-            state.config_revisions.push(revision.clone());
-            state.active_config_revision_id = Some(revision_id);
-            state.last_journal_sequence = sequence;
-            Ok(revision)
+            snapshot.append_config_revision(connector_id, payload, created_by, change_reason)
+        })
+        .await
+    }
+
+    /// Record the admitted configuration seen on startup or file reload. New
+    /// baselines and interrupted publications share one durable snapshot write.
+    /// A pending checkpoint owns its journal sequence until custody is resolved.
+    ///
+    /// # Errors
+    /// Returns an error if a digest or the resulting journal cannot be persisted.
+    pub async fn reconcile_managed_config_revisions(
+        &self,
+        configs: BTreeMap<ConnectorId, Value>,
+    ) -> Result<usize, LifecycleError> {
+        let observations = configs
+            .into_iter()
+            .map(|(id, payload)| Ok((id, config_payload_digest(&payload)?, payload)))
+            .collect::<Result<Vec<_>, LifecycleError>>()?;
+        {
+            let current = self.state.read().await;
+            if observations.iter().all(|(id, digest, _)| {
+                !current.needs_managed_config_revision(id, digest)
+            }) {
+                return Ok(0);
+            }
+        }
+        self.apply_mutation(move |snapshot| {
+            let mut changed = 0;
+            for (id, digest, payload) in observations {
+                if snapshot.needs_managed_config_revision(&id, &digest) {
+                    snapshot.append_config_revision(
+                        &id,
+                        payload,
+                        Some("managed-inventory".to_owned()),
+                        Some("Observed admitted host configuration".to_owned()),
+                    )?;
+                    changed += 1;
+                }
+            }
+            Ok(changed)
         })
         .await
     }
@@ -9971,6 +10029,35 @@ mod tests {
             config_payload("work")
         );
         assert_eq!(reloaded.journal(Some(&connector_id)).await.len(), 5);
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn admitted_config_recovery_is_durable_redacted_and_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lifecycle.json");
+        let store = HostAdminStateStore::with_state_path(path.clone()).unwrap();
+        let id = connector_id();
+        store.set_desired_state(&id, DesiredRuntimeState::Disabled, None).await.unwrap();
+        let initial = BTreeMap::from([(id.clone(), config_payload("original"))]);
+        assert_eq!(store.reconcile_managed_config_revisions(initial.clone()).await.unwrap(), 1);
+        assert_eq!(store.reconcile_managed_config_revisions(initial).await.unwrap(), 0);
+        let changed = BTreeMap::from([(
+            id.clone(),
+            serde_json::json!({"api_key": "recovery-private-value", "profile": "new"}),
+        )]);
+        assert_eq!(store.reconcile_managed_config_revisions(changed.clone()).await.unwrap(), 1);
+        drop(store);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("recovery-private-value"));
+        let reopened = HostAdminStateStore::with_state_path(path).unwrap();
+        assert_eq!(reopened.reconcile_managed_config_revisions(changed).await.unwrap(), 0);
+        let state = reopened.connector_state(&id).await.unwrap();
+        assert_eq!(state.desired_state, DesiredRuntimeState::Disabled);
+        assert_eq!(state.config_revisions.len(), 2);
+        let active = state.active_config_revision().unwrap();
+        assert_eq!(active.previous_revision_id, Some(state.config_revisions[0].revision_id));
+        assert_eq!(active.created_by.as_deref(), Some("managed-inventory"));
+        assert!(active.contains_inline_secrets);
+        assert_eq!(active.payload["profile"], "new");
     }
 
     #[fcp_async_core::runtime::test]
