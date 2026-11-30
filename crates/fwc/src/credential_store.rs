@@ -427,7 +427,7 @@ impl CredentialStore {
         if self.prefers_keychain() {
             match self.add_to_keychain(&credential) {
                 Ok(()) => {
-                    self.remove_from_file(&credential.connector_id).map_err(|error| {
+                    self.finish_keychain_write(&credential.connector_id).map_err(|error| {
                         format!("credential saved to OS keychain, but fallback cleanup failed: {error}")
                     })?;
                     return Ok(());
@@ -472,7 +472,17 @@ impl CredentialStore {
         validate_connector_id(connector_id)?;
         let _lock = self.lock_mutations()?;
         if !self.prefers_keychain() {
-            return self.remove_from_file(connector_id);
+            let mut data = self.load_file_data()?;
+            let removed = data.credentials.remove(connector_id).is_some();
+            if removed {
+                self.save_file_data(&data)?;
+            }
+            if data.pending_keychain.contains(connector_id) {
+                return Err(format!(
+                    "local credential suppressed; OS keychain deletion is pending. Retry `fwc auth remove {connector_id} --yes` with the OS keychain available"
+                ));
+            }
+            return Ok(removed);
         }
         // Suppress both copies before deleting either backend's authoritative
         // value. A crash or a keychain outage must not revive an old secret.
@@ -733,14 +743,15 @@ impl CredentialStore {
         self.save_file_data(&data)
     }
 
-    fn remove_from_file(&self, connector_id: &str) -> Result<bool, String> {
+    // Only call after the OS keychain has accepted the replacement.
+    fn finish_keychain_write(&self, connector_id: &str) -> Result<(), String> {
         let mut data = self.load_file_data()?;
         let existed = data.credentials.remove(connector_id).is_some();
         let pending = data.pending_keychain.remove(connector_id);
         if existed || pending {
             self.save_file_data(&data)?;
         }
-        Ok(existed || pending)
+        Ok(())
     }
 
     fn keychain_client(&self) -> Result<&dyn KeychainClient, KeychainError> {
@@ -1884,6 +1895,34 @@ mod tests {
         assert!(online.get_from_keychain("one").unwrap().is_none());
         assert!(online.load_file_data().unwrap().pending_keychain.is_empty());
         assert!(!online.remove("one").unwrap());
+    }
+
+    #[test]
+    fn file_only_removal_keeps_the_outage_marker_until_os_deletion_is_verified() {
+        let online = temp_keychain_store(Arc::new(MockKeychainClient::available()));
+        online
+            .add(Credential::new("one", sample_fields(), None))
+            .unwrap();
+        let offline = CredentialStore::new_with_keychain(
+            online.path(),
+            test_key(),
+            Arc::new(MockKeychainClient::unavailable()),
+        );
+        offline
+            .add(Credential::new("one", sample_basic_fields(), None))
+            .unwrap();
+
+        let file_only = CredentialStore::new(online.path(), test_key());
+        for _ in 0..2 {
+            assert!(file_only.remove("one").unwrap_err().contains("deletion is pending"));
+            assert!(file_only.get("one").unwrap().is_none());
+            assert!(online.get_from_keychain("one").unwrap().is_some());
+            assert!(online.get("one").unwrap().is_none());
+            assert!(online.list_ids().unwrap().is_empty());
+        }
+        assert!(online.remove("one").unwrap());
+        assert!(online.get_from_keychain("one").unwrap().is_none());
+        assert!(online.load_file_data().unwrap().pending_keychain.is_empty());
     }
 
     #[test]
