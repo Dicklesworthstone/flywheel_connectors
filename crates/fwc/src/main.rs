@@ -38286,6 +38286,13 @@ fn materialize_prepared_compiled_steps(
         if let Some(message) = safe_auth_message {
             primitive.payload["error"]["message"] = json!(message);
         }
+        if primitive.exit_code.is_success()
+            && compiled.template == "config"
+            && primitive.payload["command"] == "config"
+            && primitive.payload["subcommand"] == "get"
+        {
+            verify_workflow_config_readback(&executed_steps, &mut primitive);
+        }
         let primitive_succeeded = primitive.exit_code.is_success();
         let withhold_argument_echo = invocation_cmd::withhold_argument_echo(&primitive.payload)
             || connector_state_pull_cmd::withhold_argument_echo(&primitive.payload);
@@ -38353,6 +38360,45 @@ fn materialize_prepared_compiled_steps(
             "stopped_before_side_effect": stopped_before_side_effect,
         }),
         exit_code: CliExitCode::Success,
+    }
+}
+
+fn verify_workflow_config_readback(executed: &[Value], readback: &mut DispatchOutcome) {
+    let Some(applied) = executed.iter().rev().find_map(|step| {
+        let result = &step["result"];
+        (result["command"] == "config" && result["subcommand"] == "set")
+            .then(|| &result["response"])
+    }) else {
+        return;
+    };
+    let snapshot = &readback.payload["snapshot"];
+    let applied_revision = applied["current_active_revision_id"].as_u64();
+    let observed_revision = snapshot["active_revision_id"].as_u64();
+    let matched = applied["connector_id"].as_str().is_some()
+        && applied["connector_id"] == snapshot["connector_id"]
+        && applied["current"]["payload_digest"]
+            .as_str()
+            .is_some_and(|digest| {
+                !digest.is_empty()
+                    && snapshot["current"]["payload_digest"].as_str() == Some(digest)
+            })
+        && applied_revision == observed_revision
+        && (applied_revision.is_some() || applied["changed"] == false);
+    readback.payload["verification"] = json!({
+        "matched": matched,
+        "applied_revision": applied_revision,
+        "observed_revision": observed_revision,
+    });
+    if !matched {
+        readback.exit_code = CliExitCode::Validation;
+        readback.payload["status"] = json!("config-verification-failed");
+        readback.payload["exit_code"] = json!(readback.exit_code.as_u8());
+        readback.payload["automatic_retry_allowed"] = json!(false);
+        readback.payload["error"] = json!({
+            "type": "config-readback-mismatch",
+            "message": "The live configuration does not match the completed change. Inspect the apply receipt and the current host revision before taking further action.",
+            "recoverable": false,
+        });
     }
 }
 
@@ -51022,6 +51068,95 @@ deny_ptrace = true
         let path = directory.path().join("admin-token");
         fs::write(&path, "config-patch-admin-token").unwrap();
         (directory, path)
+    }
+
+    #[test]
+    fn saved_config_run_verifies_the_applied_revision_and_never_replays_a_raced_change() {
+        let (_credentials, token) = config_patch_test_admin_token_file();
+        let store = super::workflow::TaskStore::discover().unwrap();
+        for observed_revision in [42_u64, 43] {
+            let previous = json!({ "profile": "work" });
+            let candidate = json!({ "profile": "prod" });
+            let mut applied_snapshot = mock_config_snapshot_json(candidate.clone());
+            applied_snapshot["active_revision_id"] = json!(42);
+            let mut final_snapshot = applied_snapshot.clone();
+            final_snapshot["active_revision_id"] = json!(observed_revision);
+            let discover = || ("POST /rpc/discover".to_owned(), mock_discovery_response_json());
+            let get = |snapshot| (
+                "GET /rpc/connectors/fcp.github:enterprise:v1/config".to_owned(),
+                snapshot,
+            );
+            let (host, server, requests) = spawn_mock_host_sequence_with_body_log(vec![
+                discover(),
+                get(mock_config_snapshot_json(previous.clone())),
+                discover(),
+                get(mock_config_snapshot_json(previous.clone())),
+                (
+                    "POST /rpc/connectors/fcp.github:enterprise:v1/config/patch/validate".to_owned(),
+                    mock_config_validation_response_json(true, previous.clone(), candidate.clone(), None),
+                ),
+                (
+                    "POST /rpc/connectors/fcp.github:enterprise:v1/config/patch".to_owned(),
+                    mock_config_apply_response_json(candidate.clone(), previous),
+                ),
+                discover(),
+                get(applied_snapshot),
+                (
+                    "POST /rpc/connectors/fcp.github:enterprise:v1/config/validate".to_owned(),
+                    mock_config_validation_response_json(true, candidate.clone(), candidate, None),
+                ),
+                discover(),
+                get(final_snapshot),
+            ]);
+            let task = store
+                .create(super::workflow::WorkflowRequest {
+                    intent: "configure the webhook for github".to_owned(),
+                    connector_override: Some("github".to_owned()),
+                    zone_override: None,
+                })
+                .unwrap();
+            let (bound, _) = execute_json(&[
+                "fwc", "--json", "task", "bind", &task.id, "key=profile", "value=prod",
+            ]);
+            assert_eq!(bound, CliExitCode::Success.into());
+            let (approved, _) = execute_json(&[
+                "fwc", "--json", "--host", &host, "task", "approve", &task.id,
+            ]);
+            assert_eq!(approved, CliExitCode::Success.into());
+            let run = [
+                "fwc", "--json", "--host", &host, "task", "run", &task.id,
+                "--admin-token-file", token.to_str().unwrap(),
+            ];
+            let (exit, report) = execute_json(&run);
+            server.join().unwrap();
+            let matched = observed_revision == 42;
+            let expected_exit = if matched {
+                CliExitCode::Success
+            } else {
+                CliExitCode::Validation
+            };
+            assert_eq!(exit, expected_exit.into(), "{report}");
+            let result = &report["execution"]["executed_steps"][3]["result"];
+            assert_eq!(result["verification"]["matched"], matched);
+            assert_eq!(result["verification"]["applied_revision"], 42);
+            assert_eq!(result["verification"]["observed_revision"], observed_revision);
+            if !matched {
+                assert_eq!(report["error"]["type"], "config-readback-mismatch");
+                assert_eq!(report["execution"]["automatic_retry_allowed"], false);
+            }
+            assert_eq!(
+                requests.lock().unwrap().iter()
+                    .filter(|(route, _)| route.ends_with("/config/patch"))
+                    .count(),
+                1
+            );
+            let (retry_exit, refused) = execute_json(&run);
+            assert_eq!(retry_exit, CliExitCode::Validation.into());
+            assert_eq!(refused["invoke_attempted"], false);
+            let capsule = fs::read_to_string(task_journal_fixture_path(&store, &task.id)).unwrap();
+            assert!(!capsule.contains(token.to_str().unwrap()));
+            assert!(!capsule.contains("config-patch-admin-token"));
+        }
     }
 
     #[test]
