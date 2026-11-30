@@ -3254,6 +3254,83 @@ async fn realtime_transcribe_loopback_websocket_session() {
     ws_task.await.expect("websocket task");
 }
 
+/// Only a session that failed before user input may be restarted on a new socket.
+#[fcp_async_core::runtime::test]
+async fn realtime_reconnect_stops_at_first_input_dispatch() {
+    for operation in ["openai.realtime.transcribe", "openai.realtime.voice"] {
+        let voice = operation == "openai.realtime.voice";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+
+        let server = fcp_async_core::task::spawn(async move {
+            // Drop the first session before readiness, where retry is safe.
+            let (stream, _) = listener.accept().await.unwrap();
+            let (mut first, _) = accept_openai_test_websocket(stream).await;
+            recv_text_frame(&mut first, "first session update")
+                .await
+                .unwrap();
+            drop(first);
+
+            let (stream, _) = listener.accept().await.unwrap();
+            let (mut ws, _) = accept_openai_test_websocket(stream).await;
+            recv_text_frame(&mut ws, "second session update")
+                .await
+                .unwrap();
+            send_json_frame(&mut ws, json!({"type": "session.updated"}), "ready").await;
+            let expected = if voice {
+                ["conversation.item.create", "response.create"]
+            } else {
+                ["input_audio_buffer.append", "input_audio_buffer.commit"]
+            };
+            for kind in expected {
+                let frame = recv_text_frame(&mut ws, "dispatched input").await.unwrap();
+                let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+                assert_eq!(frame["type"], kind);
+            }
+            // Exercise both EOF and cancellation by the outer session timeout.
+            let held_open = if voice { Some(ws) } else { None };
+            (listener, held_open)
+        });
+
+        let mut connector = OpenAIConnector::new();
+        setup_configure(&mut connector, &base_url).await;
+        let key = setup_handshake(&mut connector, &[operation]).await;
+        let token = generate_valid_bound_token(&key, operation, connector.instance_id());
+        let mut input = json!({
+            "max_reconnect_attempts": 2,
+            "reconnect_delay_ms": 100,
+            "timeout_ms": 1_000,
+            "connect_timeout_ms": 500
+        });
+        if voice {
+            input["message"] = json!("One turn");
+        } else {
+            input["audio_b64"] = json!("YXVkaW8=");
+        }
+        let error = connector
+            .handle_invoke(json!({
+                "operation": operation,
+                "input": input,
+                "capability_token": token
+            }))
+            .await
+            .unwrap_err();
+        assert!(!error.is_retryable(), "{error:?}");
+        assert!(
+            error.to_string().contains("provider outcome is unknown"),
+            "{error:?}"
+        );
+
+        let (listener, _held_open) = server.await.unwrap();
+        assert!(
+            fcp_async_core::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+                .await
+                .is_err(),
+            "opened another session after {operation} dispatched input"
+        );
+    }
+}
+
 /// Realtime transcription validates audio format before opening a socket.
 #[fcp_async_core::runtime::test]
 async fn realtime_transcribe_rejects_invalid_audio_format() {
