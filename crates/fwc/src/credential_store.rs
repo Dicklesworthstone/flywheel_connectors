@@ -5,7 +5,7 @@
 //! key is configured through `FWC_CREDENTIAL_STORE_KEY_FILE`. A missing
 //! keychain never authorizes encryption with public machine metadata.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -351,6 +351,11 @@ pub struct CredentialStore {
 #[derive(Default, Serialize, Deserialize)]
 struct StoreData {
     credentials: BTreeMap<String, Credential>,
+    /// Outage mutations override a stale keychain entry until a later write
+    /// confirms the OS copy. Presence in credentials means a replacement;
+    /// absence means a pending removal.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pending_keychain: BTreeSet<String>,
 }
 
 impl CredentialStore {
@@ -442,6 +447,10 @@ impl CredentialStore {
     /// Get a credential by connector ID.
     pub fn get(&self, connector_id: &str) -> Result<Option<Credential>, String> {
         validate_connector_id(connector_id)?;
+        let mut fallback = self.load_file_data()?;
+        if fallback.pending_keychain.contains(connector_id) {
+            return Ok(fallback.credentials.remove(connector_id));
+        }
         if self.prefers_keychain() {
             match self.get_from_keychain(connector_id) {
                 Ok(Some(credential)) => return Ok(Some(credential)),
@@ -455,30 +464,45 @@ impl CredentialStore {
                 Err(KeychainError::NoEntry) => {}
             }
         }
-        self.get_from_file(connector_id)
+        Ok(fallback.credentials.remove(connector_id))
     }
 
     /// Remove a credential by connector ID. Returns `true` if it existed.
     pub fn remove(&self, connector_id: &str) -> Result<bool, String> {
         validate_connector_id(connector_id)?;
         let _lock = self.lock_mutations()?;
-        // Keep the current keychain value authoritative if its shadow copy
-        // cannot be removed. Removing the keychain first can revive the shadow.
-        let file_removed = self.remove_from_file(connector_id)?;
-        if self.prefers_keychain() {
-            match self.remove_from_keychain(connector_id) {
-                Ok(true) => return Ok(true),
-                Ok(false) => {}
-                Err(KeychainError::Unavailable(error)) => self.log_keychain_fallback(&error),
-                Err(KeychainError::Other(error)) => {
-                    return Err(format!(
-                        "failed to remove credential from OS keychain: {error}"
-                    ));
-                }
-                Err(KeychainError::NoEntry) => {}
-            }
+        if !self.prefers_keychain() {
+            return self.remove_from_file(connector_id);
         }
-        Ok(file_removed)
+        // Suppress both copies before deleting either backend's authoritative
+        // value. A crash or a keychain outage must not revive an old secret.
+        let mut data = self.load_file_data()?;
+        if data.credentials.remove(connector_id).is_some() {
+            data.pending_keychain.insert(connector_id.to_owned());
+            self.save_file_data(&data)?;
+        }
+        let was_pending = data.pending_keychain.contains(connector_id);
+        let removed = match self.remove_from_keychain(connector_id) {
+            Ok(removed) => removed,
+            Err(KeychainError::Unavailable(_)) if was_pending => {
+                return Err(format!(
+                    "local credential suppressed; OS keychain deletion is pending. Retry `fwc auth remove {connector_id} --yes` when the keychain is available"
+                ));
+            }
+            Err(KeychainError::Unavailable(_)) => {
+                return Err("OS keychain unavailable; credential removal could not be verified".into());
+            }
+            Err(KeychainError::Other(error)) => {
+                return Err(format!("failed to remove credential from OS keychain: {error}"));
+            }
+            Err(KeychainError::NoEntry) => {
+                return Err("OS keychain did not confirm removal".into());
+            }
+        };
+        if data.pending_keychain.remove(connector_id) {
+            self.save_file_data(&data)?;
+        }
+        Ok(removed || was_pending)
     }
 
     /// List all stored credentials (redacted).
@@ -490,12 +514,15 @@ impl CredentialStore {
             .collect())
     }
 
-    /// Read each backend once. When both hold the same ID, match the
-    /// keychain-first precedence used by point lookups.
+    /// Read each backend once. Apply pending outage mutations before merging
+    /// the remaining entries with ordinary keychain-first precedence.
     pub(crate) fn all_credentials(&self) -> Result<Vec<Credential>, String> {
-        let mut credentials = self.load_file_data()?.credentials;
+        let StoreData {
+            mut credentials,
+            pending_keychain,
+        } = self.load_file_data()?;
         if self.prefers_keychain() {
-            match self.list_from_keychain() {
+            match self.list_from_keychain(&pending_keychain) {
                 Ok(entries) => credentials.extend(entries),
                 Err(KeychainError::Unavailable(error)) => self.log_keychain_fallback(&error),
                 Err(KeychainError::Other(error)) => {
@@ -698,23 +725,22 @@ impl CredentialStore {
 
     fn add_to_file(&self, credential: Credential) -> Result<(), String> {
         let mut data = self.load_file_data()?;
+        if self.prefers_keychain() {
+            data.pending_keychain.insert(credential.connector_id.clone());
+        }
         data.credentials
             .insert(credential.connector_id.clone(), credential);
         self.save_file_data(&data)
     }
 
-    fn get_from_file(&self, connector_id: &str) -> Result<Option<Credential>, String> {
-        let data = self.load_file_data()?;
-        Ok(data.credentials.get(connector_id).cloned())
-    }
-
     fn remove_from_file(&self, connector_id: &str) -> Result<bool, String> {
         let mut data = self.load_file_data()?;
         let existed = data.credentials.remove(connector_id).is_some();
-        if existed {
+        let pending = data.pending_keychain.remove(connector_id);
+        if existed || pending {
             self.save_file_data(&data)?;
         }
-        Ok(existed)
+        Ok(existed || pending)
     }
 
     fn keychain_client(&self) -> Result<&dyn KeychainClient, KeychainError> {
@@ -815,9 +841,15 @@ impl CredentialStore {
         Ok(removed)
     }
 
-    fn list_from_keychain(&self) -> Result<BTreeMap<String, Credential>, KeychainError> {
+    fn list_from_keychain(
+        &self,
+        suppressed: &BTreeSet<String>,
+    ) -> Result<BTreeMap<String, Credential>, KeychainError> {
         let mut credentials = BTreeMap::new();
         for connector_id in self.load_keychain_index()? {
+            if suppressed.contains(&connector_id) {
+                continue;
+            }
             // Once the index was read, an interrupted enumeration is partial.
             // Do not discard those known accounts by switching to file-only.
             let entry = self.get_from_keychain(&connector_id).map_err(|error| match error {
@@ -834,7 +866,7 @@ impl CredentialStore {
     }
 
     fn keychain_has_any_entries(&self) -> Result<bool, KeychainError> {
-        Ok(!self.list_from_keychain()?.is_empty())
+        Ok(!self.load_keychain_index()?.is_empty())
     }
 }
 
@@ -1815,7 +1847,56 @@ mod tests {
         store.add(Credential::new("one", sample_fields(), None)).unwrap();
         std::fs::write(store.path(), b"unreadable fallback").unwrap();
         assert!(store.remove("one").is_err());
-        assert_eq!(store.get("one").unwrap().unwrap().get_field("token"), Some("ghp_abc123def456"));
+        assert!(store.get("one").is_err());
+        let retained = store.get_from_keychain("one").unwrap().unwrap();
+        assert_eq!(retained.get_field("token"), Some("ghp_abc123def456"));
+    }
+
+    #[test]
+    fn outage_rotation_and_pending_removal_override_stale_os_values_after_reopen() {
+        let online = temp_keychain_store(Arc::new(MockKeychainClient::available()));
+        online.add(Credential::new("one", sample_fields(), None)).unwrap();
+        let offline = CredentialStore::new_with_keychain(
+            online.path(),
+            test_key(),
+            Arc::new(MockKeychainClient::unavailable()),
+        );
+        let rotated = Credential::new("one", sample_basic_fields(), None);
+        offline.add(rotated.clone()).unwrap();
+        assert_eq!(online.get("one").unwrap().unwrap().fields, rotated.fields);
+        assert_eq!(online.all_credentials().unwrap()[0].fields, rotated.fields);
+        assert!(online.get_from_keychain("one").unwrap().unwrap().get_field("token").is_some());
+
+        let remove = crate::AuthRemoveArgs {
+            connector: "one".to_owned(),
+            yes: true,
+        };
+        let pending = crate::auth_remove_dispatch(&remove, &offline).unwrap();
+        assert!(!pending.exit_code.is_success());
+        assert!(pending.payload["error"]["message"].as_str().unwrap().contains("deletion is pending"));
+        assert!(online.get("one").unwrap().is_none());
+        assert!(online.list_ids().unwrap().is_empty());
+        // Retrying the confirmed removal can finish even though normal reads
+        // now hide the old OS credential.
+        let done = crate::auth_remove_dispatch(&remove, &online).unwrap();
+        assert!(done.exit_code.is_success());
+        assert_eq!(done.payload["confirmed"], true);
+        assert!(online.get_from_keychain("one").unwrap().is_none());
+        assert!(online.load_file_data().unwrap().pending_keychain.is_empty());
+        assert!(!online.remove("one").unwrap());
+    }
+
+    #[test]
+    fn legacy_file_credentials_keep_keychain_precedence_until_an_outage_write() {
+        let legacy: StoreData = serde_json::from_value(serde_json::json!({
+            "credentials": {"one": Credential::new("one", sample_fields(), None)}
+        })).unwrap();
+        assert!(legacy.pending_keychain.is_empty());
+        let online = temp_keychain_store(Arc::new(MockKeychainClient::available()));
+        online.save_file_data(&legacy).unwrap();
+        let current = Credential::new("one", sample_basic_fields(), None);
+        online.add_to_keychain(&current).unwrap();
+        assert_eq!(online.get("one").unwrap().unwrap().fields, current.fields);
     }
 
     #[test]

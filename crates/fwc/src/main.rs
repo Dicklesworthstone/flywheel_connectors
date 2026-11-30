@@ -21073,20 +21073,20 @@ fn auth_remove_dispatch(args: &AuthRemoveArgs, store: &CredentialStore) -> Resul
     if let Err(message) = validate_connector_id(&args.connector) {
         return Ok(auth_invalid_connector_dispatch("remove", &message));
     }
-    let credential = match auth_load_credential(store, &args.connector) {
-        Ok(credential) => credential,
-        Err(AuthLookupError::Missing) => {
-            return Ok(auth_missing_credential_dispatch(
-                "remove",
-                &args.connector,
-                store,
-            ));
-        }
-        Err(AuthLookupError::Store(error)) => {
-            return Ok(auth_store_error_dispatch("remove", store, &error));
-        }
-    };
     if !args.yes {
+        let credential = match auth_load_credential(store, &args.connector) {
+            Ok(credential) => credential,
+            Err(AuthLookupError::Missing) => {
+                return Ok(auth_missing_credential_dispatch(
+                    "remove",
+                    &args.connector,
+                    store,
+                ));
+            }
+            Err(AuthLookupError::Store(error)) => {
+                return Ok(auth_store_error_dispatch("remove", store, &error));
+            }
+        };
         return Ok(DispatchOutcome {
             payload: json!({
                 "status": "error",
