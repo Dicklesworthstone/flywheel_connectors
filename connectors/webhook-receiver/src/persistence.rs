@@ -546,8 +546,31 @@ mod native {
             verify_named_file(evidence.as_file(), evidence.path(), self.owner)?;
             self.check_identity_at(length)?;
             let evidence_path = self.directory.join(INTERRUPTED_APPEND_NAME);
-            let evidence = evidence.persist(&evidence_path)
-                .map_err(|_| unavailable("cannot publish interrupted append evidence"))?;
+            // Upgraded directories may already use this name for another file,
+            // including the independently provisioned encryption key. Replace
+            // only an evidence file created for this exact store and namespace.
+            let evidence = match fs::symlink_metadata(&evidence_path) {
+                Ok(_) => {
+                    let previous = open_private(&evidence_path, self.owner, false)?;
+                    let mut prefix = [0; 8 + HEADER_BYTES + 8];
+                    previous.read_exact_at(&mut prefix, 0)
+                        .map_err(|_| unavailable("interrupted append evidence name is occupied"))?;
+                    if &prefix[..8] != b"FCPWHT01"
+                        || &prefix[8..16] != JOURNAL_MAGIC
+                        || prefix[16..32] != self.store_id
+                        || prefix[48..8 + HEADER_BYTES] != self.scope
+                    {
+                        return Err(unavailable("interrupted append evidence belongs to another file"));
+                    }
+                    verify_named_file(&previous, &evidence_path, self.owner)?;
+                    evidence.persist(&evidence_path)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    evidence.persist_noclobber(&evidence_path)
+                }
+                Err(_) => return Err(unavailable("cannot inspect interrupted append evidence")),
+            }
+            .map_err(|_| unavailable("cannot publish interrupted append evidence"))?;
             self.directory_file.sync_all()
                 .map_err(|_| unavailable("cannot synchronize interrupted append directory"))?;
             verify_named_file(&evidence, &evidence_path, self.owner)?;
@@ -1290,6 +1313,26 @@ mod native {
             drop(reopened);
             let recovered = WebhookStore::open_durable(&reopen(&config), BASE).unwrap();
             assert_eq!(recovered.replay_event_count(), 2);
+        }
+
+        #[test]
+        fn tail_recovery_preserves_an_existing_key_at_the_evidence_filename() {
+            let (_root, config) = fixture();
+            drop(WebhookStore::open_durable(&config, BASE).unwrap());
+            let key_at_archive_name = config.directory.join(INTERRUPTED_APPEND_NAME);
+            let mut recovery = reopen(&config);
+            fs::rename(&config.key_file, &key_at_archive_name).unwrap();
+            recovery.key_file = key_at_archive_name.clone();
+            let path = config.directory.join(JOURNAL_NAME);
+            let mut journal = fs::read(&path).unwrap();
+            journal.extend_from_slice(&[0, 0]);
+            fs::write(&path, &journal).unwrap();
+
+            assert!(WebhookStore::open_durable(&recovery, BASE).is_err());
+            assert_eq!(fs::read(&key_at_archive_name).unwrap(), [81; 32]);
+            assert_eq!(fs::read(&path).unwrap(), journal);
+            fs::rename(key_at_archive_name, &config.key_file).unwrap();
+            assert!(WebhookStore::open_durable(&reopen(&config), BASE).is_ok());
         }
 
         #[test]
