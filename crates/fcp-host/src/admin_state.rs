@@ -2421,6 +2421,24 @@ impl ConfigRevisionRecord {
         })
     }
 
+    /// Obtain the exact recorded configuration for rollback.
+    ///
+    /// # Errors
+    /// Refuses redacted history and payloads inconsistent with the retained digest.
+    pub fn replay_payload(&self) -> Result<&Value, LifecycleError> {
+        if !self.is_replayable() {
+            return Err(LifecycleError::Persistence {
+                reason: format!("config revision '{}' contains redacted inline secrets and cannot be replayed safely", self.revision_id),
+            });
+        }
+        if config_payload_digest(&self.payload)? != self.payload_digest {
+            return Err(LifecycleError::Persistence {
+                reason: format!("config revision '{}' does not match its retained payload digest", self.revision_id),
+            });
+        }
+        Ok(&self.payload)
+    }
+
     /// Whether this recorded revision can be safely replayed back into the host.
     #[must_use]
     pub const fn is_replayable(&self) -> bool {
@@ -2462,6 +2480,13 @@ impl SanitizedConnectorConfig {
             credential_references: sanitized_payload.credential_references,
             contains_inline_secrets: sanitized_payload.contains_inline_secrets,
         })
+    }
+
+    fn diff_candidate(&self, raw: &Value, digest: &str) -> Result<Vec<ConfigDiffEntry>, LifecycleError> {
+        if self.payload_digest == digest {
+            return Ok(Vec::new());
+        }
+        diff_sanitized_config_values(&self.payload, raw)
     }
 
     /// Whether this sanitized payload can be safely replayed back into the host.
@@ -5101,11 +5126,8 @@ impl HostAdminStateStore {
             });
         }
 
-        let current_payload = state
-            .active_config_revision()
-            .map_or(&Value::Null, |revision| &revision.payload);
-        let diff = diff_config_values(current_payload, &request.payload);
         let candidate = SanitizedConnectorConfig::from_payload(request.payload.clone())?;
+        let diff = current_sanitized.diff_candidate(&request.payload, &candidate.payload_digest)?;
 
         Ok(ConnectorConfigValidateResponse {
             connector_id: connector_id.clone(),
@@ -5153,43 +5175,22 @@ impl HostAdminStateStore {
             }
 
             let previous_active_revision_id = state.active_config_revision_id;
-            let previous_payload = state
-                .active_config_revision()
-                .map_or(Value::Null, |revision| revision.payload.clone());
-            let previous = SanitizedConnectorConfig::from_payload(previous_payload.clone())?;
-            let diff = diff_config_values(&previous_payload, &request.payload);
-            let changed = !diff.is_empty();
-
-            let revision_id = snapshot.next_config_revision_id();
-            let revision = ConfigRevisionRecord::new(
-                revision_id,
-                previous_active_revision_id,
+            let previous = current_sanitized_config(state);
+            let revision = snapshot.append_config_revision(
+                &cid,
                 request.payload.clone(),
                 request.created_by.clone(),
                 request.change_reason.clone(),
             )?;
-
-            let sequence = snapshot.append_journal(
-                &cid,
-                AdminStateMutation::ConfigRevisionAppended {
-                    revision_id,
-                    payload_digest: revision.payload_digest.clone(),
-                },
-                request.created_by.clone(),
-            );
-
-            let current = SanitizedConnectorConfig::from_payload(request.payload.clone())?;
-
-            let state = snapshot.connector_state_mut(&cid);
-            state.config_revisions.push(revision.clone());
-            state.active_config_revision_id = Some(revision_id);
-            state.last_journal_sequence = sequence;
+            let current = SanitizedConnectorConfig::from(&revision);
+            let changed = previous.payload_digest != current.payload_digest;
+            let diff = previous.diff_candidate(&request.payload, &current.payload_digest)?;
 
             Ok(ConnectorConfigApplyResponse {
                 connector_id: cid.clone(),
                 changed,
                 previous_active_revision_id,
-                current_active_revision_id: Some(revision_id),
+                current_active_revision_id: Some(revision.revision_id),
                 previous: Some(previous),
                 current,
                 diff,
@@ -5243,44 +5244,23 @@ impl HostAdminStateStore {
                 .clone();
 
             let previous_active_revision_id = state.active_config_revision_id;
-            let previous_payload = state
-                .active_config_revision()
-                .map_or(Value::Null, |revision| revision.payload.clone());
-            let previous = SanitizedConnectorConfig::from_payload(previous_payload.clone())?;
-            let diff = diff_config_values(&previous_payload, &target.payload);
-            let changed = !diff.is_empty();
-
-            // Create a new revision with the target's payload.
-            let revision_id = snapshot.next_config_revision_id();
-            let revision = ConfigRevisionRecord::new(
-                revision_id,
-                previous_active_revision_id,
-                target.payload.clone(),
+            let previous = current_sanitized_config(state);
+            let raw = target.replay_payload()?;
+            let diff = previous.diff_candidate(raw, &target.payload_digest)?;
+            let changed = previous.payload_digest != target.payload_digest;
+            let revision = snapshot.append_config_revision(
+                &cid,
+                raw.clone(),
                 request.created_by.clone(),
                 request.change_reason.clone(),
             )?;
-
-            let sequence = snapshot.append_journal(
-                &cid,
-                AdminStateMutation::ConfigRevisionAppended {
-                    revision_id,
-                    payload_digest: revision.payload_digest.clone(),
-                },
-                request.created_by.clone(),
-            );
-
-            let current = SanitizedConnectorConfig::from_payload(target.payload)?;
-
-            let state = snapshot.connector_state_mut(&cid);
-            state.config_revisions.push(revision.clone());
-            state.active_config_revision_id = Some(revision_id);
-            state.last_journal_sequence = sequence;
+            let current = SanitizedConnectorConfig::from(&revision);
 
             Ok(ConnectorConfigApplyResponse {
                 connector_id: cid.clone(),
                 changed,
                 previous_active_revision_id,
-                current_active_revision_id: Some(revision_id),
+                current_active_revision_id: Some(revision.revision_id),
                 previous: Some(previous),
                 current,
                 diff,
@@ -10060,6 +10040,39 @@ mod tests {
         assert_eq!(active.created_by.as_deref(), Some("managed-inventory"));
         assert!(active.contains_inline_secrets);
         assert_eq!(active.payload["profile"], "new");
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn config_history_never_exports_or_replays_private_revision_values() {
+        let store = HostAdminStateStore::new();
+        let id = connector_id();
+        let first = store.append_config_revision(
+            &id, serde_json::json!({"api_key": "first-private-value"}), None, None,
+        ).await.unwrap();
+        let next = serde_json::json!({"api_key": "second-private-value"});
+        let validation = store.validate_config(&id, &ConnectorConfigValidateRequest {
+            payload: next.clone(), expected_active_revision_id: Some(first.revision_id),
+        }).await.unwrap();
+        assert!(validation.valid);
+        let applied = store.apply_config(&id, &ConnectorConfigApplyRequest {
+            payload: next, expected_active_revision_id: Some(first.revision_id),
+            created_by: None, change_reason: None,
+        }).await.unwrap();
+        assert!(applied.changed);
+        assert_eq!(applied.previous.as_ref().unwrap().payload_digest, first.payload_digest);
+        for encoded in [serde_json::to_string(&validation).unwrap(), serde_json::to_string(&applied).unwrap()] {
+            assert!(!encoded.contains("first-private-value"));
+            assert!(!encoded.contains("second-private-value"));
+        }
+        let before = store.journal(Some(&id)).await.len();
+        assert!(store.rollback_config(&id, &ConnectorConfigRollbackRequest {
+            revision_id: first.revision_id, expected_active_revision_id: applied.current_active_revision_id,
+            created_by: None, change_reason: None,
+        }).await.is_err());
+        assert_eq!(store.journal(Some(&id)).await.len(), before);
+        let mut inconsistent = ConfigRevisionRecord::new(1, None, config_payload("old"), None, None).unwrap();
+        inconsistent.payload = config_payload("changed");
+        assert!(inconsistent.replay_payload().is_err());
     }
 
     #[fcp_async_core::runtime::test]
