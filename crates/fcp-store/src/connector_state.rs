@@ -2411,30 +2411,41 @@ impl FcpStoreConnectorStateStore {
             return Ok(Vec::new());
         };
 
+        let Some(head) = root.head else {
+            return Ok(Vec::new());
+        };
+        // Valid histories start at zero and advance by one. Select the page by
+        // sequence while walking backward so off-page payloads can be dropped.
+        // The wider type also represents the exclusive boundary after u64::MAX.
+        let start = after_seq.map_or(0, |seq| u128::from(seq) + 1);
+        let page = start..start.saturating_add(limit as u128);
         let mut states = Vec::new();
-        let mut visited = HashSet::new();
-        let mut next = root.head;
-        while let Some(object_id) = next {
-            if !visited.insert(object_id) {
-                return Err(ConnectorStateStoreError::ChainCycle(object_id));
+        let mut visited = HashSet::from([head]);
+        let mut current = self.load_state_object(&head).await?;
+        loop {
+            let previous = if let Some(prev) = current.1.prev {
+                if !visited.insert(prev) {
+                    return Err(ConnectorStateStoreError::ChainCycle(prev));
+                }
+                let older = self.load_state_object(&prev).await?;
+                Self::validate_replay_transition(&root.model, &older.1, &current.1)?;
+                Some(older)
+            } else {
+                if current.1.seq != 0 {
+                    return Err(ConnectorStateStoreError::SequenceMismatch {
+                        expected: 0,
+                        got: current.1.seq,
+                    });
+                }
+                None
+            };
+            if page.contains(&u128::from(current.1.seq)) {
+                states.push(current);
             }
-            let (_loaded_id, state) = self.load_state_object(&object_id).await?;
-            if let Some((_, newer)) = states.last() {
-                Self::validate_replay_transition(&root.model, &state, newer)?;
-            }
-            if state.prev.is_none() && state.seq != 0 {
-                return Err(ConnectorStateStoreError::SequenceMismatch {
-                    expected: 0,
-                    got: state.seq,
-                });
-            }
-            next = state.prev;
-            states.push((object_id, state));
+            let Some(older) = previous else { break };
+            current = older;
         }
-
         states.reverse();
-        states.retain(|(_object_id, state)| after_seq.is_none_or(|min_seq| state.seq > min_seq));
-        states.truncate(limit);
         Ok(states)
     }
 
@@ -6764,6 +6775,39 @@ mod tests {
         let chain = run_async(state_store.read_chain(None, 2)).unwrap();
         assert_eq!(chain.len(), 2);
         assert_eq!(chain[1].1.seq, 1);
+    }
+
+    #[test]
+    fn chain_pages_keep_their_cursor_boundaries_and_verify_dropped_prefixes() {
+        let objects = store();
+        let adapter = test_store(objects.clone()).with_snapshot_every_entries(0);
+        let (first, _) = append_ok(&adapter, state(0, None, lease_id(1)));
+        let (second, _) = append_ok(&adapter, state(1, Some(first), lease_id(2)));
+        let (third, _) = append_ok(&adapter, state(2, Some(second), lease_id(3)));
+        append_ok(&adapter, state(3, Some(third), lease_id(4)));
+
+        for (cursor, limit, expected) in [
+            (None, 1, vec![0]),
+            (Some(0), 2, vec![1, 2]),
+            (Some(1), usize::MAX, vec![2, 3]),
+            (Some(u64::MAX), usize::MAX, vec![]),
+        ] {
+            let rows = run_async(adapter.read_chain(cursor, limit)).unwrap();
+            assert_eq!(
+                rows.into_iter()
+                    .map(|(_, state)| state.seq)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+
+        // The canonical root is already cached. Only replay can detect the
+        // missing ancestor, even though this cursor yields an empty page.
+        run_async(objects.delete(&first)).unwrap();
+        assert!(matches!(
+            run_async(adapter.read_chain(Some(u64::MAX), 1)),
+            Err(ConnectorStateStoreError::MissingHead(id)) if id == first
+        ));
     }
 
     #[test]
