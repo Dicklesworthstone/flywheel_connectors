@@ -36869,6 +36869,7 @@ fn task_access_failure(args: &TaskArgs, error: &workflow::TaskAccessError) -> Di
     };
     let (error_type, recoverable) = match error {
         workflow::TaskAccessError::Busy => ("task-in-use", true),
+        workflow::TaskAccessError::ApprovalInput(_) => ("task-approval-input", true),
         workflow::TaskAccessError::ExecutionBlocked(workflow::TaskExecutionState::Completed) => {
             ("task-already-executed", false)
         }
@@ -36878,10 +36879,15 @@ fn task_access_failure(args: &TaskArgs, error: &workflow::TaskAccessError) -> Di
         || "Inspect the workflow task store before retrying.".to_owned(),
         |id| format!("Inspect the retained evidence with `fwc task show {id}`."),
     )];
-    next_actions.push(if recoverable {
-        "Wait for the current task owner to finish, then inspect its state before trying again.".to_owned()
-    } else {
-        "Reconcile completed or unknown effects first. Explicitly create a new task only for intended new work; rebinding or approving this capsule cannot bypass the execution fence.".to_owned()
+    next_actions.push(match error {
+        workflow::TaskAccessError::Busy =>
+            "Wait for the current task owner to finish, then inspect its state before trying again.".to_owned(),
+        workflow::TaskAccessError::ApprovalInput(_) => format!(
+            "Review the current plan and payload, then approve them with `fwc task approve {}`.",
+            task_id.unwrap_or("<task-id>")
+        ),
+        workflow::TaskAccessError::ExecutionBlocked(_) =>
+            "Reconcile completed or unknown effects first. Explicitly create a new task only for intended new work; rebinding or approving this capsule cannot bypass the execution fence.".to_owned(),
     });
     let mut payload = json!({
         "status": "error",
@@ -37392,6 +37398,19 @@ fn begin_and_materialize_task(
 )> {
     let bindings = workflow::effective_bindings(task);
     let prepared = prepare_compiled_input(&task.compiled, Some(&bindings), explicit_host, true);
+    if approve && task.approval.workflow {
+        let input = prepared.as_ref().map_err(|error| {
+            workflow::TaskAccessError::ApprovalInput(error.message.clone())
+        })?;
+        let digest =
+            workflow::approval_plan_digest(&task.compiled, &bindings, input.payload.as_deref())?;
+        if task.approval.plan_digest.as_deref() != Some(digest.as_str()) {
+            return Err(workflow::TaskAccessError::ApprovalInput(
+                "The current workflow steps or payload have no matching saved approval.".to_owned(),
+            )
+            .into());
+        }
+    }
     let ticket = lease.begin_execution_with_context(
         trigger,
         if approve { "approve" } else { "simulate" },
@@ -47620,6 +47639,76 @@ deny_ptrace = true
             .unwrap();
         assert!(super::workflow::ready_for_execution(&task));
         task
+    }
+
+    #[test]
+    fn saved_approval_checks_the_dispatch_snapshot_before_opening_an_attempt() {
+        let temp = TempDir::new().unwrap();
+        let store = super::workflow::TaskStore::at_path(temp.path().join("task-state"));
+        let task = task_journal_fixture(&store);
+        let file = temp.path().join("input.json");
+        fs::write(&file, r#"{"query":"approved"}"#).unwrap();
+        store
+            .bind(
+                &task.id,
+                [("payload_file".to_owned(), file.display().to_string())],
+            )
+            .unwrap();
+        let approved = store.approve(&task.id).unwrap().unwrap();
+        let original = approved.approval.plan_digest.clone().unwrap();
+        let (endpoint, server, requests, stop) =
+            spawn_mock_host_sequence_with_observer(Vec::new(), |_, _| {});
+        let lease = store.lock_task(&task.id).unwrap();
+        let assert_refused = |task: &super::workflow::WorkflowTask| {
+            let error = super::begin_and_materialize_task(
+                &lease,
+                task,
+                "run",
+                true,
+                Some(&endpoint),
+                &LiveAuthArgs::default(),
+            )
+            .expect_err("a different approval must be refused");
+            assert!(matches!(
+                error.downcast_ref::<super::workflow::TaskAccessError>(),
+                Some(super::workflow::TaskAccessError::ApprovalInput(_))
+            ));
+            assert!(lease.load().unwrap().unwrap().execution_fence.is_none());
+        };
+
+        let mut legacy = approved.clone();
+        legacy.approval.plan_digest = None;
+        assert_refused(&legacy);
+        let mut changed = approved.clone();
+        changed.compiled.steps[0].argv.push("--different".to_owned());
+        assert_refused(&changed);
+        fs::write(&file, r#"{"query":"replacement"}"#).unwrap();
+        assert_refused(&approved);
+        fs::write(&file, "{").unwrap();
+        assert_refused(&approved);
+        drop(lease);
+        assert!(store.approve(&task.id).is_err());
+        assert_eq!(
+            store.load(&task.id).unwrap().unwrap().approval.plan_digest.as_ref(),
+            Some(&original)
+        );
+        fs::write(&file, r#"{"query":"replacement"}"#).unwrap();
+        let renewed = store.approve(&task.id).unwrap().unwrap();
+        let bindings = super::workflow::effective_bindings(&renewed);
+        let prepared =
+            super::prepare_compiled_input(&renewed.compiled, Some(&bindings), Some(&endpoint), true)
+                .unwrap();
+        let expected = super::workflow::approval_plan_digest(
+            &renewed.compiled,
+            &bindings,
+            prepared.payload.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(renewed.approval.plan_digest.as_deref(), Some(expected.as_str()));
+        assert_ne!(expected, original);
+        stop.send(()).unwrap();
+        server.join().unwrap();
+        assert!(requests.lock().unwrap().is_empty());
     }
 
     fn task_journal_fixture_path(store: &super::workflow::TaskStore, task_id: &str) -> PathBuf {

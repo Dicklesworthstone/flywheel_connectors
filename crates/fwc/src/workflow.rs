@@ -65,6 +65,39 @@ impl WorkflowRequest {
 pub struct ApprovalState {
     pub workflow: bool,
     pub approved_at: Option<String>,
+    /// Commits approval to the executable steps, bindings and snapshotted input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_digest: Option<String>,
+}
+
+pub(crate) fn approval_plan_digest(
+    compiled: &CompiledIntent,
+    bindings: &BTreeMap<String, String>,
+    payload: Option<&str>,
+) -> Result<String> {
+    let steps: Vec<_> = compiled
+        .steps
+        .iter()
+        .map(|step| {
+            (
+                step.ordinal,
+                &step.command,
+                &step.argv,
+                step.side_effecting,
+                step.approval_required,
+            )
+        })
+        .collect();
+    let encoded = zeroize::Zeroizing::new(serde_json::to_vec(&(
+        compiled.chosen_connector.as_ref().map(|connector| &connector.id),
+        &compiled.zone,
+        steps,
+        bindings,
+        payload,
+    ))?);
+    let mut hasher = blake3::Hasher::new_derive_key("fcp.fwc.task-approval-plan.v1");
+    hasher.update(&encoded);
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -329,12 +362,14 @@ impl TaskExecutionState {
 #[derive(Debug)]
 pub enum TaskAccessError {
     Busy,
+    ApprovalInput(String),
     ExecutionBlocked(TaskExecutionState),
 }
 
 impl std::fmt::Display for TaskAccessError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::ApprovalInput(message) => formatter.write_str(message),
             Self::Busy => formatter.write_str("the workflow capsule is already in use"),
             Self::ExecutionBlocked(TaskExecutionState::Completed) => formatter.write_str(
                 "this workflow capsule has already executed; inspect its evidence and explicitly create a new task for new work",
@@ -929,6 +964,14 @@ impl TaskStore {
         task.approval.workflow = true;
         task.approval.approved_at = Some(now_rfc3339());
         recompute_task(&mut task, true);
+        let bindings = effective_bindings(&task);
+        let payload = crate::load_compiled_workflow_payload(Some(&bindings))
+            .map_err(|error| TaskAccessError::ApprovalInput(error.message))?;
+        task.approval.plan_digest = Some(approval_plan_digest(
+            &task.compiled,
+            &bindings,
+            payload.as_deref(),
+        )?);
         self.save(&task)?;
         Ok(Some(task))
     }
@@ -2380,8 +2423,7 @@ fn reset_resolution_state(task: &mut WorkflowTask) {
 }
 
 fn reset_approval(task: &mut WorkflowTask) {
-    task.approval.workflow = false;
-    task.approval.approved_at = None;
+    task.approval = ApprovalState::default();
 }
 
 fn advance_revision(task: &mut WorkflowTask) -> Result<()> {
@@ -6125,6 +6167,7 @@ mod tests {
         let state = super::ApprovalState {
             workflow: true,
             approved_at: Some("2026-03-07T12:00:00Z".to_owned()),
+            ..Default::default()
         };
         let json_str = serde_json::to_string(&state).expect("serialize should succeed");
         let deserialized: super::ApprovalState =
