@@ -367,7 +367,7 @@ fn concurrent_reservations_cannot_spend_the_same_remaining_bytes() {
                 let ledger = Arc::clone(&ledger);
                 let token = token.clone();
                 let request = &request;
-                threads.spawn(move || ledger.admit_bounded(token, request, 1_000).is_ok())
+                threads.spawn(move || ledger.admit_bounded(token, request, 1_000, None).is_ok())
             })
             .collect();
         handles
@@ -583,4 +583,48 @@ fn timely_guarded_completion_matches_existing_settlement_accounting() {
     let permit = session.admit_bounded(&request, &[], 1_000).unwrap();
     permit.finish_response(&reply).unwrap();
     assert_eq!(totals(&session), (2, 2 * cost));
+}
+
+#[test]
+fn expired_admission_never_spends_a_call_or_creates_an_account() {
+    let (session, _, mut request) = fixture(Some(1), Some(LIMIT));
+    request.deadline_ms = Some(0);
+    let error = session.admit_bounded(&request, &[], 1_000).unwrap_err();
+    assert!(error.to_string().contains("before provider dispatch"));
+    assert!(ledger(&session).lock().unwrap().is_empty());
+    request.deadline_ms = None;
+    session
+        .admit_bounded(&request, &[], 1_000)
+        .unwrap()
+        .finish_response(&response(&request))
+        .unwrap();
+}
+
+#[test]
+fn ordinary_completion_and_later_caller_deadlines_observe_the_admitted_deadline() {
+    let (session, _, mut request) = fixture(Some(2), Some(LIMIT));
+    request.deadline_ms = Some(60_000);
+    let earliest = Instant::now() + std::time::Duration::from_secs(60);
+    let mut first = session.admit_bounded(&request, &[], 1_000).unwrap();
+    let mut second = session.admit_bounded(&request, &[], 1_000).unwrap();
+    let latest = Instant::now() + std::time::Duration::from_secs(60);
+    let charged = totals(&session);
+    // Check the actual admission timestamp, then model both clocks expiring
+    // without depending on wall-clock sleeps or CI scheduling speed.
+    for permit in [&mut first, &mut second] {
+        let completion = permit.completion.as_mut().unwrap();
+        assert!((earliest..=latest).contains(&completion.deadline.unwrap()));
+        completion.deadline = Some(Instant::now());
+    }
+    let reply = response(&request);
+    assert_unknown(first.finish_response(&reply).unwrap_err());
+    assert_unknown(
+        second
+            .finish_response_before_deadline(
+                &reply,
+                Instant::now() + std::time::Duration::from_secs(60),
+            )
+            .unwrap_err(),
+    );
+    assert_eq!(totals(&session), charged);
 }

@@ -11,7 +11,7 @@
 
 use std::io::{self, Write};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use fcp_core::{
     BoundVerified, CapabilityToken, FcpError, FcpResult, InvokeRequest, InvokeResponse,
@@ -24,6 +24,7 @@ use crate::prelude::StandaloneSession;
 
 pub(super) struct Completion {
     request_id: RequestId,
+    deadline: Option<Instant>,
     limit: u64,
     reservation: Option<Reservation>,
 }
@@ -47,6 +48,8 @@ impl StandaloneSession {
     /// Call [`StandaloneInvocation::finish_response`] on the complete response
     /// before releasing it. A failed, cancelled, leaked or dropped invocation
     /// retains its entire reservation; no destructor must run for safety.
+    /// The request deadline starts at entry and follows the witness through
+    /// final response settlement. Connectors still bound their own provider I/O.
     ///
     /// Bytes are compact JSON FCP message bytes, including IDs, metadata and
     /// token serialization. This is not physical transport/provider-byte or
@@ -64,6 +67,16 @@ impl StandaloneSession {
         resource_uris: &[String],
         max_response_bytes: u64,
     ) -> FcpResult<StandaloneInvocation> {
+        let started_at = Instant::now();
+        let deadline = request
+            .deadline_ms
+            .map(|ms| {
+                started_at
+                    .checked_add(Duration::from_millis(ms))
+                    .ok_or_else(|| invalid("Invocation deadline overflows the monotonic clock"))
+            })
+            .transpose()?;
+        require_admission_deadline(deadline)?;
         if request.r#type != "invoke" || request.id.0.is_empty() {
             return Err(invalid(
                 "Bounded admission requires an invoke request with a non-empty ID",
@@ -83,7 +96,7 @@ impl StandaloneSession {
             .as_ref()
             .ok_or(FcpError::NotHandshaken)?
             .usage
-            .admit_bounded(token, request, max_response_bytes)
+            .admit_bounded(token, request, max_response_bytes, deadline)
     }
 }
 
@@ -98,7 +111,7 @@ impl StandaloneInvocation {
     /// Check the complete response before releasing it and settle unused bytes.
     ///
     /// Consumes this non-Clone witness exactly once. The response must have the
-    /// admitted request ID and fit the reservation. Successful settlement only
+    /// admitted request ID, fit the reservation and meet the admitted deadline. Successful settlement only
     /// releases unused response bytes, never request bytes or a charged call.
     /// A valid error response is checked but retains its full reservation.
     /// Legacy admissions without a byte constraint have nothing to settle.
@@ -139,6 +152,11 @@ impl StandaloneInvocation {
         let Some(completion) = self.completion else {
             return require_response_deadline(deadline);
         };
+        let deadline = match (completion.deadline, deadline) {
+            (Some(admitted), Some(caller)) => Some(admitted.min(caller)),
+            (admitted, caller) => admitted.or(caller),
+        };
+        require_response_deadline(deadline)?;
         if response.r#type != "response" || response.id != completion.request_id {
             return Err(output_unknown());
         }
@@ -170,6 +188,7 @@ impl UsageLedger {
         token: CapabilityToken<BoundVerified>,
         request: &InvokeRequest,
         max_response_bytes: u64,
+        deadline: Option<Instant>,
     ) -> FcpResult<StandaloneInvocation> {
         if max_response_bytes == 0 {
             return Err(invalid(
@@ -180,16 +199,26 @@ impl UsageLedger {
         scope.check_key(request.idempotency_key.as_deref())?;
         // A result containing the single digit 0 is the smallest successful
         // response envelope. Do not execute work that cannot return even this.
-        let minimum_response = json_bytes(
+        let minimum_response = json_bytes_before_deadline(
             &InvokeResponse::ok(request.id.clone(), serde_json::Value::from(0)),
             max_response_bytes,
+            deadline,
         )
-        .map_err(|()| invalid("Response cap cannot fit a complete FCP response"))?;
+        .map_err(|()| {
+            admission_error(
+                deadline,
+                invalid("Response cap cannot fit a complete FCP response"),
+            )
+        })?;
         // Derive bytes from the actual complete message, not a field supplied
         // by its caller. Counting is allocation-free and outside the ledger lock.
         let request_bytes = match scope.constraints.max_bytes {
-            Some(limit) => json_bytes(request, limit)
-                .map_err(|()| denied("Invocation request exceeds the signed byte budget"))?,
+            Some(limit) => json_bytes_before_deadline(request, limit, deadline).map_err(|()| {
+                admission_error(
+                    deadline,
+                    denied("Invocation request exceeds the signed byte budget"),
+                )
+            })?,
             None => 0,
         };
         let mut entries = self.lock()?;
@@ -223,6 +252,9 @@ impl UsageLedger {
         } else {
             0
         };
+        // Lock acquisition and serialization spend the original budget.
+        // Reject expired work before allocating an account or debiting it.
+        require_admission_deadline(deadline)?;
         let mut reservation = None;
         if scope.constraints.max_calls.is_some() || scope.constraints.max_bytes.is_some() {
             let key = scope
@@ -262,6 +294,7 @@ impl UsageLedger {
             token,
             completion: Some(Completion {
                 request_id: request.id.clone(),
+                deadline,
                 limit: response_limit,
                 reservation,
             }),
@@ -293,6 +326,7 @@ impl Reservation {
 
 /// Count the actual serializer output without allocating a second payload.
 /// Stop serialization immediately when the limit is exceeded.
+#[cfg(test)]
 fn json_bytes(value: &impl Serialize, limit: u64) -> Result<u64, ()> {
     json_bytes_before_deadline(value, limit, None)
 }
@@ -338,6 +372,21 @@ fn json_bytes_before_deadline(
         return Err(());
     }
     Ok(counter.used)
+}
+
+fn require_admission_deadline(deadline: Option<Instant>) -> FcpResult<()> {
+    if deadline.is_some_and(|at| Instant::now() >= at) {
+        return Err(invalid(
+            "Invocation deadline expired before provider dispatch",
+        ));
+    }
+    Ok(())
+}
+
+fn admission_error(deadline: Option<Instant>, fallback: FcpError) -> FcpError {
+    require_admission_deadline(deadline)
+        .err()
+        .unwrap_or(fallback)
 }
 
 fn require_response_deadline(deadline: Option<Instant>) -> FcpResult<()> {
