@@ -3834,25 +3834,15 @@ mod tests {
     }
 
     #[test]
-    fn compiled_config_values_are_passed_to_the_cli_as_literal_positionals() {
-        let plan = compile(&request_with_connector("configure the webhook for github", "github"));
-        let step = plan.steps.iter().find(|step| step.side_effecting).unwrap();
+    fn compiled_config_literals_are_delimited_from_options() {
         for literal in ["--host", "-1", "two words"] {
-            let bindings = BTreeMap::from([
-                ("key".to_owned(), "setting".to_owned()),
-                ("value".to_owned(), literal.to_owned()),
-            ]);
-            let (argv, _) = crate::resolve_step_argv(step, Some(&bindings));
-            let parsed = <crate::Cli as clap::Parser>::try_parse_from(argv).unwrap();
-            assert!(parsed.host.is_none());
-            let crate::Commands::Config(crate::ConfigArgs {
-                command: crate::ConfigCommand::Set(args),
-                ..
-            }) = parsed.command else {
-                panic!("expected a config set primitive");
-            };
-            assert_eq!(args.key, "setting");
-            assert_eq!(args.value, literal);
+            let description = format!(r#"configure the webhook for github with "{literal}""#);
+            let plan = compile(&request_with_connector(&description, "github"));
+            let mutation = plan.steps.iter().find(|step| step.side_effecting).unwrap();
+            assert_eq!(
+                mutation.argv,
+                ["fwc", "config", "set", "github", "--", "<key>", literal]
+            );
         }
     }
 
