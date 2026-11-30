@@ -1986,9 +1986,8 @@ impl MeshNode {
                 }
             };
         }
-        self.admission
-            .set_authenticated(peer, authenticated, now_ms);
-
+        // A verified object signature authenticates this request only. Session
+        // registration owns the persistent authentication state for a peer.
         let validated = match self.symbol_requests.validate_request(
             request,
             authenticated,
@@ -4441,7 +4440,11 @@ mod tests {
         })
         .expect("runtime");
 
-        assert!(result.is_ok());
+        let response = result.expect("signed request should be admitted");
+        assert_eq!(response.symbol_count(), 2);
+        assert!(!node.is_peer_authenticated(&peer_id));
+        let usage = node.admission.get_usage(&peer_id).expect("metered request");
+        assert!(usage.bytes_in_window > 0);
     }
 
     #[test]

@@ -330,6 +330,11 @@ impl SymbolRequestHandler {
         // still permits responses up to `require_proof_of_need_above`, so helper
         // enforcement stays aligned with the symbol-request threshold semantics.
         let has_proof_of_need = request.has_proof_of_need();
+        if !has_proof_of_need && max_response_symbols > self.policy.require_proof_of_need_above {
+            return Err(SymbolRequestError::AdmissionRejected(
+                AdmissionError::ProofOfNeedRequired,
+            ));
+        }
         let amplification_request_symbols = if has_proof_of_need {
             request.missing_hint.as_ref().map_or(1, |hints| {
                 u32::try_from(hints.len()).unwrap_or(u32::MAX).max(1)
@@ -342,30 +347,13 @@ impl SymbolRequestHandler {
                 self.policy.require_proof_of_need_above.div_ceil(max_factor)
             }
         };
-        match admission.check_amplification(
+        admission.check_amplification(
             peer,
             amplification_request_symbols,
             max_response_symbols,
             is_authenticated,
             has_proof_of_need,
-        ) {
-            Err(AdmissionError::AmplificationViolation { .. })
-                if !has_proof_of_need
-                    && max_response_symbols > self.policy.require_proof_of_need_above =>
-            {
-                warn!(
-                    peer = %peer,
-                    requested = max_response_symbols,
-                    authenticated = is_authenticated,
-                    "large request without proof-of-need"
-                );
-                return Err(SymbolRequestError::AdmissionRejected(
-                    AdmissionError::ProofOfNeedRequired,
-                ));
-            }
-            Err(err) => return Err(SymbolRequestError::AdmissionRejected(err)),
-            Ok(()) => {}
-        }
+        )?;
 
         // Debit the budget only after all post-check_admission policy gates
         // have accepted the request so rejected requests remain side-effect free.
@@ -955,14 +943,21 @@ mod tests {
     fn reject_authenticated_request_above_custom_proof_threshold_without_hint() {
         let policy = SymbolRequestPolicy {
             max_authenticated_response: 500,
-            require_proof_of_need_above: 200,
+            require_proof_of_need_above: 203,
             ..SymbolRequestPolicy::default()
         };
         let handler = SymbolRequestHandler::new(policy);
-        let mut admission = AdmissionController::with_default_policy();
+        let mut admission = AdmissionController::new(crate::admission::AdmissionPolicy {
+            max_amplification_factor: 10,
+            ..crate::admission::AdmissionPolicy::default()
+        });
         let peer = NodeId::new("peer-auth-custom-threshold");
 
-        let request = test_symbol_request(201, None);
+        let at_limit = test_symbol_request(203, None);
+        handler
+            .validate_request(&at_limit, true, &mut admission, &peer, 0, 64)
+            .expect("exact limit should be admitted");
+        let request = test_symbol_request(204, None);
         let result = handler.validate_request(&request, true, &mut admission, &peer, 0, 64);
 
         assert!(matches!(
