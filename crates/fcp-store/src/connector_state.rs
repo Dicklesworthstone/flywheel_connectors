@@ -3024,8 +3024,32 @@ impl FcpStoreConnectorStateStore {
     }
 
     async fn put_idempotent(&self, stored: StoredObject) -> Result<()> {
+        let object_id = stored.object_id;
         match self.object_store.put(stored).await {
-            Ok(()) | Err(ObjectStoreError::AlreadyExists(_)) => Ok(()),
+            Ok(()) => Ok(()),
+            Err(ObjectStoreError::AlreadyExists(_)) => {
+                // Keyless stores can attest occupancy, but only this adapter can
+                // verify the existing bytes against the ID it just derived.
+                let existing = self.object_store.get(&object_id).await?;
+                let computed = StoredObject::derive_id(
+                    &existing.header,
+                    &existing.body,
+                    &self.object_id_key,
+                )?;
+                if computed != object_id {
+                    return Err(ConnectorStateStoreError::ContentIdMismatch {
+                        claimed: object_id,
+                        computed,
+                    });
+                }
+                if existing.object_id != computed {
+                    return Err(ConnectorStateStoreError::ContentIdMismatch {
+                        claimed: existing.object_id,
+                        computed,
+                    });
+                }
+                Ok(())
+            }
             Err(err) => Err(err.into()),
         }
     }
@@ -4498,6 +4522,55 @@ mod tests {
         }
         let root = run_async(state_store.read_root()).unwrap().unwrap().1;
         assert!(root.head.is_some());
+    }
+
+    #[test]
+    fn append_verifies_existing_state_before_publishing_a_durable_root() {
+        let directory = tempfile::TempDir::new().unwrap();
+        for checkpoint_after_ops in [0, 1] {
+            let mut config = DurableObjectStoreConfig::new(
+                directory.path().join(checkpoint_after_ops.to_string()),
+            );
+            config.checkpoint_after_ops = checkpoint_after_ops;
+            config.mac_key = Some([0x41; 32]);
+            let candidate = state(0, None, lease_id(1));
+            let expected = {
+                let objects = Arc::new(DurableObjectStore::open(config.clone()).unwrap());
+                let adapter = test_store(objects.clone());
+                let expected = adapter
+                    .stored_object(&candidate.header, &candidate, RetentionClass::Pinned)
+                    .unwrap();
+                let mut damaged = expected.clone();
+                damaged.body.push(0);
+                run_async(objects.put(damaged)).unwrap();
+                expected
+            };
+            {
+                let objects = Arc::new(DurableObjectStore::open(config.clone()).unwrap());
+                let adapter = test_store(objects.clone());
+                let error = run_async(adapter.append_object(candidate.clone())).unwrap_err();
+                assert!(matches!(
+                    error,
+                    ConnectorStateStoreError::ContentIdMismatch { claimed, .. }
+                        if claimed == expected.object_id
+                ));
+                assert!(run_async(adapter.read_root()).unwrap().is_none());
+                assert_eq!(
+                    run_async(objects.list_zone(&zone_id())),
+                    [expected.object_id]
+                );
+
+                // An exact orphan is an ordinary retry after an interrupted root write.
+                run_async(objects.delete(&expected.object_id)).unwrap();
+                run_async(objects.put(expected.clone())).unwrap();
+                assert_eq!(append_ok(&adapter, candidate.clone()).0, expected.object_id);
+            }
+            let reopened = test_store(Arc::new(DurableObjectStore::open(config).unwrap()));
+            assert_eq!(
+                run_async(reopened.read_chain(None, 1)).unwrap()[0].0,
+                expected.object_id
+            );
+        }
     }
 
     #[test]
