@@ -134,7 +134,11 @@ Configure storage before registering production endpoints. The storage directory
 
 The example shows ordinary recovery. Provision a separate random 32-byte encryption key, stored as exactly 32 raw bytes or 64 hexadecimal characters in a private key file. Keep the directory private to the receiver's operating-system account and keep the key separate from stored ciphertext. Endpoint administration still needs the independent `approval_public_key` described above.
 
-Set `initialize: true` only for the first creation of a new empty store, then change it to `false` for later starts. Initialization is create-only and refuses an existing store. Ordinary recovery never initializes missing state and never substitutes an empty receiver for corrupt, truncated, or unauthenticated data. There is no automatic journal-tail repair. Preserve the original files for operator recovery if opening fails.
+Set `initialize: true` only for the first creation of a new empty store, then change it to `false` for later starts. Initialization is create-only and refuses an existing store. Ordinary recovery authenticates the complete checkpoint and every recovered event. The private store identity commits to the last synchronized journal head. Dropping an acknowledged record, including a whole final frame, causes opening to fail. A complete authentic append interrupted before its acknowledgement can be recovered and deduplicated on retry.
+
+The receiver automatically upgrades a valid legacy identity on its first successful reopen. Earlier receiver binaries cannot open the upgraded identity. Preserve the key and the entire store directory together when making a backup.
+
+A partial final append immediately after the sealed head can be recovered automatically. The receiver synchronizes its encrypted trailing bytes, original journal header, and byte offset in the owner-only `last-interrupted-append.bin` before removing that incomplete suffix. This file retains the most recent incident. Recovery fails on missing committed bytes, unauthenticated complete frames, and partial tails in legacy stores without a sealed head.
 
 The journal authenticates the exact configured zone and public base URL. Reopening under another zone, another public namespace, or a different key fails. A successful handshake must also select the stored zone. Namespace changes need a deliberate migration into a separate store; they cannot silently rebase retained endpoint URLs and Twilio signature destinations.
 
@@ -142,7 +146,7 @@ One process holds the store's exclusive writer lock for its entire writable life
 
 Restart and same-store reconfiguration preserve endpoint IDs, signing secrets, both replay indexes, arrival sequences, eviction history, and polling-cursor authentication. A fresh session still requires fresh instance-bound capabilities; persisted receiver state does not preserve old process authority. Graceful shutdown releases the lock and live state while retaining committed files.
 
-This persistence protects local restart and recovery. It does not replicate data to another host, establish a canonical writer lease, or detect replacement of the entire directory by an older otherwise-valid copy. Existing host singleton ownership, lease fencing, and stateful replacement restrictions continue to apply.
+This persistence protects local restart and detects journal rollback relative to the separately synchronized identity. It does not replicate data to another host, establish a canonical writer lease, or detect replacement of the entire directory by an older otherwise-valid copy. Existing host singleton ownership, lease fencing, and stateful replacement restrictions continue to apply.
 
 Without `storage`, endpoint setup and read operations remain available, but ordinary event ingest is refused. Authenticated Slack URL verification can still return its challenge because it creates no event. Development fixtures can explicitly set `allow_ephemeral_ingest: true`; health reports the ephemeral mode, and restart or reconfiguration discards its accepted events, replay protection, and cursors.
 
