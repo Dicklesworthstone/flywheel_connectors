@@ -24,13 +24,27 @@ const TEST_FAKE_ERRORS_OSASCRIPT: &str = "__fcp_apple_reminders_fake_errors_osas
 #[cfg(test)]
 const TEST_FAKE_ERRORS_OSASCRIPT_PATH: &str = "/tmp/fcp-apple-reminders-osascript-e2e-errors";
 
+// Encode Apple event results before osascript prints them. Text delimiters can
+// occur in titles, bodies and container names, and list-to-text coercion can
+// concatenate adjacent records.
+const JSON_PRELUDE: &str = r#"use framework "Foundation"
+use scripting additions
+
+on encodeResult(resultItems)
+  set resultData to current application's NSJSONSerialization's dataWithJSONObject:resultItems options:0 |error|:(missing value)
+  if resultData is missing value then error "Cannot encode application result"
+  set resultText to current application's NSString's alloc()'s initWithData:resultData encoding:(current application's NSUTF8StringEncoding)
+  return resultText as text
+end encodeResult
+"#;
+
 const LIST_LISTS_SCRIPT: &str = r#"
 tell application "Reminders"
   set outputLines to {}
   repeat with theList in lists
-    set end of outputLines to ((id of theList as text) & tab & (name of theList as text))
+    set end of outputLines to {(id of theList as text), (name of theList as text)}
   end repeat
-  return outputLines as text
+  return my encodeResult(outputLines)
 end tell
 "#;
 
@@ -45,12 +59,12 @@ on run argv
         repeat with theReminder in reminders of theList
           set dueText to ""
           if due date of theReminder is not missing value then set dueText to (due date of theReminder as text)
-          set end of outputLines to ((id of theReminder as text) & tab & (name of theReminder as text) & tab & (name of theList as text) & tab & ((completed of theReminder) as text) & tab & dueText)
+          set end of outputLines to {(id of theReminder as text), (name of theReminder as text), (name of theList as text), ((completed of theReminder) as text), dueText}
         end repeat
       end if
     end repeat
   end tell
-  return outputLines as text
+  return my encodeResult(outputLines)
 end run
 "#;
 
@@ -65,7 +79,7 @@ on run argv
       set targetList to list requestedList
     end if
     set createdReminder to make new reminder at end of reminders of targetList with properties {name:reminderTitle}
-    return (id of createdReminder as text) & tab & (name of createdReminder as text) & tab & (name of targetList as text)
+    return my encodeResult({(id of createdReminder as text), (name of createdReminder as text), (name of targetList as text)})
   end tell
 end run
 "#;
@@ -78,7 +92,7 @@ on run argv
       repeat with theReminder in reminders of theList
         if (id of theReminder as text) is reminderId then
           set completed of theReminder to true
-          return (id of theReminder as text) & tab & (name of theReminder as text) & tab & "true"
+          return my encodeResult({(id of theReminder as text), (name of theReminder as text), ((completed of theReminder) as text)})
         end if
       end repeat
     end repeat
@@ -100,38 +114,28 @@ pub struct AppleRemindersClient {
     subprocess_timeout: Duration,
 }
 
-fn normalize_script_output(raw: &str) -> String {
-    raw.replace("\r\n", "\n").replace('\r', "\n")
+fn decode_result<T: serde::de::DeserializeOwned>(raw: &str) -> AppleRemindersResult<T> {
+    serde_json::from_str(raw)
+        .map_err(|_| AppleRemindersError::Parse("Invalid or incomplete Reminders result".into()))
 }
 
-fn parse_list_output(raw: &str) -> Vec<Value> {
-    let normalized = normalize_script_output(raw);
-    normalized
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .filter_map(|line| {
-            let mut parts = line.split('\t');
-            Some(json!({
-                "id": parts.next()?,
-                "name": parts.next()?,
-            }))
-        })
-        .collect()
+fn parse_list_output(raw: &str) -> AppleRemindersResult<Vec<Value>> {
+    let rows: Vec<[String; 2]> = decode_result(raw)?;
+    Ok(rows
+        .into_iter()
+        .map(|[id, name]| json!({ "id": id, "name": name }))
+        .collect())
 }
 
-fn parse_reminder_output(raw: &str) -> Vec<Value> {
-    let normalized = normalize_script_output(raw);
-    normalized
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .filter_map(|line| {
-            let mut parts = line.split('\t');
-            Some(json!({
-                "id": parts.next()?,
-                "title": parts.next()?,
-                "list": parts.next()?,
-                "completed": parts.next()? == "true",
-                "due": parts.next().unwrap_or(""),
+fn parse_reminder_output(raw: &str) -> AppleRemindersResult<Vec<Value>> {
+    let rows: Vec<[String; 5]> = decode_result(raw)?;
+    rows.into_iter()
+        .map(|[id, title, list, completed, due]| {
+            let completed = completed.parse::<bool>().map_err(|_| {
+                AppleRemindersError::Parse("Invalid completion state from Reminders".into())
+            })?;
+            Ok(json!({
+                "id": id, "title": title, "list": list, "completed": completed, "due": due,
             }))
         })
         .collect()
@@ -219,8 +223,8 @@ impl AppleRemindersClient {
                 String::from_utf8_lossy(&output.stderr).trim().to_string(),
             ));
         }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        Ok(normalize_script_output(stdout.as_ref()).trim().to_string())
+        String::from_utf8(output.stdout)
+            .map_err(|_| AppleRemindersError::Parse("Invalid UTF-8 from Reminders".into()))
     }
 
     fn build_command(&self, invocation: ScriptInvocation) -> Command {
@@ -240,7 +244,7 @@ impl AppleRemindersClient {
         };
         #[cfg(not(test))]
         let mut command = Command::new(crate::types::DEFAULT_OSASCRIPT_PATH);
-        command.arg("-e").arg(invocation.script);
+        command.arg("-e").arg(format!("{JSON_PRELUDE}\n{}", invocation.script));
         if !invocation.args.is_empty() {
             command.arg("--");
             for arg in invocation.args {
@@ -252,13 +256,13 @@ impl AppleRemindersClient {
 
     pub fn list_lists(&self) -> AppleRemindersResult<Value> {
         let raw = self.run_invocation(self.list_lists_invocation())?;
-        let lists = parse_list_output(&raw);
+        let lists = parse_list_output(&raw)?;
         Ok(json!({ "lists": lists }))
     }
 
     pub fn list_reminders(&self, list_name: Option<&str>) -> AppleRemindersResult<Value> {
         let raw = self.run_invocation(self.list_reminders_invocation(list_name))?;
-        let reminders = parse_reminder_output(&raw);
+        let reminders = parse_reminder_output(&raw)?;
         Ok(json!({ "reminders": reminders }))
     }
 
@@ -273,12 +277,11 @@ impl AppleRemindersClient {
             ));
         }
         let raw = self.run_invocation(self.create_reminder_invocation(title, list_name))?;
-        let mut parts = raw.split('\t');
-        Ok(json!({
-            "id": parts.next().ok_or_else(|| AppleRemindersError::Parse("Missing reminder id".into()))?,
-            "title": parts.next().ok_or_else(|| AppleRemindersError::Parse("Missing reminder title".into()))?,
-            "list": parts.next().ok_or_else(|| AppleRemindersError::Parse("Missing reminder list".into()))?,
-        }))
+        let [id, title, list]: [String; 3] = decode_result(&raw)?;
+        if id.is_empty() {
+            return Err(AppleRemindersError::Parse("Created reminder has no id".into()));
+        }
+        Ok(json!({ "id": id, "title": title, "list": list }))
     }
 
     pub fn complete_reminder(&self, reminder_id: &str) -> AppleRemindersResult<Value> {
@@ -288,12 +291,11 @@ impl AppleRemindersClient {
             ));
         }
         let raw = self.run_invocation(self.complete_reminder_invocation(reminder_id))?;
-        let mut parts = raw.split('\t');
-        Ok(json!({
-            "id": parts.next().ok_or_else(|| AppleRemindersError::Parse("Missing reminder id".into()))?,
-            "title": parts.next().ok_or_else(|| AppleRemindersError::Parse("Missing reminder title".into()))?,
-            "completed": parts.next().unwrap_or("false") == "true",
-        }))
+        let [id, title, completed]: [String; 3] = decode_result(&raw)?;
+        if id != reminder_id || completed != "true" {
+            return Err(AppleRemindersError::Parse("Reminder completion was not confirmed".into()));
+        }
+        Ok(json!({ "id": id, "title": title, "completed": true }))
     }
 }
 
@@ -433,7 +435,7 @@ case "$*" in
   *FCP_FAKE_NONZERO*) printf 'bounded stderr redacted\n' >&2; exit 7 ;;
   *FCP_FAKE_TIMEOUT*) exec /bin/sleep 30 ;;
   *FCP_FAKE_LARGE_STDERR*) dd if=/dev/zero bs=1024 count=1030 2>/dev/null | tr '\000' x >&2; exit 9 ;;
-  *) printf 'rem-1\tFake Reminder\tPersonal\n'; exit 0 ;;
+  *) printf '["rem-1","Fake Reminder","Personal"]\n'; exit 0 ;;
 esac
 "#,
             shell_quote(&argv_log)
@@ -638,7 +640,7 @@ esac
             "pass",
             &json!({
                 "argv_record_count": argv.lines().count(),
-                "stdout_shape": "id-title-list-tab-separated",
+                "stdout_shape": "json-reminder-summary",
                 "malicious_payload_inert": true,
             }),
         );
@@ -762,77 +764,44 @@ esac
     }
 
     #[test]
-    fn normalize_script_output_accepts_carriage_returns() {
-        assert_eq!(normalize_script_output("a\rb\r\nc\n"), "a\nb\nc\n");
+    #[cfg(target_os = "macos")]
+    fn real_osascript_preserves_record_boundaries_without_opening_reminders() {
+        let client = client_no_list();
+        let name = "Work\t旅行\r\n ";
+        let raw = client.run_checked_invocation(ScriptInvocation {
+            script: "on run argv\nreturn my encodeResult({{\"1\", item 1 of argv}, {\"2\", \"Inbox\"}})\nend run",
+            args: vec![name.into()],
+        }).unwrap();
+        let lists = parse_list_output(&raw).unwrap();
+        assert_eq!(lists, vec![json!({"id":"1","name":name}), json!({"id":"2","name":"Inbox"})]);
     }
 
     #[test]
-    fn parse_list_output_handles_carriage_return_delimited_records() {
-        let lists = parse_list_output(
-            "36B7BEE9-47C2-4B22-A513-D05ACF76D8DE\tReminders\rA1B2C3D4\tShopping\r",
-        );
-
-        assert_eq!(lists.len(), 2);
-        assert_eq!(lists[0]["name"], "Reminders");
-        assert_eq!(lists[1]["name"], "Shopping");
-    }
-
-    #[test]
-    fn parse_list_output_matches_live_artifact_separator_shape() {
-        let lists = parse_list_output(concat!(
-            "36B7BEE9-47C2-4B22-A513-D05ACF76D8DE\tReminders\r",
-            "6A48664C-BCEB-4368-87B6-B8AB9EF4501D\tShopping\r",
-        ));
-
-        assert_eq!(lists.len(), 2);
-        assert_eq!(lists[0]["id"], "36B7BEE9-47C2-4B22-A513-D05ACF76D8DE");
-        assert_eq!(lists[0]["name"], "Reminders");
-        assert_eq!(lists[1]["id"], "6A48664C-BCEB-4368-87B6-B8AB9EF4501D");
-        assert_eq!(lists[1]["name"], "Shopping");
-    }
-
-    #[test]
-    fn parse_reminder_output_handles_carriage_return_delimited_records() {
-        let reminders = parse_reminder_output(concat!(
-            "x-apple-reminder://D5C7ED01\tPay Caterine\tReminders\tfalse\tFriday, October 3, 2025 at 6:00:00 PM\r",
-            "x-apple-reminder://5C3420C7\tFCP Mac E2E Reminder Default 20260325T192752\tReminders\ttrue\t\r",
-        ));
-
+    fn records_preserve_list_names_and_completed_reminders() {
+        let name = "Shopping\t旅行\r\n ";
+        let title = "First line\n\"second\"";
+        let lists = parse_list_output(&json!([["L1", name], ["L2", "Personal"]]).to_string())
+            .expect("complete lists");
+        assert_eq!(lists[0]["name"], name);
+        assert_eq!(lists[1]["id"], "L2");
+        let rows = json!([
+            ["R1", title, name, "false", "Friday 6:00 PM"],
+            ["R2", title, name, "true", ""],
+        ]);
+        let reminders = parse_reminder_output(&rows.to_string()).expect("complete reminders");
         assert_eq!(reminders.len(), 2);
-        assert_eq!(reminders[0]["due"], "Friday, October 3, 2025 at 6:00:00 PM");
-        assert_eq!(
-            reminders[1]["title"],
-            "FCP Mac E2E Reminder Default 20260325T192752"
-        );
-        assert_eq!(reminders[1]["due"], "");
+        assert_eq!(reminders[1], json!({
+            "id": "R2", "list": name, "title": title, "completed": true, "due": ""
+        }));
+        assert!(parse_reminder_output("[]").unwrap().is_empty());
     }
 
     #[test]
-    fn parse_reminder_output_matches_live_artifact_separator_shape() {
-        let reminders = parse_reminder_output(concat!(
-            "x-apple-reminder://D5C7ED01-AE69-4BC9-B5AA-A2FE8AC2B047\tPay Caterine\tReminders\tfalse\tFriday, October 3, 2025 at 6:00:00\u{202f}PM\r",
-            "x-apple-reminder://5C3420C7-82E6-470A-A961-2004D8724CF5\tFCP Mac E2E Reminder Default 20260325T192752\tReminders\ttrue\t\r",
-        ));
-
-        assert_eq!(reminders.len(), 2);
-        assert_eq!(
-            reminders[0]["id"],
-            "x-apple-reminder://D5C7ED01-AE69-4BC9-B5AA-A2FE8AC2B047"
-        );
-        assert_eq!(
-            reminders[0]["due"],
-            "Friday, October 3, 2025 at 6:00:00\u{202f}PM"
-        );
-        assert_eq!(
-            reminders[1]["id"],
-            "x-apple-reminder://5C3420C7-82E6-470A-A961-2004D8724CF5"
-        );
-        assert_eq!(
-            reminders[1]["title"],
-            "FCP Mac E2E Reminder Default 20260325T192752"
-        );
-        assert_eq!(reminders[1]["completed"], true);
-        assert_eq!(reminders[1]["due"], "");
+    fn incomplete_results_do_not_become_successful_partial_lists() {
+        for raw in ["", r#"[["1","Work"],"#, r#"[["1","Work"],["2"]]"#] {
+            assert!(parse_list_output(raw).is_err());
+        }
+        assert!(parse_reminder_output(r#"[["R","title","Work","unknown",""]]"#).is_err());
     }
 
     #[test]
