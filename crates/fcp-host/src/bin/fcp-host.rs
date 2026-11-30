@@ -15555,21 +15555,21 @@ async fn connector_config_rollback_handler(
         revision_id = request.revision_id,
         "processing connector config rollback request"
     );
+    // Select and validate the historical payload under the same ownership as
+    // the live revision check, runtime publication, and new journal append.
+    let _transaction = state.registry.inventory_transaction.lock().await;
     let context = load_connector_config_context(&state, &connector_id)
         .await
         .map_err(map_host_error)?;
     let revision = find_config_revision(&context, &connector_id, request.revision_id)
         .map_err(map_host_error)?;
-    if !revision.is_replayable() {
-        return Err(map_host_error(HostError::InvalidFilter(format!(
-            "config revision '{}' for connector '{}' contains redacted inline secrets and cannot be replayed safely",
-            request.revision_id, connector_id
-        ))));
-    }
-    let response = apply_connector_config_payload(
+    let payload = revision.replay_payload().map_err(|error| {
+        map_host_error(HostError::InvalidFilter(error.to_string()))
+    })?;
+    let response = apply_connector_config_payload_locked(
         &state,
         &connector_id,
-        revision.payload.clone(),
+        payload.clone(),
         request.expected_active_revision_id,
         request.created_by,
         request.change_reason.or_else(|| {
@@ -15578,6 +15578,7 @@ async fn connector_config_rollback_handler(
                 request.revision_id
             ))
         }),
+        None,
     )
     .await
     .map_err(map_host_error)?;
@@ -41570,6 +41571,36 @@ done"#;
         assert_eq!(state.registry.version(), version);
         assert_eq!(state.registry.inventory().await, live);
         assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn config_rollback_selects_the_target_after_acquiring_inventory_ownership() {
+        let (_directory, state, id) = config_patch_fixture(json!({"timeout": 10})).await;
+        let prior = state.lifecycle.connector_state(&id).await.unwrap();
+        let target_id = prior.active_config_revision_id.unwrap() + 1;
+        let preceding = state.registry.inventory_transaction.lock().await;
+        let mut pending = Box::pin(connector_config_rollback_handler(
+            State(Arc::clone(&state)),
+            Path(id.to_string()),
+            Json(ConnectorConfigRollbackRequest {
+                revision_id: target_id,
+                expected_active_revision_id: None,
+                created_by: None,
+                change_reason: None,
+            }),
+        ));
+        assert!(futures_util::poll!(pending.as_mut()).is_pending());
+        let restored = json!({"timeout": 7});
+        let target = state.lifecycle.append_config_revision(&id, restored.clone(), None, None)
+            .await.unwrap();
+        assert_eq!(target.revision_id, target_id);
+        drop(preceding);
+        let response = pending.await.unwrap().0;
+        assert!(response.changed);
+        assert_eq!(response.current.payload, restored);
+        let recorded = response.revision.unwrap();
+        assert_eq!(recorded.previous_revision_id, Some(target_id));
+        assert_eq!(recorded.payload_digest, target.payload_digest);
     }
 
     #[fcp_async_core::runtime::test]
