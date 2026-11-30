@@ -6,7 +6,7 @@
 //! shape, monotonic journal semantics, and persistence invariants.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -7189,16 +7189,17 @@ fn default_admin_state_path() -> PathBuf {
 }
 
 fn load_admin_state_snapshot(path: &Path) -> HostResult<HostAdminStateSnapshot> {
-    if !path.exists() {
-        return Ok(HostAdminStateSnapshot::default());
-    }
-
-    let bytes = std::fs::read(path).map_err(|err| {
+    let source_error = |err: std::io::Error| {
         HostError::Internal(format!(
             "failed to read admin state file '{}': {err}",
             path.display()
         ))
-    })?;
+    };
+    let Some(mut file) = open_admin_state_snapshot(path).map_err(source_error)? else {
+        return Ok(HostAdminStateSnapshot::default());
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(source_error)?;
 
     let raw: Value = serde_json::from_slice(&bytes).map_err(|err| {
         HostError::Internal(format!(
@@ -7248,6 +7249,130 @@ fn load_admin_state_snapshot(path: &Path) -> HostResult<HostAdminStateSnapshot> 
         )));
     }
     Ok(HostAdminStateSnapshot::from_legacy(legacy))
+}
+
+/// Only an absent source means a new host. An inaccessible path or dangling
+/// symlink must not reset persisted lifecycle denials or capability usage.
+/// Read from one opened regular file; on Unix, refuse a substituted symlink
+/// or FIFO at open time as well as during the initial metadata inspection.
+/// Parent directory resolution remains the operator's responsibility.
+fn open_admin_state_snapshot(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "admin state source must be a regular file, not a symbolic link or special file",
+        ));
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    // A source that disappeared after metadata inspection is an error, not
+    // evidence that this is the host's first run.
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "admin state source must be a regular file",
+        ));
+    }
+    Ok(Some(file))
+}
+
+#[cfg(test)]
+mod snapshot_source_tests {
+    #[cfg(unix)]
+    use std::io::Read;
+
+    use super::{load_admin_state_snapshot, open_admin_state_snapshot};
+
+    #[test]
+    fn missing_admin_snapshot_is_the_only_empty_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("missing.json");
+        assert!(open_admin_state_snapshot(&path).unwrap().is_none());
+        assert!(!path.exists(), "reading must not create authority files");
+
+        std::fs::write(&path, b"").unwrap();
+        assert!(open_admin_state_snapshot(&path).unwrap().is_some());
+        assert!(load_admin_state_snapshot(&path).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"");
+    }
+
+    #[test]
+    fn admin_snapshot_directory_and_invalid_parent_are_errors() {
+        let directory = tempfile::tempdir().unwrap();
+        assert!(open_admin_state_snapshot(directory.path()).is_err());
+
+        let parent_file = directory.path().join("file-not-directory");
+        std::fs::write(&parent_file, b"keep this file").unwrap();
+        assert!(open_admin_state_snapshot(&parent_file.join("state.json")).is_err());
+        assert_eq!(std::fs::read(parent_file).unwrap(), b"keep this file");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn admin_snapshot_symlinks_never_create_or_select_authority() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target.json");
+        let alias = directory.path().join("state.json");
+        symlink(&target, &alias).unwrap();
+        assert!(open_admin_state_snapshot(&alias).is_err());
+        assert!(load_admin_state_snapshot(&alias).is_err());
+        assert!(!target.exists(), "a dangling link is not a new host");
+
+        std::fs::write(&target, b"{}").unwrap();
+        assert!(open_admin_state_snapshot(&alias).is_err());
+        assert!(load_admin_state_snapshot(&alias).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"{}");
+        assert!(std::fs::symlink_metadata(&alias).unwrap().is_symlink());
+
+        let cycle = directory.path().join("cycle.json");
+        symlink(&cycle, &cycle).unwrap();
+        assert!(open_admin_state_snapshot(&cycle).is_err());
+        assert!(load_admin_state_snapshot(&cycle).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn admin_snapshot_opened_file_does_not_switch_to_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.json");
+        let replacement = directory.path().join("next.json");
+        std::fs::write(&path, b"old authority").unwrap();
+        let mut source = open_admin_state_snapshot(&path).unwrap().unwrap();
+        std::fs::write(&replacement, b"new authority").unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+
+        let mut bytes = Vec::new();
+        source.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"old authority");
+        assert_eq!(std::fs::read(path).unwrap(), b"new authority");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn admin_snapshot_special_files_are_refused_without_waiting() {
+        use rustix::fs::{CWD, FileType, Mode, mknodat};
+
+        let directory = tempfile::tempdir().unwrap();
+        let fifo = directory.path().join("state.fifo");
+        mknodat(CWD, &fifo, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0).unwrap();
+        assert!(open_admin_state_snapshot(&fifo).is_err());
+        assert!(load_admin_state_snapshot(&fifo).is_err());
+        assert!(open_admin_state_snapshot(std::path::Path::new("/dev/null")).is_err());
+    }
 }
 
 fn persist_admin_state_snapshot(
