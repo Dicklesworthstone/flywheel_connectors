@@ -37,61 +37,11 @@ pub struct Execution {
 
 /// Validate five-field UTC cron syntax, including lists, ranges and steps.
 pub fn validate_cron_expression(expression: &str) -> bool {
-    const MONTHS: &[&str] = &[
-        "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
-    ];
-    const WEEKDAYS: &[&str] = &["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
-    let mut fields = expression.split_ascii_whitespace();
-    for (min, max, names) in [
-        (0, 59, &[][..]),
-        (0, 23, &[][..]),
-        (1, 31, &[][..]),
-        (1, 12, MONTHS),
-        (0, 7, WEEKDAYS),
-    ] {
-        let Some(field) = fields.next() else {
-            return false;
-        };
-        if !field
-            .split(',')
-            .all(|part| valid_cron_part(part, min, max, names))
-        {
-            return false;
-        }
-    }
-    fields.next().is_none()
+    CronCalendar::parse(expression).is_some()
 }
 
-fn valid_cron_part(part: &str, min: u8, max: u8, names: &[&str]) -> bool {
-    let value = |text: &str| {
-        if text.bytes().all(|b| b.is_ascii_digit()) {
-            return text.parse::<u8>().ok().filter(|n| (min..=max).contains(n));
-        }
-        names
-            .iter()
-            .position(|name| name.eq_ignore_ascii_case(text))
-            .and_then(|i| u8::try_from(i).ok())
-            .map(|i| i + min)
-    };
-    let base = if let Some((base, step)) = part.split_once('/') {
-        if !step.bytes().all(|b| b.is_ascii_digit())
-            || !step.parse::<u32>().is_ok_and(|n| n > 0)
-            || (base != "*" && !base.contains('-'))
-        {
-            return false;
-        }
-        base
-    } else {
-        part
-    };
-    if base == "*" {
-        return true;
-    }
-    if let Some((first, last)) = base.split_once('-') {
-        return matches!((value(first), value(last)), (Some(a), Some(b)) if a <= b);
-    }
-    value(base).is_some()
-}
+mod calendar;
+pub(crate) use calendar::CronCalendar;
 
 #[cfg(test)]
 mod tests {

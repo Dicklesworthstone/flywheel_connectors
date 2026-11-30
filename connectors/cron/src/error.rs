@@ -17,6 +17,10 @@ pub enum CronError {
     #[error("Invalid cron expression: {expression}")]
     InvalidExpression { expression: String },
 
+    /// A calendar occurrence query supplied an invalid range or limit.
+    #[error("Invalid cron occurrence query: {0}")]
+    InvalidOccurrenceQuery(&'static str),
+
     /// Schedule not found
     #[error("Schedule not found: {schedule_id}")]
     ScheduleNotFound { schedule_id: String },
@@ -42,6 +46,10 @@ impl CronError {
             Self::InvalidExpression { expression } => FcpError::InvalidRequest {
                 code: 1003,
                 message: format!("Invalid cron expression: {expression}"),
+            },
+            Self::InvalidOccurrenceQuery(reason) => FcpError::InvalidRequest {
+                code: 1003,
+                message: (*reason).into(),
             },
             Self::ScheduleNotFound { schedule_id } => FcpError::ResourceNotFound {
                 resource: format!("schedule:{schedule_id}"),

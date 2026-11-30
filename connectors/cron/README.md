@@ -7,15 +7,22 @@
 
 ## Purpose
 
-This document fixes the operator-facing contract for `fcp.cron`. The connector exposes the scheduling surface implemented in this crate: schedule creation, schedule listing, schedule deletion, manual trigger recording, and execution-history listing.
+This document fixes the operator-facing contract for `fcp.cron`. The connector exposes the scheduling surface implemented in this crate: schedule creation, schedule listing, occurrence queries, schedule deletion, manual trigger recording, and execution-history listing.
 
 The connector is intentionally a bounded in-process scheduler catalog. It is not a durable distributed cron service, job runner, operation dispatcher, workflow engine, calendar service, or external queue.
+
+## Predicting schedule times
+
+`cron.schedules.occurrences` returns the UTC minutes a stored, enabled schedule matches. Sign the request with `cron.schedules.read` for `cron:schedule:{schedule_id}`. Supply an exclusive RFC 3339 `after` and, optionally, an inclusive `through`. The default page size is 10 and `limit` accepts 1–100. Pass the last returned timestamp as the next `after` to continue. Disabled schedules return an empty array. A query leaves trigger history untouched.
+
+For example, with `0 9 * * MON-FRI`, the window from `2026-01-01T09:00:00Z` through `2026-01-05T09:00:00Z` includes Friday January 2 and Monday January 5 at 09:00 UTC. Offset timestamps are normalized to UTC. When day-of-month and weekday both begin with a restriction, either can match. When either begins with a wildcard, both must match.
 
 ## Current Runtime Snapshot
 
 The current crate exposes these operations:
 
 - `cron.schedules.list`
+- `cron.schedules.occurrences`
 - `cron.schedules.create`
 - `cron.schedules.delete`
 - `cron.trigger`

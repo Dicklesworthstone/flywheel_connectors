@@ -5,7 +5,7 @@ min_mesh_version = "2.0.0"
 min_protocol = "fcp2-sym/2.0"
 protocol_features = []
 max_datagram_bytes = 65000
-interface_hash = "blake3-256:fcp.interface.v2:be351d4276711c19dbfa702864bc0ec4e1a7b877c00d332269650de6ab85c911"
+interface_hash = "blake3-256:fcp.interface.v2:8593f8e3fce1e2cb1de0ec00d84d50fcd328fc0c0df9d824b9e0d87ee4b9169b"
 
 [connector]
 id = "fcp.cron"
@@ -267,6 +267,75 @@ related = [
     "cron.schedules.delete",
 ]
 
+[provides.operations."cron.schedules.occurrences"]
+description = "List the UTC minute boundaries matched by a stored schedule"
+capability = "cron.schedules.read"
+risk_level = "low"
+safety_tier = "safe"
+requires_approval = "none"
+idempotency = "strict"
+
+[provides.operations."cron.schedules.occurrences".input_schema]
+type = "object"
+required = ["schedule_id","after"]
+
+[provides.operations."cron.schedules.occurrences".input_schema.properties.schedule_id]
+type = "string"
+minLength = 1
+
+[provides.operations."cron.schedules.occurrences".input_schema.properties.after]
+type = "string"
+format = "date-time"
+
+[provides.operations."cron.schedules.occurrences".input_schema.properties.through]
+type = "string"
+format = "date-time"
+
+[provides.operations."cron.schedules.occurrences".input_schema.properties.limit]
+type = "integer"
+minimum = 1
+maximum = 100
+default = 10
+
+[provides.operations."cron.schedules.occurrences".output_schema]
+type = "object"
+required = ["schedule_id","enabled","occurrences"]
+
+[provides.operations."cron.schedules.occurrences".output_schema.properties.schedule_id]
+type = "string"
+
+[provides.operations."cron.schedules.occurrences".output_schema.properties.enabled]
+type = "boolean"
+
+[provides.operations."cron.schedules.occurrences".output_schema.properties.occurrences]
+type = "array"
+maxItems = 100
+
+[provides.operations."cron.schedules.occurrences".output_schema.properties.occurrences.items]
+type = "string"
+format = "date-time"
+
+[provides.operations."cron.schedules.occurrences".network_constraints]
+host_allow = ["none.invalid"]
+port_allow = [0]
+deny_localhost = true
+deny_private_ranges = true
+deny_tailnet_ranges = true
+require_sni = false
+deny_ip_literals = true
+require_host_canonicalization = true
+dns_max_ips = 0
+max_redirects = 0
+connect_timeout_ms = 1000
+total_timeout_ms = 10000
+max_response_bytes = 1048576
+
+[provides.operations."cron.schedules.occurrences".ai_hints]
+when_to_use = "Find matching UTC times for a stored schedule."
+common_mistakes = ["Use the last returned time as the exclusive start of the next page."]
+examples = ['{"schedule_id":"sched_abc123","after":"2026-01-01T00:00:00Z","limit":3}']
+related = ["cron.schedules.list"]
+
 [provides.operations."cron.trigger"]
 description = "Manually trigger a schedule immediately"
 capability = "cron.schedules.write"
@@ -355,6 +424,7 @@ scope = "instance"
 
 [rate_limits.operation_pools]
 "cron.schedules.list" = ["cron.schedules.read"]
+"cron.schedules.occurrences" = ["cron.schedules.read"]
 "cron.trigger" = ["cron.schedules.write"]
 "cron.executions.list" = ["cron.executions.read"]
 "cron.schedules.create" = ["cron.schedules.write"]

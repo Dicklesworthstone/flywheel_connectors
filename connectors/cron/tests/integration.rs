@@ -44,7 +44,7 @@ fn signed(
     constraints: CapabilityConstraints,
 ) -> Value {
     let capability = match operation {
-        "cron.schedules.list" => "cron.schedules.read",
+        "cron.schedules.list" | "cron.schedules.occurrences" => "cron.schedules.read",
         "cron.executions.list" => "cron.executions.read",
         _ => "cron.schedules.write",
     };
@@ -1356,4 +1356,48 @@ async fn unsuccessful_response_settlement_does_not_publish_a_schedule() {
     request["id"] = json!("x".repeat(20_000 - length - 20));
     assert!(connector.handle_invoke(request).await.is_err());
     assert_eq!(connector.schedule_count(), 0);
+}
+
+#[fcp_async_core::runtime::test]
+async fn occurrence_queries_bind_the_resource_and_page_utc_times_without_triggering() {
+    let mut c = setup_connector().await;
+    let op = "cron.schedules.occurrences";
+    for enabled in [true, false] {
+        let created = invoke(&mut c, json!({
+            "operation": "cron.schedules.create",
+            "input": {"name": format!("daily-{enabled}"), "expression": "0 9 * * MON-FRI",
+                "target_operation": "op.test", "enabled": enabled}
+        })).await.unwrap();
+        let id = created["schedule_id"].as_str().unwrap();
+        let query = json!({"schedule_id": id, "after": "2026-01-01T09:00:00Z",
+            "through": "2026-01-05T10:00:00+01:00", "limit": 1});
+        assert_eq!(simulate(&c, op, query.clone()).await.unwrap()["would_succeed"], true);
+        let scoped = |scope: String| CapabilityConstraints {
+            resource_allow: vec![scope],
+            ..Default::default()
+        };
+        let denied = signed(c.instance_id().as_str(), op, query.clone(), scoped("cron:schedule:other".into()));
+        assert!(c.handle_invoke(denied).await.is_err());
+        let allowed = signed(c.instance_id().as_str(), op, query.clone(), scoped(format!("cron:schedule:{id}")));
+        let page: InvokeResponse = serde_json::from_value(c.handle_invoke(allowed).await.unwrap()).unwrap();
+        let result = page.result.unwrap();
+        assert_eq!(result["schedule_id"], id);
+        assert_eq!(result["enabled"], enabled);
+        if enabled {
+            assert_eq!(result["occurrences"], json!(["2026-01-02T09:00:00Z"]));
+            let mut next = query.clone();
+            next["after"] = result["occurrences"][0].clone();
+            let next_page = invoke(&mut c, json!({"operation": op, "input": next})).await.unwrap();
+            assert_eq!(next_page["occurrences"], json!(["2026-01-05T09:00:00Z"]));
+        } else {
+            assert_eq!(result["occurrences"], json!([]));
+        }
+        for (key, bad) in [("limit", json!(0)), ("through", json!("2025-12-31T00:00:00Z")),
+            ("after", json!("not a timestamp"))] {
+            let mut invalid = query.clone();
+            invalid[key] = bad;
+            assert!(invoke(&mut c, json!({"operation": op, "input": invalid})).await.is_err());
+        }
+    }
+    assert_eq!(c.execution_count(), 0);
 }

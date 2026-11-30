@@ -26,7 +26,7 @@ use tracing::{info, instrument};
 use uuid::Uuid;
 
 use crate::error::CronError;
-use crate::types::{Execution, Schedule, validate_cron_expression};
+use crate::types::{CronCalendar, Execution, Schedule, validate_cron_expression};
 
 const MANIFEST_TOML: &str = include_str!("../manifest.toml");
 
@@ -267,7 +267,7 @@ fn encode(value: impl Serialize) -> FcpResult<serde_json::Value> {
 
 fn resource(operation: &str, input: &serde_json::Value) -> String {
     match (operation, input["schedule_id"].as_str()) {
-        ("cron.schedules.delete" | "cron.trigger" | "cron.executions.list", Some(id)) => {
+        ("cron.schedules.delete" | "cron.trigger" | "cron.executions.list" | "cron.schedules.occurrences", Some(id)) => {
             format!("cron:schedule:{id}")
         }
         ("cron.executions.list", _) => "cron:executions".into(),
@@ -609,7 +609,7 @@ impl CronCatalog {
                 )
             }
             "cron.schedules.delete" => {
-                (json!({}), CatalogEdit::Delete(self.prepare_delete(input)?))
+                (json!({}), CatalogEdit::Delete(self.schedule_index(input)?))
             }
             "cron.trigger" => {
                 let execution = self.prepare_trigger(input)?;
@@ -618,6 +618,7 @@ impl CronCatalog {
                     CatalogEdit::Trigger(execution),
                 )
             }
+            "cron.schedules.occurrences" => (self.occurrences(input)?, CatalogEdit::None),
             "cron.schedules.list" => (self.invoke_schedules_list()?, CatalogEdit::None),
             "cron.executions.list" => (self.invoke_executions_list(input)?, CatalogEdit::None),
             _ => {
@@ -634,7 +635,9 @@ impl CronCatalog {
                 input["expression"].as_str().unwrap_or_default(),
                 input["name"].as_str().unwrap_or_default(),
             ),
-            "cron.trigger" | "cron.schedules.delete" => self.prepare_delete(input).map(|_| ()),
+            "cron.schedules.occurrences" => self.schedule_index(input)
+                .and_then(|_| OccurrenceWindow::parse(input).map(|_| ())),
+            "cron.trigger" | "cron.schedules.delete" => self.schedule_index(input).map(|_| ()),
             _ => Ok(()),
         }
         .map_err(|error| error.to_fcp_error())
@@ -648,6 +651,24 @@ impl CronCatalog {
             .map(|s| serde_json::to_value(s).unwrap_or(serde_json::Value::Null))
             .collect();
         Ok(json!({ "schedules": schedules }))
+    }
+
+    fn occurrences(&self, input: &serde_json::Value) -> Result<serde_json::Value, CronError> {
+        let schedule = &self.schedules[self.schedule_index(input)?];
+        let window = OccurrenceWindow::parse(input)?;
+        let times = if schedule.enabled {
+            let calendar = CronCalendar::parse(&schedule.expression).ok_or_else(|| {
+                CronError::InvalidExpression { expression: schedule.expression.clone() }
+            })?;
+            calendar.occurrences(window.after, window.through, window.limit)
+        } else {
+            Vec::new()
+        };
+        Ok(json!({
+            "schedule_id": schedule.id,
+            "enabled": schedule.enabled,
+            "occurrences": times,
+        }))
     }
 
     fn prepare_create(&self, input: &serde_json::Value) -> Result<Schedule, CronError> {
@@ -718,7 +739,7 @@ impl CronCatalog {
         Ok(())
     }
 
-    fn prepare_delete(&self, input: &serde_json::Value) -> Result<usize, CronError> {
+    fn schedule_index(&self, input: &serde_json::Value) -> Result<usize, CronError> {
         let schedule_id = input
             .get("schedule_id")
             .and_then(serde_json::Value::as_str)
@@ -788,6 +809,37 @@ impl CronCatalog {
     }
 }
 
+struct OccurrenceWindow {
+    after: chrono::DateTime<Utc>,
+    through: Option<chrono::DateTime<Utc>>,
+    limit: usize,
+}
+
+impl OccurrenceWindow {
+    fn parse(input: &serde_json::Value) -> Result<Self, CronError> {
+        let timestamp = |value: &serde_json::Value| {
+            value.as_str()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|t| t.with_timezone(&Utc))
+                .filter(|t| (0..=9999).contains(&chrono::Datelike::year(t)))
+                .ok_or(CronError::InvalidOccurrenceQuery("Expected an RFC 3339 timestamp"))
+        };
+        let after = timestamp(&input["after"])?;
+        let through = input.get("through").map(timestamp).transpose()?;
+        if through.is_some_and(|end| end < after) {
+            return Err(CronError::InvalidOccurrenceQuery("through precedes after"));
+        }
+        let limit = match input.get("limit") {
+            Some(value) => value.as_u64()
+                .filter(|n| (1..=100).contains(n))
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or(CronError::InvalidOccurrenceQuery("limit must be an integer from 1 to 100"))?,
+            None => 10,
+        };
+        Ok(Self { after, through, limit })
+    }
+}
+
 /// Build a single [`OperationInfo`].
 #[allow(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
 fn op_info(
@@ -843,6 +895,51 @@ fn operations_info() -> Vec<OperationInfo> {
                     CapabilityId::from_static("cron.schedules.create"),
                     CapabilityId::from_static("cron.schedules.delete"),
                 ],
+            },
+        ),
+        op_info(
+            "cron.schedules.occurrences",
+            "List the UTC minute boundaries matched by a stored schedule",
+            json!({
+                "type": "object",
+                "required": ["schedule_id", "after"],
+                "properties": {
+                    "schedule_id": {
+                        "type": "string",
+                        "minLength": 1
+                    },
+                    "after": { "type": "string", "format": "date-time" },
+                    "through": { "type": "string", "format": "date-time" },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "default": 10
+                    }
+                }
+            }),
+            json!({
+                "type": "object",
+                "required": ["schedule_id", "enabled", "occurrences"],
+                "properties": {
+                    "schedule_id": { "type": "string" },
+                    "enabled": { "type": "boolean" },
+                    "occurrences": {
+                        "type": "array",
+                        "maxItems": 100,
+                        "items": { "type": "string", "format": "date-time" }
+                    }
+                }
+            }),
+            "cron.schedules.read",
+            RiskLevel::Low,
+            SafetyTier::Safe,
+            IdempotencyClass::Strict,
+            AgentHint {
+                when_to_use: "Find matching times after an explicit instant, optionally through an inclusive cutoff.".into(),
+                common_mistakes: vec!["Use the last returned time as the exclusive start of the next page.".into()],
+                examples: vec![r#"{"schedule_id":"sched_abc123","after":"2026-01-01T00:00:00Z","limit":3}"#.into()],
+                related: vec![CapabilityId::from_static("cron.schedules.list")],
             },
         ),
         op_info(
@@ -1208,9 +1305,9 @@ mod tests {
     // -- Operations info --
 
     #[test]
-    fn operations_info_has_5_operations() {
+    fn operations_info_has_6_operations() {
         let ops = operations_info();
-        assert_eq!(ops.len(), 5);
+        assert_eq!(ops.len(), 6);
     }
 
     #[test]
