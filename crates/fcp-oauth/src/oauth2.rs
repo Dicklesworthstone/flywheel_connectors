@@ -1646,68 +1646,81 @@ mod tests {
 
     #[test]
     fn test_token_store_get_or_refresh_is_single_flight_per_key() {
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+
         run_with_test_runtime(async {
-            let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .and(path("/token"))
-                .and(body_string_contains("grant_type=refresh_token"))
-                .and(body_string_contains("refresh_token=shared-refresh"))
-                .respond_with(
-                    ResponseTemplate::new(200)
-                        .set_delay(Duration::from_millis(25))
-                        .set_body_json(serde_json::json!({
-                            "access_token": "shared-access-new",
-                            "token_type": "Bearer",
-                            "refresh_token": "shared-refresh-new",
-                            "expires_in": 3600
-                        })),
-                )
-                .expect(1)
-                .mount(&server)
-                .await;
+            for provider_succeeds in [true, false] {
+                let server = MockServer::start().await;
+                let response = if provider_succeeds {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "access_token": "shared-access-new",
+                        "token_type": "Bearer",
+                        "refresh_token": "shared-refresh-new",
+                        "expires_in": 120
+                    }))
+                } else {
+                    ResponseTemplate::new(400)
+                };
+                Mock::given(method("POST"))
+                    .and(path("/token"))
+                    .and(body_string_contains("refresh_token=shared-refresh"))
+                    .respond_with(response)
+                    .expect(1)
+                    .mount(&server)
+                    .await;
 
-            let config = OAuth2Config::new(
-                "cid",
-                "csec",
-                format!("{}/authorize", server.uri()),
-                format!("{}/token", server.uri()),
-            )
-            .with_redirect_uri("https://localhost:3000/callback");
-            let client = OAuth2Client::new(config).unwrap();
-            let store = TokenStore::new();
-            store.store(
-                "user",
-                OAuthTokens::from_response(TokenResponse {
-                    access_token: "shared-access-old".into(),
-                    token_type: "Bearer".into(),
-                    expires_in: Some(1),
-                    refresh_token: Some("shared-refresh".into()),
-                    scope: None,
-                    id_token: None,
+                let client = OAuth2Client::new(OAuth2Config::new(
+                    "cid",
+                    "csec",
+                    format!("{}/authorize", server.uri()),
+                    format!("{}/token", server.uri()),
+                ))
+                .unwrap();
+                let store = TokenStore::new();
+                store.store(
+                    "user",
+                    OAuthTokens::from_response(TokenResponse {
+                        access_token: "shared-access-old".into(),
+                        token_type: "Bearer".into(),
+                        expires_in: Some(0),
+                        refresh_token: Some("shared-refresh".into()),
+                        scope: None,
+                        id_token: None,
+                    })
+                    .unwrap(),
+                );
+
+                // Park both callers before completing the first future. A
+                // shared outcome must not depend on scheduler timing.
+                let mut leader = std::pin::pin!(store.get_or_refresh("user", &client));
+                let mut waiter = std::pin::pin!(store.get_or_refresh("user", &client));
+                poll_fn(|cx| {
+                    assert!(leader.as_mut().poll(cx).is_pending());
+                    assert!(waiter.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
                 })
-                .expect("valid token fixture must construct"),
-            );
-
-            let store_a = store.clone();
-            let client_a = client.clone();
-            let task_a = fcp_async_core::task::spawn(async move {
-                store_a.get_or_refresh("user", &client_a).await
-            });
-            let store_b = store.clone();
-            let client_b = client.clone();
-            let task_b = fcp_async_core::task::spawn(async move {
-                store_b.get_or_refresh("user", &client_b).await
-            });
-
-            let a = task_a.await.expect("task a should join").unwrap();
-            let b = task_b.await.expect("task b should join").unwrap();
-            assert_eq!(a.access_token(), "shared-access-new");
-            assert_eq!(b.access_token(), "shared-access-new");
-
-            let stored = store.get("user").unwrap();
-            assert_eq!(stored.access_token(), "shared-access-new");
-            assert_eq!(stored.refresh_token(), Some("shared-refresh-new"));
-            server.verify().await;
+                .await;
+                let first = leader.await;
+                let second = waiter.await;
+                if provider_succeeds {
+                    for tokens in [first.unwrap(), second.unwrap()] {
+                        assert_eq!(tokens.access_token(), "shared-access-new");
+                        assert_eq!(tokens.refresh_token(), Some("shared-refresh-new"));
+                        assert!(tokens.needs_refresh());
+                    }
+                } else {
+                    for result in [first, second] {
+                        assert!(matches!(result, Err(OAuthError::RefreshFailed(_))));
+                    }
+                    assert_eq!(
+                        store.get("user").unwrap().access_token(),
+                        "shared-access-old"
+                    );
+                }
+                assert_eq!(server.received_requests().await.unwrap().len(), 1);
+                server.verify().await;
+            }
         });
     }
 

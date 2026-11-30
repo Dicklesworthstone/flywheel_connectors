@@ -384,78 +384,49 @@ enum RefreshAction {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RefreshGateSnapshot {
-    refresh_generation: u64,
-    completed_generation: u64,
+// Each attempt gets a distinct channel. A slow waiter can still observe its
+// own outcome even after a later attempt has started or finished.
+#[derive(Debug, Clone)]
+enum RefreshCompletion {
+    Published,
+    Failed(String),
+    InvalidResponse(String),
+    Superseded,
+    Cancelled,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct RefreshGate {
-    state: Mutex<RefreshGateState>,
-}
-
-#[derive(Debug)]
-struct RefreshGateState {
-    refreshing: bool,
-    refresh_generation: u64,
-    completed_generation: u64,
-    sender: watch::Sender<RefreshGateSnapshot>,
-    _keepalive: watch::Receiver<RefreshGateSnapshot>,
+    active: Mutex<Option<watch::Sender<Option<RefreshCompletion>>>>,
 }
 
 #[derive(Debug)]
 struct RefreshGateWaiter {
-    target_generation: u64,
-    receiver: watch::Receiver<RefreshGateSnapshot>,
+    gate: Arc<RefreshGate>,
+    receiver: watch::Receiver<Option<RefreshCompletion>>,
 }
 
 #[derive(Debug)]
 struct RefreshGateLease {
     gate: Arc<RefreshGate>,
-}
-
-impl Default for RefreshGate {
-    fn default() -> Self {
-        let snapshot = RefreshGateSnapshot {
-            refresh_generation: 0,
-            completed_generation: 0,
-        };
-        let (sender, keepalive) = watch::channel(snapshot);
-        Self {
-            state: Mutex::new(RefreshGateState {
-                refreshing: false,
-                refresh_generation: 0,
-                completed_generation: 0,
-                sender,
-                _keepalive: keepalive,
-            }),
-        }
-    }
-}
-
-impl RefreshGateState {
-    const fn snapshot(&self) -> RefreshGateSnapshot {
-        RefreshGateSnapshot {
-            refresh_generation: self.refresh_generation,
-            completed_generation: self.completed_generation,
-        }
-    }
-
-    fn publish(&self) {
-        let _ = self.sender.send(self.snapshot());
-    }
+    _keepalive: watch::Receiver<Option<RefreshCompletion>>,
+    completion: RefreshCompletion,
 }
 
 impl RefreshGateWaiter {
-    async fn wait_until_refresh_completes(mut self) {
+    async fn wait_until_refresh_completes(&mut self) -> RefreshCompletion {
         loop {
-            let snapshot = *self.receiver.borrow_and_update();
-            if snapshot.completed_generation >= self.target_generation {
-                return;
+            if let Some(outcome) = self.receiver.borrow_and_update().clone() {
+                return outcome;
             }
             if self.receiver.changed().await.is_err() {
-                return;
+                // The sender closes immediately after publishing. Read its
+                // final value even if close raced the notification.
+                return self
+                    .receiver
+                    .borrow()
+                    .clone()
+                    .unwrap_or(RefreshCompletion::Cancelled);
             }
         }
     }
@@ -463,21 +434,33 @@ impl RefreshGateWaiter {
 
 impl RefreshGateLease {
     fn claim_or_subscribe(gate: &Arc<RefreshGate>) -> Result<Self, RefreshGateWaiter> {
-        let mut state = gate.state.lock();
-        if state.refreshing {
+        let mut active = gate.active.lock();
+        if let Some(sender) = active.as_ref() {
             return Err(RefreshGateWaiter {
-                target_generation: state.refresh_generation,
-                receiver: state.sender.subscribe(),
+                gate: Arc::clone(gate),
+                receiver: sender.subscribe(),
             });
         }
 
-        state.refreshing = true;
-        state.refresh_generation = state.refresh_generation.saturating_add(1);
-        state.publish();
-        drop(state);
+        let (sender, receiver) = watch::channel(None);
+        *active = Some(sender);
         Ok(Self {
             gate: Arc::clone(gate),
+            _keepalive: receiver,
+            completion: RefreshCompletion::Cancelled,
         })
+    }
+
+    fn finish(mut self, outcome: &OAuthResult<Option<OAuthTokens>>) {
+        self.completion = match outcome {
+            Ok(Some(_)) => RefreshCompletion::Published,
+            Ok(None) | Err(OAuthError::TokenNotFound(_)) => RefreshCompletion::Superseded,
+            Err(OAuthError::InvalidTokenResponse(reason)) => {
+                RefreshCompletion::InvalidResponse(reason.clone())
+            }
+            Err(OAuthError::RefreshFailed(reason)) => RefreshCompletion::Failed(reason.clone()),
+            Err(error) => RefreshCompletion::Failed(error.to_string()),
+        };
     }
 
     #[cfg(test)]
@@ -489,16 +472,19 @@ impl RefreshGateLease {
 impl RefreshGate {
     #[cfg(test)]
     fn is_refreshing(&self) -> bool {
-        self.state.lock().refreshing
+        self.active.lock().is_some()
     }
 }
 
 impl Drop for RefreshGateLease {
     fn drop(&mut self) {
-        let mut state = self.gate.state.lock();
-        state.refreshing = false;
-        state.completed_generation = state.refresh_generation;
-        state.publish();
+        let sender = self.gate.active.lock().take();
+        if let Some(sender) = sender {
+            let _ = sender.send(Some(std::mem::replace(
+                &mut self.completion,
+                RefreshCompletion::Cancelled,
+            )));
+        }
     }
 }
 
@@ -678,13 +664,41 @@ impl TokenStore {
         Ok(Arc::ptr_eq(&stored.revision, &snapshot.revision))
     }
 
+    async fn wait_for_refresh(
+        &self,
+        key: &str,
+        mut waiter: RefreshGateWaiter,
+    ) -> OAuthResult<Option<OAuthTokens>> {
+        let completion = waiter.wait_until_refresh_completes().await;
+        let store = self.tokens.read();
+        let stored = store
+            .get(key)
+            .ok_or_else(|| OAuthError::TokenNotFound(key.to_owned()))?;
+        if !Arc::ptr_eq(&stored.refresh_gate, &waiter.gate) {
+            // An administrative replacement has independent refresh authority.
+            return Ok(None);
+        }
+        match completion {
+            RefreshCompletion::Published => Ok(Some(stored.tokens.clone())),
+            RefreshCompletion::Failed(reason) => Err(OAuthError::RefreshFailed(reason)),
+            RefreshCompletion::InvalidResponse(reason) => {
+                Err(OAuthError::InvalidTokenResponse(reason))
+            }
+            RefreshCompletion::Superseded => Ok(None),
+            RefreshCompletion::Cancelled => Err(OAuthError::RefreshFailed(
+                "in-flight token refresh was cancelled".into(),
+            )),
+        }
+    }
+
     /// Return tokens that are safe to use for a request, refreshing them first
     /// when they are inside the proactive refresh window.
     ///
     /// Refreshes are single-flight per stored credential incarnation.
-    /// Concurrent callers wait for its in-progress refresh, then re-read the
-    /// current entry. Administrative replacement retires the old incarnation,
-    /// so a late response cannot overwrite replacement credentials.
+    /// Concurrent callers share the outcome of one provider exchange, even
+    /// on failure or when the published token is already due for renewal.
+    /// Administrative replacement retires the old incarnation, so a late
+    /// response cannot overwrite replacement credentials.
     ///
     /// # Errors
     /// Returns [`OAuthError::TokenNotFound`] when `key` is unknown,
@@ -698,28 +712,26 @@ impl TokenStore {
         client: &OAuth2Client,
     ) -> OAuthResult<OAuthTokens> {
         loop {
-            let (snapshot, refresh_lease) = match self.prepare_refresh(key)? {
+            let refreshed = match self.prepare_refresh(key)? {
                 RefreshAction::Current(tokens) => return Ok(tokens),
-                RefreshAction::Refresh { snapshot, lease } => (snapshot, lease),
-                RefreshAction::Wait(waiter) => {
-                    waiter.wait_until_refresh_completes().await;
-                    continue;
+                RefreshAction::Wait(waiter) => self.wait_for_refresh(key, waiter).await?,
+                RefreshAction::Refresh { snapshot, lease } => {
+                    let outcome = match client.refresh_tokens(&snapshot.refresh_token).await {
+                        Ok(tokens) => self.update_after_refresh(key, &snapshot, tokens),
+                        Err(error) => {
+                            if self.refresh_is_current(key, &snapshot)? {
+                                Err(OAuthError::RefreshFailed(error.to_string()))
+                            } else {
+                                Ok(None)
+                            }
+                        }
+                    };
+                    lease.finish(&outcome);
+                    outcome?
                 }
             };
 
-            let refresh_outcome = match client.refresh_tokens(&snapshot.refresh_token).await {
-                Ok(tokens) => self.update_after_refresh(key, &snapshot, tokens),
-                Err(error) => {
-                    if self.refresh_is_current(key, &snapshot)? {
-                        Err(OAuthError::RefreshFailed(error.to_string()))
-                    } else {
-                        Ok(None)
-                    }
-                }
-            };
-            drop(refresh_lease);
-
-            if let Some(tokens) = refresh_outcome? {
+            if let Some(tokens) = refreshed {
                 let now = Utc::now();
                 if let Some(expired_at) = tokens.expires_at.filter(|expiry| *expiry <= now) {
                     return Err(OAuthError::TokenExpired(
@@ -2715,8 +2727,9 @@ mod tests {
                 .update_after_refresh("k", &snapshot, valid_tokens(response))
                 .unwrap()
                 .unwrap();
-            drop(lease);
-            waiter.wait_until_refresh_completes().await;
+            lease.finish(&Ok(store.get("k")));
+            let shared = store.wait_for_refresh("k", waiter).await.unwrap().unwrap();
+            assert_eq!(shared.refresh_token(), Some("rotated-refresh"));
 
             // A later refresh of this short-lived credential must use its
             // rotated token, never the snapshot from before gate acquisition.
@@ -2730,6 +2743,37 @@ mod tests {
             assert_eq!(next.refresh_token, "rotated-refresh");
             assert!(!Arc::ptr_eq(&snapshot.revision, &next.revision));
             drop(next_lease);
+        })
+        .expect("build sync test runtime");
+    }
+
+    #[test]
+    fn slow_waiters_keep_their_attempt_result_and_respect_replacement() {
+        fcp_async_core::runtime::block_on_sync(async {
+            let store = TokenStore::new();
+            store.store("k", valid_tokens(mock_token_response(Some(0))));
+            let RefreshAction::Refresh { lease, .. } = store.prepare_refresh("k").unwrap() else {
+                panic!("expected first refresh");
+            };
+            let RefreshAction::Wait(first) = store.prepare_refresh("k").unwrap() else {
+                panic!("expected first waiter");
+            };
+            lease.finish(&Err(OAuthError::RefreshFailed("provider rejected grant".into())));
+
+            let RefreshAction::Refresh { lease, .. } = store.prepare_refresh("k").unwrap() else {
+                panic!("expected independent refresh");
+            };
+            let RefreshAction::Wait(second) = store.prepare_refresh("k").unwrap() else {
+                panic!("expected second waiter");
+            };
+            drop(lease);
+            assert!(matches!(
+                store.wait_for_refresh("k", first).await,
+                Err(OAuthError::RefreshFailed(reason)) if reason == "provider rejected grant"
+            ));
+            store.update("k", valid_tokens(mock_token_response(Some(3600)))).unwrap();
+            // Re-evaluate the new incarnation, ignoring the old cancellation.
+            assert!(store.wait_for_refresh("k", second).await.unwrap().is_none());
         })
         .expect("build sync test runtime");
     }
@@ -2788,10 +2832,11 @@ mod tests {
             let lease = RefreshGateLease::try_acquire(&gate)
                 .expect("first acquire should claim the refresh gate");
 
-            let waiter = RefreshGateLease::claim_or_subscribe(&gate)
+            let mut waiter = RefreshGateLease::claim_or_subscribe(&gate)
                 .expect_err("second claim must subscribe while refresh is active");
 
-            let join = fcp_async_core::task::spawn(waiter.wait_until_refresh_completes());
+            let join =
+                fcp_async_core::task::spawn(async move { waiter.wait_until_refresh_completes().await });
             fcp_async_core::task::yield_now().await;
             assert!(
                 !join.is_finished(),
@@ -2799,7 +2844,10 @@ mod tests {
             );
 
             drop(lease);
-            join.await.expect("waiter task should complete");
+            assert!(matches!(
+                join.await.expect("waiter task should complete"),
+                RefreshCompletion::Cancelled
+            ));
             assert!(!gate.is_refreshing());
         })
         .expect("build sync test runtime");
