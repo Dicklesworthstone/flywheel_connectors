@@ -63,7 +63,7 @@ use crate::revocation::{
 use crate::session::MeshSession;
 use crate::symbol_request::{
     SymbolRequestError, SymbolRequestHandler, SymbolRequestMetrics, SymbolRequestPolicy,
-    SymbolResponse, SymbolResponseBuilder, TargetedRepairEngine, TransferKey, ValidatedRequest,
+    SymbolResponse, ValidatedRequest,
 };
 use crate::transport::{RankedPath, TransportPath, TransportSelector};
 use crate::zone_key_rotation::{
@@ -657,7 +657,6 @@ pub struct MeshNode {
     local_zones: HashSet<ZoneId>,
     local_symbols: HashSet<ObjectId>,
     local_leases: Vec<HeldLease>,
-    sent_symbols: HashMap<TransferKey, (u64, HashSet<u32>)>,
     metrics: MeshNodeMetrics,
     trace_capture: Option<TraceCapture>,
     trace_capture_zones: Option<HashSet<ZoneId>>,
@@ -710,7 +709,6 @@ impl MeshNode {
             local_zones: HashSet::new(),
             local_symbols: HashSet::new(),
             local_leases: Vec::new(),
-            sent_symbols: HashMap::new(),
             metrics: MeshNodeMetrics::default(),
             trace_capture,
             trace_capture_zones: config.trace_capture_zones,
@@ -2062,44 +2060,33 @@ impl MeshNode {
         meta: &fcp_store::ObjectSymbolMeta,
         now_ms: u64,
     ) -> Result<SymbolResponse, SymbolRequestError> {
-        let symbols = self.symbol_store.get_all_symbols(&request.object_id).await;
-        let mut available = HashSet::new();
-        for symbol in symbols {
-            available.insert(symbol.meta.esi);
-        }
-
-        if available.is_empty() {
+        let empty = HashSet::new();
+        let sent = self
+            .symbol_requests
+            .sent_esis(peer, &request.object_id)
+            .unwrap_or(&empty);
+        let page = self
+            .symbol_store
+            .select_symbol_esis(
+                &request.object_id,
+                request.missing_hint.as_deref().unwrap_or_default(),
+                sent,
+                validated.max_response_symbols,
+            )
+            .await;
+        if !page.has_symbols {
             return Err(SymbolRequestError::ObjectNotFound {
                 object_id: request.object_id.to_string(),
             });
         }
-
-        let mut engine = TargetedRepairEngine::new();
-        engine.register_available(request.object_id, available.iter().copied());
-
-        let transfer_key = TransferKey::new(peer, &request.object_id);
-        let sent_entry = self
-            .sent_symbols
-            .entry(transfer_key)
-            .or_insert_with(|| (now_ms, HashSet::new()));
-
-        sent_entry.0 = now_ms; // Update timestamp
-        let already_sent = &mut sent_entry.1;
-        let already_sent_count = already_sent.len();
-
-        let builder = SymbolResponseBuilder::new(
-            request.object_id,
-            meta.zone_id.clone(),
-            request.zone_key_id,
-            validated.max_response_symbols,
-        );
-
-        let response = builder
-            .add_from_repair_engine(&engine, validated, already_sent)
-            .build(
-                u32::try_from(available.len()).unwrap_or(u32::MAX),
-                already_sent_count,
-            );
+        let response = SymbolResponse {
+            object_id: request.object_id,
+            zone_id: meta.zone_id.clone(),
+            zone_key_id: request.zone_key_id,
+            symbol_esis: page.esis,
+            is_final: !page.has_more,
+            was_bounded: page.has_more,
+        };
 
         debug!(
             object_id = %response.object_id,
@@ -2108,7 +2095,6 @@ impl MeshNode {
             "symbol request response prepared"
         );
 
-        already_sent.extend(response.symbol_esis.iter().copied());
         self.symbol_requests.track_transfer(
             peer,
             request,
@@ -3443,27 +3429,16 @@ impl MeshNode {
             })?;
         self.symbol_requests.process_symbol_ack(peer, ack, now_ms);
         self.symbol_metrics.record_ack();
-        self.sent_symbols
-            .remove(&TransferKey::new(peer, &ack.object_id));
         Ok(())
     }
 
-    /// Prune stale state (transfers, sent_symbols, admission peers, gossip
+    /// Prune stale state (transfers, admission peers, gossip
     /// peer_states). Returns total items pruned.
     pub fn prune_stale_state(&mut self, now_ms: u64) -> usize {
         let mut pruned = 0;
 
         // Prune symbol requests
         pruned += self.symbol_requests.prune_stale_state(now_ms);
-
-        // Prune sent_symbols (using same TTL from policy)
-        let ttl = self.symbol_requests.policy().transfer_state_ttl_ms;
-        let expired_threshold = now_ms.saturating_sub(ttl);
-
-        let initial_len = self.sent_symbols.len();
-        self.sent_symbols
-            .retain(|_, (ts, _)| *ts >= expired_threshold);
-        pruned += initial_len - self.sent_symbols.len();
 
         // Prune stale admission peers (5 minutes threshold)
         let initial_peers = self.admission.peer_count();
@@ -4272,16 +4247,15 @@ mod tests {
         })
         .expect("runtime");
 
-        let transfer_key = TransferKey::new(&peer, &object_id);
         assert_eq!(node.symbol_requests.active_transfer_count(), 1);
-        assert!(node.sent_symbols.contains_key(&transfer_key));
+        assert!(node.symbol_requests.sent_esis(&peer, &object_id).is_some());
 
         let ttl = node.symbol_requests.policy().transfer_state_ttl_ms;
         let pruned = node.prune_stale_state(ttl + 1);
 
         assert!(pruned > 0);
         assert_eq!(node.symbol_requests.active_transfer_count(), 0);
-        assert!(!node.sent_symbols.contains_key(&transfer_key));
+        assert!(node.symbol_requests.sent_esis(&peer, &object_id).is_none());
     }
 
     #[test]
@@ -8994,8 +8968,7 @@ mod tests {
             ),
             "expected PeerSignatureInvalid for symbol ack, got {err:?}"
         );
-        // The forged ack must not bump the ack metric nor clear
-        // sent_symbols — a successful `handle_symbol_ack` would do both.
+        // A forged acknowledgment must leave the metric unchanged.
         assert_eq!(
             node.metrics().symbol_requests.acks_received,
             0,
@@ -9111,13 +9084,18 @@ mod tests {
         );
 
         let response_b_follow_up = fcp_async_core::runtime::block_on_sync(async {
+            // Collection can remove previously sent symbols between requests.
+            // Their history must not count towards the current inventory.
+            for esi in [0, 1] {
+                node.symbol_store.delete_symbol(&object_id, esi).await.unwrap();
+            }
             let request_b_follow_up = SymbolRequest::new(
                 test_object_header(),
                 object_id,
                 zone_id,
                 zone_key_id,
                 1,
-                2,
+                1,
                 2,
             );
             node.handle_symbol_request(request_b_follow_up, &peer_b, true, 3)
@@ -9126,10 +9104,9 @@ mod tests {
         .expect("runtime")
         .expect("peer B follow-up request should still succeed");
 
-        assert!(
-            !response_b_follow_up.symbol_esis.is_empty(),
-            "peer B should keep receiving symbols after peer A acked"
-        );
+        assert_eq!(response_b_follow_up.symbol_esis, [2]);
+        assert!(response_b_follow_up.was_bounded);
+        assert!(!response_b_follow_up.is_final);
     }
 
     // ---- Announce duplicate ----

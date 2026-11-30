@@ -437,6 +437,12 @@ impl SymbolRequestHandler {
         }
     }
 
+    pub(crate) fn sent_esis(&self, peer: &NodeId, object_id: &ObjectId) -> Option<&HashSet<u32>> {
+        self.active_transfers
+            .get(&TransferKey::new(peer, object_id))
+            .map(|state| &state.sent_esis)
+    }
+
     /// Track symbols sent for a request (starts or updates transfer state).
     pub fn track_transfer(
         &mut self,
@@ -616,65 +622,16 @@ impl TargetedRepairEngine {
         request: &ValidatedRequest,
         already_sent: &HashSet<u32>,
     ) -> Vec<u32> {
-        let available = match self.available_symbols.get(&request.request.object_id) {
-            Some(set) => set,
-            None => return vec![],
+        let Some(available) = self.available_symbols.get(&request.request.object_id) else {
+            return Vec::new();
         };
-
-        let limit = request
-            .max_response_symbols
-            .try_into()
-            .unwrap_or(usize::MAX);
-
-        // If we have a missing hint, prioritize those
-        if let Some(ref hints) = request.request.missing_hint {
-            let mut seen = HashSet::new();
-            let mut selected = Vec::new();
-            for esi in hints.iter().copied() {
-                if selected.len() >= limit {
-                    break;
-                }
-                if !seen.insert(esi) {
-                    continue;
-                }
-                if available.contains(&esi) && !already_sent.contains(&esi) {
-                    selected.push(esi);
-                }
-            }
-
-            // If we have room and the hint didn't fill it, add more
-            if selected.len() < limit {
-                let remaining = limit - selected.len();
-                let hint_set: HashSet<_> = hints.iter().copied().collect();
-                let mut additional: Vec<_> = available
-                    .iter()
-                    .filter(|esi| !hint_set.contains(esi) && !already_sent.contains(esi))
-                    .copied()
-                    .collect();
-                additional.sort_unstable();
-                additional.truncate(remaining);
-                selected.extend(additional);
-            }
-
-            debug!(
-                object_id = %hex::encode(request.request.object_id.as_bytes()),
-                requested_hints = hints.len(),
-                selected = selected.len(),
-                "targeted repair: selected symbols from hints"
-            );
-
-            selected
-        } else {
-            // No hints, select any available symbols
-            let mut candidates: Vec<u32> = available
-                .iter()
-                .filter(|esi| !already_sent.contains(esi))
-                .copied()
-                .collect();
-            candidates.sort_unstable();
-            candidates.truncate(limit);
-            candidates
-        }
+        fcp_store::SymbolSelection::from_available(
+            available.iter().copied(),
+            request.request.missing_hint.as_deref().unwrap_or_default(),
+            already_sent,
+            request.max_response_symbols,
+        )
+        .esis
     }
 
     /// Remove an object from tracking.
