@@ -6956,10 +6956,7 @@ impl HostAdminClient {
             host_invoke_http_timeout(request.deadline_ms),
         )
         .and_then(|response: InvokeResponse| {
-            anyhow::ensure!(
-                response.id == request.id,
-                "host returned an invoke response for a different request"
-            );
+            fcp_manifest::OperationContractSet::validate_response_envelope(&request.id, &response)?;
             Ok(response)
         })
         .map_err(|error| {
@@ -6985,10 +6982,10 @@ impl HostAdminClient {
     ) -> Result<InvokeResponse> {
         self.post_json_with_timeout("/rpc/invoke/guarded", request, timeout)
             .and_then(|response: InvokeResponse| {
-                anyhow::ensure!(
-                    response.id == request.request.id,
-                    "host returned a guarded invoke response for a different request"
-                );
+                fcp_manifest::OperationContractSet::validate_response_envelope(
+                    &request.request.id,
+                    &response,
+                )?;
                 Ok(response)
             })
             .map_err(|error| {
@@ -30682,14 +30679,7 @@ fn undo_live_dispatch(
     let started = std::time::Instant::now();
     let response = match client.invoke(&request).and_then(|response| {
         anyhow::ensure!(
-            response.r#type == "response"
-                && ((response.status == InvokeStatus::Ok
-                    && response.result.is_some()
-                    && response.error.is_none()
-                    && response.decision_receipt_id.is_none())
-                    || (response.status == InvokeStatus::Error
-                        && response.result.is_none()
-                        && response.error.is_some())),
+            response.status != InvokeStatus::Ok || response.decision_receipt_id.is_none(),
             "inconsistent compensation response"
         );
         Ok(response)
@@ -61235,7 +61225,21 @@ input = {{ query = "independent" }}
 
     #[test]
     fn execute_pipeline_skip_never_continues_after_uncertain_host_results() {
-        for failed_phase in ["preflight", "invoke"] {
+        let malformed = json!({"invalid_response": "private-reflected-diagnostic"});
+        let mut mixed_error = workflow_fallback_error("private-reflected-diagnostic");
+        mixed_error["result"] = json!({"possibly_applied": true});
+        let mut wrong_type = mock_invoke_response_json(json!("private-reflected-diagnostic"));
+        wrong_type["type"] = json!("event");
+        for (failed_phase, reply) in [
+            ("preflight", malformed.clone()),
+            ("invoke", malformed),
+            ("invoke", mixed_error),
+            ("invoke", wrong_type),
+            (
+                "invoke",
+                json!({"id": "fixture", "type": "response", "status": "ok"}),
+            ),
+        ] {
             let tempdir = TempDir::new().unwrap();
             let _history = super::install_test_history_path(tempdir.path().join("history.jsonl"));
             let path = workflow_failure_policy_fixture(tempdir.path(), Some("skip"), false);
@@ -61258,10 +61262,7 @@ input = {{ query = "independent" }}
                     mock_preflight_response_json(true),
                 ));
             }
-            routes.push((
-                format!("POST /rpc/{failed_phase}"),
-                json!({"invalid_response": "private-reflected-diagnostic"}),
-            ));
+            routes.push((format!("POST /rpc/{failed_phase}"), reply));
             let expected_requests = routes.len();
             let (host, server, request_log) = spawn_mock_host_sequence_with_body_log(routes);
             let (exit_code, payload) = execute_json(&[

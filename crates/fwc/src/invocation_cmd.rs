@@ -2558,6 +2558,39 @@ mod tests {
     }
 
     #[test]
+    fn guarded_invoke_distinguishes_null_success_from_an_absent_result() {
+        let request = crate::HostGuardedInvokeRequest {
+            request: invoke_request(),
+            max_safety_tier: crate::SafetyTier::Safe,
+        };
+        let success = json!({
+            "type": "response",
+            "id": request.request.id,
+            "status": "ok",
+            "result": null
+        });
+        let mut missing = success.clone();
+        missing.as_object_mut().unwrap().remove("result");
+        let host =
+            TestHost::start_replies(vec![Reply::Json(200, missing), Reply::Json(200, success)]);
+        let client = HostAdminClient::new(&host.endpoint).unwrap();
+        let error = client
+            .invoke_guarded(&request, Duration::from_secs(5))
+            .expect_err("absent result cannot establish success");
+        let outcome = error
+            .downcast_ref::<InvokeOutcomeUnknown>()
+            .unwrap()
+            .dispatch("invoke");
+        assert_eq!(outcome.payload["inspection"]["operation_id"], "req-inspect");
+        assert_eq!(outcome.payload["automatic_retry_allowed"], false);
+        let response = client
+            .invoke_guarded(&request, Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(response.result, Some(Value::Null));
+        host.finish();
+    }
+
+    #[test]
     fn invoke_inspection_preserves_endpoint_and_withholds_argument_normalization_echoes() {
         let request = invoke_request();
         let error = anyhow::anyhow!("raw-private-payload and fixture-admin-secret");
