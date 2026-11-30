@@ -688,7 +688,9 @@ impl RealtimeTranscriptionSessionState {
                 }
             }
             "conversation.item.input_audio_transcription.completed" => {
-                let transcript = event.transcript.unwrap_or_default();
+                let transcript = event.transcript.ok_or_else(|| {
+                    realtime_terminal_error("Realtime transcription completion omitted the transcript")
+                })?;
                 self.transcripts.push(json!({
                     "event_id": event.event_id,
                     "item_id": event.item_id,
@@ -696,6 +698,11 @@ impl RealtimeTranscriptionSessionState {
                     "transcript": transcript
                 }));
                 self.pending_transcript.clear();
+            }
+            "conversation.item.input_audio_transcription.failed" => {
+                return Err(realtime_terminal_error(realtime_error_detail(
+                    event.error.as_ref(),
+                )));
             }
             "rate_limits.updated" => {
                 self.rate_limits = Some(value);
@@ -861,14 +868,27 @@ impl RealtimeVoiceSessionState {
                 self.speech_stopped = self.speech_stopped.saturating_add(1);
             }
             "response.done" => {
-                self.response_done = true;
-                self.response_status = event
+                let status = event
                     .response
                     .as_ref()
                     .and_then(|response| response.get("status"))
-                    .and_then(|status| status.as_str())
-                    .map(str::to_string)
-                    .or_else(|| Some("completed".into()));
+                    .and_then(serde_json::Value::as_str);
+                match status {
+                    Some("completed") => {
+                        self.response_done = true;
+                        self.response_status = Some("completed".into());
+                    }
+                    Some(status @ ("failed" | "incomplete" | "cancelled")) => {
+                        return Err(realtime_terminal_error(format!(
+                            "Realtime voice response ended with status {status}"
+                        )));
+                    }
+                    _ => {
+                        return Err(realtime_terminal_error(
+                            "Realtime response.done omitted a valid terminal status",
+                        ));
+                    }
+                }
             }
             "rate_limits.updated" => {
                 self.rate_limits = Some(value);
@@ -1636,6 +1656,26 @@ fn map_realtime_stream_error(error: StreamError) -> FcpError {
             retryable: false,
             retry_after: None,
         },
+    }
+}
+
+fn realtime_terminal_error(message: impl Into<String>) -> FcpError {
+    FcpError::External {
+        service: "openai.realtime".into(),
+        message: message.into(),
+        status_code: None,
+        retryable: false,
+        retry_after: None,
+    }
+}
+
+fn realtime_attempt_error(error: FcpError, input_dispatched: bool) -> FcpError {
+    if input_dispatched && should_retry_realtime_error(&error) {
+        realtime_terminal_error(
+            "Realtime session interrupted after input dispatch; provider outcome is unknown and automatic replay is disabled",
+        )
+    } else {
+        error
     }
 }
 
@@ -3748,15 +3788,20 @@ impl OpenAIConnector {
         options: &RealtimeTranscriptionOptions,
         reconnect_attempts: u32,
     ) -> FcpResult<RealtimeTranscriptionResult> {
+        let mut input_dispatched = false;
+        let session = Box::pin(self.run_realtime_transcription_session(
+            config,
+            options,
+            reconnect_attempts,
+            &mut input_dispatched,
+        ));
         let timeout = Duration::from_millis(options.timeout_ms);
-        let session =
-            Box::pin(self.run_realtime_transcription_session(config, options, reconnect_attempts));
-        match Box::pin(time::timeout(timeout, session)).await {
-            Ok(result) => result,
-            Err(_) => Err(FcpError::UpstreamTimeout {
+        let result = Box::pin(time::timeout(timeout, session)).await.unwrap_or_else(|_| {
+            Err(FcpError::UpstreamTimeout {
                 service: "openai.realtime".into(),
-            }),
-        }
+            })
+        });
+        result.map_err(|error| realtime_attempt_error(error, input_dispatched))
     }
 
     async fn run_realtime_transcription_session(
@@ -3764,6 +3809,7 @@ impl OpenAIConnector {
         config: &OpenAIConfig,
         options: &RealtimeTranscriptionOptions,
         reconnect_attempts: u32,
+        input_dispatched: &mut bool,
     ) -> FcpResult<RealtimeTranscriptionResult> {
         let url = realtime_transcription_ws_url(&config.base_url)?;
         let ws_config = realtime_ws_config(config, options);
@@ -3780,7 +3826,12 @@ impl OpenAIConnector {
         };
 
         let result = self
-            .drive_realtime_transcription_connection(&mut connection, options, reconnect_attempts)
+            .drive_realtime_transcription_connection(
+                &mut connection,
+                options,
+                reconnect_attempts,
+                input_dispatched,
+            )
             .await;
         let _ = connection.close().await;
         result
@@ -3791,6 +3842,7 @@ impl OpenAIConnector {
         connection: &mut fcp_streaming::WsConnection,
         options: &RealtimeTranscriptionOptions,
         reconnect_attempts: u32,
+        input_dispatched: &mut bool,
     ) -> FcpResult<RealtimeTranscriptionResult> {
         let mut state = RealtimeTranscriptionSessionState::new(options.session_id.clone());
         connection
@@ -3823,6 +3875,8 @@ impl OpenAIConnector {
             state.apply_event(realtime_event_value(message)?)?;
         }
 
+        // Even a failed first write can have delivered input to the provider.
+        *input_dispatched = true;
         for (idx, audio) in options.audio_chunks.iter().enumerate() {
             connection
                 .send_json(&realtime_audio_append(&options.session_id, idx, audio))
@@ -3924,15 +3978,20 @@ impl OpenAIConnector {
         options: &RealtimeVoiceOptions,
         reconnect_attempts: u32,
     ) -> FcpResult<RealtimeVoiceResult> {
+        let mut input_dispatched = false;
+        let session = Box::pin(self.run_realtime_voice_session(
+            config,
+            options,
+            reconnect_attempts,
+            &mut input_dispatched,
+        ));
         let timeout = Duration::from_millis(options.timeout_ms);
-        let session =
-            Box::pin(self.run_realtime_voice_session(config, options, reconnect_attempts));
-        match Box::pin(time::timeout(timeout, session)).await {
-            Ok(result) => result,
-            Err(_) => Err(FcpError::UpstreamTimeout {
+        let result = Box::pin(time::timeout(timeout, session)).await.unwrap_or_else(|_| {
+            Err(FcpError::UpstreamTimeout {
                 service: "openai.realtime".into(),
-            }),
-        }
+            })
+        });
+        result.map_err(|error| realtime_attempt_error(error, input_dispatched))
     }
 
     async fn run_realtime_voice_session(
@@ -3940,6 +3999,7 @@ impl OpenAIConnector {
         config: &OpenAIConfig,
         options: &RealtimeVoiceOptions,
         reconnect_attempts: u32,
+        input_dispatched: &mut bool,
     ) -> FcpResult<RealtimeVoiceResult> {
         let url = realtime_voice_ws_url(&config.base_url, &options.model)?;
         let ws_config = realtime_voice_ws_config(config, options);
@@ -3956,7 +4016,12 @@ impl OpenAIConnector {
         };
 
         let result = self
-            .drive_realtime_voice_connection(&mut connection, options, reconnect_attempts)
+            .drive_realtime_voice_connection(
+                &mut connection,
+                options,
+                reconnect_attempts,
+                input_dispatched,
+            )
             .await;
         let _ = connection.close().await;
         result
@@ -3967,6 +4032,7 @@ impl OpenAIConnector {
         connection: &mut fcp_streaming::WsConnection,
         options: &RealtimeVoiceOptions,
         reconnect_attempts: u32,
+        input_dispatched: &mut bool,
     ) -> FcpResult<RealtimeVoiceResult> {
         let mut state = RealtimeVoiceSessionState::new(options.session_id.clone());
         connection
@@ -3996,6 +4062,8 @@ impl OpenAIConnector {
             state.apply_event(realtime_event_value(message)?)?;
         }
 
+        // Even a failed first write can have delivered input to the provider.
+        *input_dispatched = true;
         if let Some(message) = &options.message {
             connection
                 .send_json(&realtime_voice_text_message(&options.session_id, message))
@@ -4999,6 +5067,59 @@ mod tests {
     use fcp_testkit::LogCapture;
     use std::time::Instant;
     use uuid::Uuid;
+
+    #[test]
+    fn realtime_voice_requires_explicit_success_after_partial_output() {
+        for status in [
+            json!("failed"),
+            json!("incomplete"),
+            json!("cancelled"),
+            json!("in_progress"),
+            json!(true),
+            serde_json::Value::Null,
+        ] {
+            let mut state = RealtimeVoiceSessionState::new("session".into());
+            state
+                .apply_event(json!({"type": "response.output_audio.delta", "delta": "YQ=="}))
+                .unwrap();
+            let error = state
+                .apply_event(json!({"type": "response.done", "response": {"status": status}}))
+                .unwrap_err();
+            assert!(!error.is_retryable());
+            assert!(!state.response_done);
+        }
+
+        let mut state = RealtimeVoiceSessionState::new("session".into());
+        assert!(state.apply_event(json!({"type": "response.done"})).is_err());
+        state
+            .apply_event(json!({"type": "response.done", "response": {"status": "completed"}}))
+            .unwrap();
+        assert_eq!(
+            state.into_result(0).unwrap().response_status.as_deref(),
+            Some("completed")
+        );
+    }
+
+    #[test]
+    fn realtime_transcription_requires_valid_completion_and_surfaces_provider_failure() {
+        let mut state = RealtimeTranscriptionSessionState::new("session".into());
+        let failed = state
+            .apply_event(json!({
+                "type": "conversation.item.input_audio_transcription.failed",
+                "error": {"code": "audio_unintelligible", "message": "Cannot transcribe audio"}
+            }))
+            .unwrap_err();
+        assert!(!failed.is_retryable());
+        assert!(failed.to_string().contains("audio_unintelligible"));
+
+        let completed = "conversation.item.input_audio_transcription.completed";
+        assert!(state.apply_event(json!({"type": completed})).is_err());
+        assert!(state.transcripts.is_empty());
+        state
+            .apply_event(json!({"type": completed, "transcript": ""}))
+            .unwrap();
+        assert_eq!(state.into_result(0).unwrap().text, "");
+    }
 
     struct TestLog {
         test_name: &'static str,
