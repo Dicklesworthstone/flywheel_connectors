@@ -1,7 +1,7 @@
 //! FCP Cron Connector library.
 //!
 //! Provides a local meta-connector for scheduling and triggering timed jobs
-//! on the FCP mesh. Manages schedules and execution history in memory.
+//! on the FCP mesh. Supports memory and exclusive local SQLite state.
 
 #![forbid(unsafe_code)]
 #![allow(dead_code)]
@@ -29,4 +29,5 @@
 pub mod client;
 pub mod connector;
 pub mod error;
+mod storage;
 pub mod types;

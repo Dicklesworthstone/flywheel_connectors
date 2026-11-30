@@ -9,7 +9,7 @@
 
 This document fixes the operator-facing contract for `fcp.cron`. The connector exposes the scheduling surface implemented in this crate: schedule creation, schedule listing, occurrence queries, schedule deletion, manual trigger recording, and execution-history listing.
 
-The connector is intentionally a bounded in-process scheduler catalog. It is not a durable distributed cron service, job runner, operation dispatcher, workflow engine, calendar service, or external queue.
+The connector maintains a bounded catalog on the local node. Operators can keep the catalog in memory or persist it in SQLite. Triggering a schedule records an execution for later inspection.
 
 ## Predicting schedule times
 
@@ -40,7 +40,7 @@ Important runtime truths the contract preserves:
 - Default `max_schedules` is `10000`.
 - Default `max_executions` is `100000`.
 - Default `persist_to_disk` is `false`.
-- `persist_to_disk = true` is rejected with an in-memory-only error.
+- Selecting `sqlite` enables persistence. Explicit `persist_to_disk` settings must agree with the selected backend.
 - Configured `max_schedules` must be in `1..=100000`.
 - Configured `max_executions` must be in `1..=1000000`.
 - Creating a schedule at capacity returns `ResourceExhausted`. Deleting a schedule frees its slot.
@@ -57,32 +57,55 @@ Important runtime truths the contract preserves:
 - `simulate` checks the operation schema, session authority, resource scope and catalog state without consuming a call or changing the catalog.
 - `cron.schedules.create` validates minutes (0–59), hours (0–23), days of month (1–31), months (1–12), and weekdays (0–7, Sunday at either end). Fields accept comma-separated values, ascending ranges, wildcards, and positive steps on ranges and wildcards. Months and weekdays also accept three-letter English names regardless of case.
 - `cron.schedules.create` rejects duplicate schedule names.
-- `cron.schedules.create` generates `sched_<uuid>` IDs and stores schedules in process memory.
+- `cron.schedules.create` generates `sched_<uuid>` IDs and stores schedules in the configured catalog.
 - `cron.schedules.delete` removes the schedule record and returns `{}`.
 - `cron.trigger` verifies that the schedule exists, generates an `exec_<uuid>` record, stores status `triggered`, and returns the execution ID.
 - `cron.trigger` does not dispatch or invoke the stored `target_operation`.
 - `cron.executions.list` returns most recent execution records first.
 - `cron.executions.list` defaults to limit `50` and caps requested limits at `100`.
-- Shutdown, reconfiguration and replacement handshakes invalidate the previous instance binding. The work-zone catalog remains in memory until process exit.
+- Shutdown, reconfiguration and replacement handshakes invalidate the previous instance binding. SQLite releases its writer lock on shutdown or process exit.
+
+## Recovering a local catalog after restart
+
+The default configuration `{}` keeps records in process memory. To persist them, provision a private writable directory on the host, pass its absolute path to the connector process through `FCP_CONNECTOR_STATE`, and configure the connector with the following object.
+
+```json
+{
+  "state_store": {
+    "backend": "sqlite",
+    "persist_to_disk": true,
+    "max_schedules": 10000,
+    "max_executions": 100000
+  }
+}
+```
+
+The connector opens `cron.sqlite3` in that directory and holds exclusive access while the durable catalog is active. Keep the directory on a local filesystem with working SQLite locks. A second process attempting to open the same catalog receives a configuration error. After the owner exits, start the replacement with the same directory and configuration and complete a fresh handshake. Issue tokens for the replacement instance. Select the durable backend before writing the first schedule. Switching a populated memory catalog to SQLite is refused; changing an active SQLite catalog's directory or selecting memory requires shutdown.
+
+SQLite retains schedule IDs, expressions, enabled flags, payloads, creation timestamps, execution history, and the highest admitted lease sequence. A replacement rejects an older sequence, even when the newer sequence came from a read. Once the connector admits a higher lease, a subsequent operation or response-settlement failure leaves that fence in force. A mutation rejected during validation or response settlement leaves its proposed edit unpublished. A storage failure can instead leave the commit outcome uncertain. When health reports that the catalog requires recovery, reconfigure to reload the database, complete a fresh handshake, and inspect the records before retrying a create or trigger.
+
+SQLite also enforces a 256 KiB serialized limit per record and a 32 MiB weighted limit for the catalog loaded on restart. Nested payloads with many JSON values consume more of that budget than a single string of the same length. A write can reach either bound before the configured record count.
+
+Trigger records survive deletion of the source schedule and age out under the execution retention limit. Lowering that limit trims the oldest entries. Reopening with a larger limit cannot restore entries already trimmed. A failed configuration leaves the committed catalog intact. An unreadable or incompatible database makes configuration fail; preserve the file for diagnosis.
 
 ## Drift Visible In This Checkout
 
 This README documents the runtime truth and keeps current drift visible:
 
-- Manifest state hints say schedules, last-run timestamps, and execution history are stored, but runtime configuration rejects disk persistence and keeps schedule/execution data in process memory.
+- SQLite persists the schedule and execution records exposed by the runtime. The timestamp on an execution records a manual trigger.
 - `cron.trigger` currently records a local execution only; it does not invoke `target_operation`.
 - `target_operation` is stored as provided and is not resolved, invoked, or capability-checked.
-- Process-local schedules and executions can survive a same-process work-zone reconfiguration.
+- Memory-mode schedules and executions can survive a same-process work-zone reconfiguration.
 - There is no dedicated tracked verification shell script for this connector.
 
-Timer dispatch and durable scheduling remain separate from this process-local catalog.
+Timer polling and target dispatch remain future work.
 
 ## First-Slice Scope
 
 The current Cron README slice documents the existing runtime surface:
 
 - provisioning policy parsing and validation
-- in-memory schedule and execution catalogs
+- memory and SQLite schedule and execution catalogs
 - schedule list/create/delete operations
 - manual trigger record creation
 - execution-history filtering and limits
@@ -100,7 +123,7 @@ The current Cron README slice documents the existing runtime surface:
 - Optional manifest capabilities are `network.dns`, `network.egress`, `cron.executions.read`, `cron.schedules.write`, and `cron.schedules.read`.
 - Forbidden manifest capabilities are `system.exec`, `network.listen`, `media.upload`, and `media.download`.
 - Runtime capability metadata:
-  - `cron.schedules.read` gates schedule listing in introspection metadata.
+  - `cron.schedules.read` gates schedule listing and per-schedule occurrence queries.
   - `cron.schedules.write` gates create, delete, and trigger in introspection metadata.
   - `cron.executions.read` gates execution listing in introspection metadata.
 - Invoke and simulate verify the signed operation, zone, instance and resource scope.
@@ -125,17 +148,17 @@ The current Cron README slice documents the existing runtime surface:
 
 | Capability | Purpose |
 |-----------|---------|
-| `cron.schedules.read` | List configured in-memory schedules. |
+| `cron.schedules.read` | List configured schedules. |
 | `cron.schedules.write` | Create schedules, delete schedules, and record manual triggers. |
-| `cron.executions.read` | List in-memory execution records. |
-| `storage.state` | Manifest-required state capability; runtime state is currently process-local. |
+| `cron.executions.read` | List retained execution records. |
+| `storage.state` | Manifest-required capability for connector state. |
 
 ## Operation Inventory
 
 | Operation | Runtime shape | Capability metadata | SafetyTier | RiskLevel | Idempotency | Rationale |
 |-----------|---------------|---------------------|------------|-----------|-------------|-----------|
 | `cron.schedules.list` | local read | `cron.schedules.read` | `Safe` | `Low` | `Strict` | Returns all configured schedules, including disabled schedules. |
-| `cron.schedules.create` | local write | `cron.schedules.write` | `Risky` | `Medium` | `Strict` | Adds an in-memory schedule with `name`, `expression`, `target_operation`, optional `payload`, and optional `enabled`. |
+| `cron.schedules.create` | local write | `cron.schedules.write` | `Risky` | `Medium` | `Strict` | Adds a catalog schedule with `name`, `expression`, `target_operation`, optional `payload`, and optional `enabled`. |
 | `cron.schedules.delete` | local write | `cron.schedules.write` | `Dangerous` | `High` | `Strict` | Removes one schedule by `schedule_id`. |
 | `cron.trigger` | local write | `cron.schedules.write` | `Risky` | `Medium` | `None` | Appends an execution record with status `triggered`; it does not dispatch the target operation. |
 | `cron.executions.list` | local read | `cron.executions.read` | `Safe` | `Low` | `Strict` | Lists execution records, optionally filtered by `schedule_id`, most recent first. |
@@ -150,8 +173,7 @@ Target operations and payloads remain inert catalog data. A cron capability gran
 
 The current implementation does not include:
 
-- durable schedule storage across process restarts
-- disk-backed state, migrations, or recovery
+- cross-node replication or migration of the local SQLite catalog
 - actual periodic clock polling or timer execution
 - dispatch of `target_operation` through the gateway or another connector
 - distributed leader election, shard placement, or mesh-wide singleton enforcement
@@ -163,7 +185,7 @@ The current implementation does not include:
 These are excluded on purpose:
 
 - Scheduling creates side effects only after a dispatch contract exists.
-- Durable scheduler semantics need clear lease, fencing, replay, and state migration contracts.
+- Cross-node handoff needs a separate custody and fencing contract.
 - Target-operation dispatch needs capability enforcement and audit boundaries before it can be safe.
 
 ## Readiness And Verification Surface
@@ -173,15 +195,16 @@ These are excluded on purpose:
 - configured and handshaken state
 - session ID and runtime manifest hash
 - provisioning policy values for state store and clock
-- current in-memory schedule and execution counts
+- current schedule and execution counts for the selected backend
 - request and error counters
 - operation metadata with capability, risk, safety tier, idempotency, schemas, and hints
 - signed preflight results with correlated IDs and denial reasons
 
 The deterministic integration evidence is anchored on connector-local tests covering:
 
-- lifecycle, default configuration, custom provisioning, rejected disk persistence, rejected non-UTC clock policy, handshake before configure, shutdown, self-check, doctor, and introspection behavior
+- lifecycle, default configuration, custom provisioning, conflicting backend settings, rejected non-UTC clock policy, handshake before configure, shutdown, self-check, doctor, and introspection behavior
 - schedule create/list/delete behavior, duplicate-name rejection, basic expression rejection, and not-found errors
+- process restart, writer exclusion, lease recovery, retention and refused mutations for SQLite
 - manual trigger record creation and schedule existence checks
 - execution-list filtering, default limit, maximum limit cap, and reverse chronological ordering
 - request-shape errors for unsigned envelopes and missing or unknown `operation`
@@ -189,7 +212,7 @@ The deterministic integration evidence is anchored on connector-local tests cove
 
 ## Source Notes
 
-- `connectors/cron/src/connector.rs` defines provisioning policy parsing, lifecycle handlers, health, doctor, self-check, introspection, simulation, operation dispatch, in-memory schedule state, and execution state.
+- `connectors/cron/src/connector.rs` defines provisioning policy parsing, lifecycle handlers, health, doctor, self-check, introspection, simulation, operation dispatch and catalog updates.
 - `connectors/cron/src/types.rs` defines schedule and execution records plus the current basic cron-expression validator.
 - `connectors/cron/src/error.rs` defines connector error classes and FCP error conversion.
 - `connectors/cron/src/main.rs` maps FCP methods to connector handlers.
@@ -214,7 +237,7 @@ The verification surface captures:
 **Prerequisites**:
 
 - Use this connector as a local schedule catalog unless and until a dispatch contract is implemented.
-- Do not assume persisted state survives process restart or shutdown.
+- Reopen the same state directory to recover a SQLite catalog after restart. Memory-mode records last for the lifetime of their process.
 - Do not assume `cron.trigger` invokes the schedule's `target_operation`.
 
 **Redaction rules**:
@@ -224,7 +247,7 @@ The verification surface captures:
 
 **Common remediation**:
 
-- If configuration fails, keep `state_store.backend = "memory"`, `persist_to_disk = false`, `clock.source = "system_utc"`, and `clock.timezone = "UTC"`.
+- For SQLite configuration failures, check the host-provided state directory, filesystem permissions, and whether another process already owns the database. The clock policy accepts `system_utc` and `UTC`.
 - If schedule creation fails, provide all required fields: `name`, `expression`, and `target_operation`.
 - If expression validation rejects input, check the five field ranges, list separators, and step values. For example, `*/15 9-17 * * MON-FRI` is valid.
 - If duplicate-name rejection fires, list schedules and choose a unique schedule name.

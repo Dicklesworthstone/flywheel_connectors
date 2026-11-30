@@ -1246,36 +1246,109 @@ async fn singleton_fence_and_signed_usage_apply_to_typed_and_wire_invokes() {
     assert_eq!(c.schedule_count(), 1);
 }
 
-#[test]
-fn native_stdio_authenticates_a_create_and_returns_its_correlated_payload() {
-    use std::io::{BufRead, BufReader, Write};
-    use std::process::{Command, Stdio};
+struct NativeCron {
+    child: std::process::Child,
+    input: std::process::ChildStdin,
+    replies: std::sync::mpsc::Receiver<std::io::Result<String>>,
+    next_id: u32,
+}
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_fcp-cron"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("spawn native cron");
-    let mut input = child.stdin.take().unwrap();
-    let mut output = BufReader::new(child.stdout.take().unwrap());
-    let mut exchange = |id: u32, method: &str, params: Value| {
-        writeln!(
-            input,
-            "{}",
-            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
-        )
-        .unwrap();
-        input.flush().unwrap();
-        let mut line = String::new();
-        assert!(output.read_line(&mut line).unwrap() > 0);
+impl NativeCron {
+    fn spawn(root: Option<&std::path::Path>) -> Self {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fcp-cron"));
+        if let Some(root) = root {
+            command.env("FCP_CONNECTOR_STATE", root);
+        } else {
+            command.env_remove("FCP_CONNECTOR_STATE");
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn native cron");
+        let input = child.stdin.take().unwrap();
+        let output = BufReader::new(child.stdout.take().unwrap());
+        let (send, replies) = std::sync::mpsc::sync_channel(1);
+        let _reader = std::thread::spawn(move || {
+            for line in output.lines() {
+                if send.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { child, input, replies, next_id: 1 }
+    }
+
+    fn exchange(&mut self, method: &str, params: Value) -> Value {
+        use std::io::Write;
+        let id = self.next_id;
+        self.next_id += 1;
+        writeln!(self.input, "{}", json!({
+            "jsonrpc": "2.0", "id": id, "method": method, "params": params,
+        })).unwrap();
+        self.input.flush().unwrap();
+        let line = self.replies.recv_timeout(std::time::Duration::from_secs(15))
+            .unwrap_or_else(|error| panic!("{method} reply unavailable: {error}"))
+            .unwrap();
         let reply: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(reply["id"], id);
         reply
-    };
-    assert!(exchange(1, "configure", json!({}))["result"].is_object());
-    let session = exchange(2, "handshake", handshake_request_json());
+    }
+
+    fn ready(&mut self, config: Value) -> String {
+        let configured = self.exchange("configure", config);
+        assert!(configured["result"].is_object(), "{configured}");
+        self.exchange("handshake", handshake_request_json())["result"]["instance_id"]
+            .as_str().expect("handshaken instance").to_owned()
+    }
+
+    fn invoke(&mut self, instance: &str, lease: u64, op: &str, input: Value) -> Result<Value, Value> {
+        let mut request = signed(instance, op, input, CapabilityConstraints::default());
+        request["lease_seq"] = json!(lease);
+        let reply = self.exchange("invoke", request.clone());
+        if let Some(error) = reply.get("error").filter(|error| !error.is_null()) {
+            return Err(error.clone());
+        }
+        assert_eq!(reply["result"]["id"], request["id"]);
+        Ok(reply["result"]["result"].clone())
+    }
+
+    fn shutdown(&mut self) {
+        let reply = self.exchange("shutdown", json!({
+            "type": "shutdown", "drain": true, "deadline_ms": 1_000, "reason": "test complete",
+        }));
+        assert_eq!(reply["result"]["status"], "shutdown_accepted");
+        assert_eq!(reply["result"]["quiescent"], true);
+        // The connector must exit even while the caller's stdin remains open.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "cron did not exit after drain");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for NativeCron {
+    fn drop(&mut self) {
+        // Also reap a child when a test fails or deliberately skips shutdown.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn native_stdio_authenticates_a_create_and_returns_its_correlated_payload() {
+    let mut process = NativeCron::spawn(None);
+    assert!(process.exchange("configure", json!({}))["result"].is_object());
+    let session = process.exchange("handshake", handshake_request_json());
     assert_eq!(session["result"]["connector_id"], "fcp.cron");
-    let health = exchange(6, "health", json!({}));
+    let health = process.exchange("health", json!({}));
     let details = &health["result"]["details"];
     assert_eq!(health["result"]["status"]["state"], "ready");
     assert_eq!(details["configured"], true);
@@ -1284,9 +1357,7 @@ fn native_stdio_authenticates_a_create_and_returns_its_correlated_payload() {
     let instance = details["instance_id"].as_str().unwrap();
     let schedule = json!({"name":"hourly","expression":"0 * * * *","target_operation":"op.test"});
     assert!(
-        exchange(
-            3,
-            "invoke",
+        process.exchange("invoke",
             json!({"operation_id":"cron.schedules.create","input":schedule})
         )["error"]
             .is_object()
@@ -1297,7 +1368,7 @@ fn native_stdio_authenticates_a_create_and_returns_its_correlated_payload() {
         schedule,
         CapabilityConstraints::default(),
     );
-    let reply = exchange(4, "invoke", create.clone());
+    let reply = process.exchange("invoke", create.clone());
     assert_eq!(reply["result"]["id"], create["id"]);
     assert!(reply["result"]["result"]["schedule_id"].is_string());
     let list = signed(
@@ -1306,7 +1377,7 @@ fn native_stdio_authenticates_a_create_and_returns_its_correlated_payload() {
         json!({}),
         CapabilityConstraints::default(),
     );
-    let reply = exchange(5, "invoke", list);
+    let reply = process.exchange("invoke", list);
     assert_eq!(
         reply["result"]["result"]["schedules"]
             .as_array()
@@ -1314,48 +1385,159 @@ fn native_stdio_authenticates_a_create_and_returns_its_correlated_payload() {
             .len(),
         1
     );
-    let shutdown = exchange(7, "shutdown", json!({
-        "type": "shutdown", "drain": true, "deadline_ms": 1_000, "reason": "test complete"
-    }));
-    assert_eq!(shutdown["result"]["status"], "shutdown_accepted");
-    assert_eq!(shutdown["result"]["quiescent"], true);
-    // Successful drain flushes its reply and exits even with stdin still open.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success());
-            break;
-        }
-        if std::time::Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("cron did not exit after acknowledging shutdown");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    drop(input);
+    process.shutdown();
 }
 
-#[fcp_async_core::runtime::test]
-async fn unsuccessful_response_settlement_does_not_publish_a_schedule() {
-    let mut connector = setup_connector().await;
+fn unsettled_create(instance: &str, lease: u64) -> Value {
     let constraints = CapabilityConstraints {
         max_bytes: Some(20_000),
         ..Default::default()
     };
     let mut request = signed(
-        connector.instance_id().as_str(),
+        instance,
         "cron.schedules.create",
-        json!({"name":"hourly", "expression":"0 * * * *", "target_operation":"op.test"}),
+        json!({"name":"unsettled", "expression":"0 * * * *", "target_operation":"op.test"}),
         constraints,
     );
     // Leave a positive reservation too small for the correlated response.
+    request["lease_seq"] = json!(lease);
     request["id"] = json!("x");
     let typed: fcp_core::InvokeRequest = serde_json::from_value(request.clone()).unwrap();
     let length = serde_json::to_vec(&typed).unwrap().len();
     request["id"] = json!("x".repeat(20_000 - length - 20));
+    request
+}
+
+#[fcp_async_core::runtime::test]
+async fn unsuccessful_response_settlement_does_not_publish_a_schedule() {
+    let mut connector = setup_connector().await;
+    let request = unsettled_create(connector.instance_id().as_str(), 1);
     assert!(connector.handle_invoke(request).await.is_err());
     assert_eq!(connector.schedule_count(), 0);
+}
+
+fn sqlite_config(max_schedules: usize, max_executions: usize) -> Value {
+    json!({"state_store": {
+        "backend": "sqlite",
+        "persist_to_disk": true,
+        "max_schedules": max_schedules,
+        "max_executions": max_executions,
+    }})
+}
+
+fn private_state_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    dir
+}
+
+fn schedule_input(name: &str) -> Value {
+    json!({
+        "name": name, "expression": "*/5 * * * *", "target_operation": "op.test",
+        "payload": {"queue": "work", "batch": 7},
+    })
+}
+
+#[test]
+fn native_sqlite_recovers_after_abrupt_exit_and_excludes_a_second_writer() {
+    let root = private_state_dir();
+    let config = sqlite_config(3, 2);
+    let mut owner = NativeCron::spawn(Some(root.path()));
+    let first = owner.ready(config.clone());
+    let schedule = owner.invoke(&first, 7, "cron.schedules.create", schedule_input("daily")).unwrap();
+    let target = json!({"schedule_id": schedule["schedule_id"]});
+    for _ in 0..3 {
+        owner.invoke(&first, 7, "cron.trigger", target.clone()).unwrap();
+    }
+    let schedules = owner.invoke(&first, 7, "cron.schedules.list", json!({})).unwrap();
+    // Only this read advances the lease. The successor must honor it too.
+    let history = owner.invoke(&first, 91, "cron.executions.list", target.clone()).unwrap();
+    assert_eq!(history["executions"].as_array().unwrap().len(), 2);
+    assert_eq!(schedules["schedules"][0]["payload"], json!({"queue":"work","batch":7}));
+
+    let mut successor = NativeCron::spawn(Some(root.path()));
+    assert!(successor.exchange("configure", config.clone())["error"].is_object());
+    drop(owner); // Kill and reap without sending the shutdown RPC.
+    let second = successor.ready(config.clone());
+    assert_ne!(second, first);
+    assert!(successor.invoke(&second, 90, "cron.schedules.delete", target.clone()).is_err());
+    assert_eq!(successor.invoke(&second, 91, "cron.schedules.list", json!({})).unwrap(), schedules);
+    assert_eq!(successor.invoke(&second, 91, "cron.executions.list", target.clone()).unwrap(), history);
+    successor.invoke(&second, 92, "cron.schedules.delete", target.clone()).unwrap();
+    successor.shutdown();
+
+    let mut reopened = NativeCron::spawn(Some(root.path()));
+    let third = reopened.ready(config);
+    assert_eq!(reopened.invoke(&third, 92, "cron.schedules.list", json!({})).unwrap()["schedules"], json!([]));
+    assert_eq!(reopened.invoke(&third, 92, "cron.executions.list", target).unwrap(), history);
+}
+
+#[test]
+fn native_sqlite_refused_settlement_and_reconfiguration_preserve_committed_state() {
+    let root = private_state_dir();
+    let config = sqlite_config(3, 3);
+    let mut owner = NativeCron::spawn(Some(root.path()));
+    let first = owner.ready(config.clone());
+    let created = owner.invoke(&first, 1, "cron.schedules.create", schedule_input("one")).unwrap();
+    let target = json!({"schedule_id": created["schedule_id"]});
+    for _ in 0..3 {
+        owner.invoke(&first, 1, "cron.trigger", target.clone()).unwrap();
+    }
+    let history = owner.invoke(&first, 1, "cron.executions.list", json!({})).unwrap();
+    owner.invoke(&first, 1, "cron.schedules.create", schedule_input("two")).unwrap();
+    let schedules = owner.invoke(&first, 1, "cron.schedules.list", json!({})).unwrap();
+    assert_eq!(schedules["schedules"].as_array().unwrap().len(), 2);
+    assert_eq!(history["executions"].as_array().unwrap().len(), 3);
+    // Admission of a newer writer fences the old one even when settlement
+    // refuses the response; the proposed third schedule must never appear.
+    let unpaid = unsettled_create(&first, 29);
+    assert!(owner.exchange("invoke", unpaid)["error"].is_object());
+    // This would trim history if the invalid schedule limit were partially applied.
+    assert!(owner.exchange("configure", sqlite_config(1, 1))["error"].is_object());
+    drop(owner);
+
+    let mut reopened = NativeCron::spawn(Some(root.path()));
+    let second = reopened.ready(config.clone());
+    assert!(reopened.invoke(&second, 28, "cron.trigger", target).is_err());
+    assert_eq!(reopened.invoke(&second, 29, "cron.schedules.list", json!({})).unwrap(), schedules);
+    assert_eq!(reopened.invoke(&second, 29, "cron.executions.list", json!({})).unwrap(), history);
+    let third = reopened.ready(sqlite_config(3, 1));
+    assert_ne!(third, second);
+    drop(reopened);
+    let mut trimmed = NativeCron::spawn(Some(root.path()));
+    let fourth = trimmed.ready(config);
+    let retained = trimmed.invoke(&fourth, 29, "cron.executions.list", json!({})).unwrap();
+    assert_eq!(retained["executions"], json!([history["executions"][0]]));
+}
+
+#[test]
+fn native_sqlite_requires_a_usable_state_root_while_default_memory_remains_ephemeral() {
+    let mut memory = NativeCron::spawn(None);
+    assert!(memory.exchange("configure", sqlite_config(2, 2))["error"].is_object());
+    let first = memory.ready(json!({}));
+    memory.invoke(&first, 7, "cron.schedules.create", schedule_input("ephemeral")).unwrap();
+    drop(memory);
+    let mut replacement = NativeCron::spawn(None);
+    let second = replacement.ready(json!({}));
+    assert_eq!(replacement.invoke(&second, 1, "cron.schedules.list", json!({})).unwrap()["schedules"], json!([]));
+
+    let root = private_state_dir();
+    let path = root.path().join("cron.sqlite3");
+    let original = b"not a SQLite database";
+    std::fs::write(&path, original).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let mut rejected = NativeCron::spawn(Some(root.path()));
+    assert!(rejected.exchange("configure", sqlite_config(2, 2))["error"].is_object());
+    assert!(rejected.exchange("handshake", handshake_request_json())["error"].is_object());
+    assert_eq!(std::fs::read(path).unwrap().as_slice(), original);
 }
 
 #[fcp_async_core::runtime::test]

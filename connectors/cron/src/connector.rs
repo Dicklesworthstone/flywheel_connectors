@@ -1,9 +1,10 @@
 //! FCP Cron Connector implementation.
 //!
 //! A local meta-connector that manages cron schedules and execution history
-//! in memory. No external API calls are needed.
+//! in memory or in an explicitly provisioned local SQLite catalog.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -26,6 +27,7 @@ use tracing::{info, instrument};
 use uuid::Uuid;
 
 use crate::error::CronError;
+use crate::storage::{SqliteStore, StoreEdit};
 use crate::types::{CronCalendar, Execution, Schedule, validate_cron_expression};
 
 const MANIFEST_TOML: &str = include_str!("../manifest.toml");
@@ -86,12 +88,14 @@ impl DoctorResult {
 #[serde(rename_all = "snake_case")]
 enum StateStoreBackend {
     Memory,
+    Sqlite,
 }
 
 impl StateStoreBackend {
     const fn as_str(self) -> &'static str {
         match self {
             Self::Memory => "memory",
+            Self::Sqlite => "sqlite",
         }
     }
 }
@@ -103,7 +107,7 @@ struct StateStorePolicy {
     backend: StateStoreBackend,
     max_schedules: usize,
     max_executions: usize,
-    persist_to_disk: bool,
+    persist_to_disk: Option<bool>,
 }
 
 impl Default for StateStorePolicy {
@@ -112,8 +116,23 @@ impl Default for StateStorePolicy {
             backend: StateStoreBackend::Memory,
             max_schedules: 10_000,
             max_executions: 100_000,
-            persist_to_disk: false,
+            persist_to_disk: None,
         }
+    }
+}
+
+impl StateStorePolicy {
+    const fn durable(&self) -> bool {
+        matches!(self.backend, StateStoreBackend::Sqlite)
+    }
+
+    fn check_schedule_count(&self, count: usize) -> FcpResult<()> {
+        if count > self.max_schedules {
+            return Err(FcpError::Conflict {
+                message: format!("Cannot lower max_schedules below the {count} existing schedules"),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -166,11 +185,14 @@ impl ProvisioningPolicy {
     }
 
     fn validate(&self) -> FcpResult<()> {
-        if self.state_store.persist_to_disk {
-            return Err(FcpError::InvalidRequest {
-                code: 1003,
-                message: "persist_to_disk must be false for fcp.cron (in-memory only)".into(),
-            });
+        if self
+            .state_store
+            .persist_to_disk
+            .is_some_and(|value| value != self.state_store.durable())
+        {
+            return Err(invalid(
+                "state_store.persist_to_disk must agree with the selected backend",
+            ));
         }
 
         if self.state_store.max_schedules == 0
@@ -224,7 +246,7 @@ impl ProvisioningPolicy {
 
 /// FCP Cron Connector.
 ///
-/// Manages cron schedules and execution history entirely in memory.
+/// Manages a work-zone catalog with an optional host-provisioned durable store.
 pub struct CronConnector {
     base: BaseConnector,
     configured: bool,
@@ -239,6 +261,7 @@ pub struct CronConnector {
 #[derive(Default)]
 struct CronCatalog {
     provisioning: ProvisioningPolicy,
+    store: Option<SqliteStore>,
     schedules: Vec<Schedule>,
     executions: VecDeque<Execution>,
     lease_seq: Option<u64>,
@@ -336,22 +359,12 @@ impl CronConnector {
             })?;
         let provisioning = provisioning.normalize();
         provisioning.validate()?;
-        if catalog.schedules.len() > provisioning.state_store.max_schedules {
-            return Err(FcpError::Conflict {
-                message: format!(
-                    "Cannot lower max_schedules below the {} existing schedules",
-                    catalog.schedules.len()
-                ),
-            });
-        }
+        catalog.configure(provisioning)?;
 
-        info!("Configuring Cron connector (local meta-connector, no external auth)");
-        let expired = catalog
-            .executions
-            .len()
-            .saturating_sub(provisioning.state_store.max_executions);
-        catalog.executions.drain(..expired);
-        catalog.provisioning = provisioning;
+        info!(
+            backend = catalog.provisioning.state_store.backend.as_str(),
+            "Configured cron catalog"
+        );
         self.configured = true;
         self.base.set_configured(true);
         Ok(json!({
@@ -360,7 +373,7 @@ impl CronConnector {
                 "backend": catalog.provisioning.state_store.backend.as_str(),
                 "max_schedules": catalog.provisioning.state_store.max_schedules,
                 "max_executions": catalog.provisioning.state_store.max_executions,
-                "persist_to_disk": catalog.provisioning.state_store.persist_to_disk,
+                "persist_to_disk": catalog.provisioning.state_store.durable(),
             },
             "clock": {
                 "source": catalog.provisioning.clock.source.as_str(),
@@ -396,6 +409,8 @@ impl CronConnector {
 
         let mut snapshot = if !self.configured {
             HealthSnapshot::degraded("not configured")
+        } else if catalog.check_storage().is_err() {
+            HealthSnapshot::degraded("catalog storage requires recovery")
         } else if !handshaken {
             HealthSnapshot::degraded("handshake not completed")
         } else {
@@ -417,7 +432,7 @@ impl CronConnector {
                 "backend": catalog.provisioning.state_store.backend.as_str(),
                 "max_schedules": catalog.provisioning.state_store.max_schedules,
                 "max_executions": catalog.provisioning.state_store.max_executions,
-                "persist_to_disk": catalog.provisioning.state_store.persist_to_disk,
+                "persist_to_disk": catalog.provisioning.state_store.durable(),
             },
             "clock": {
                 "source": catalog.provisioning.clock.source.as_str(),
@@ -457,19 +472,19 @@ impl CronConnector {
             critical: false,
         });
 
-        let state_store_ok = self.configured
-            && catalog.provisioning.state_store.backend == StateStoreBackend::Memory
-            && !catalog.provisioning.state_store.persist_to_disk;
+        let state_store_ok = self.configured && catalog.check_storage().is_ok();
         checks.push(DoctorCheck {
             name: "state_store".into(),
             passed: state_store_ok,
-            message: if self.configured {
+            message: if self.configured && !state_store_ok {
+                Some("Catalog storage is unavailable; reconfigure to recover before dispatch".into())
+            } else if self.configured {
                 Some(format!(
                     "backend={}, max_schedules={}, max_executions={}, persist_to_disk={}, current=({} schedules, {} executions)",
                     catalog.provisioning.state_store.backend.as_str(),
                     catalog.provisioning.state_store.max_schedules,
                     catalog.provisioning.state_store.max_executions,
-                    catalog.provisioning.state_store.persist_to_disk,
+                    catalog.provisioning.state_store.durable(),
                     catalog.schedules.len(),
                     catalog.executions.len()
                 ))
@@ -508,7 +523,7 @@ impl CronConnector {
         Ok(json!({
             "connector_id": "fcp.cron",
             "version": "0.1.0",
-            "status": if self.configured { "ok" } else { "degraded" },
+            "status": if self.configured && self.catalog.lock().check_storage().is_ok() { "ok" } else { "degraded" },
         }))
     }
 
@@ -551,6 +566,12 @@ impl CronConnector {
         self.invalidate();
         self.configured = false;
         self.base.set_configured(false);
+        let catalog = self.catalog.get_mut();
+        if catalog.provisioning.state_store.durable() {
+            // Release the exclusive writer. Reconfiguration must reload the
+            // durable snapshot even if a subsequent caller selects this file.
+            *catalog = CronCatalog::default();
+        }
         Ok(json!({}))
     }
 
@@ -595,6 +616,115 @@ impl CatalogEdit {
 }
 
 impl CronCatalog {
+    fn check_storage(&self) -> FcpResult<()> {
+        match (&self.store, self.provisioning.state_store.backend) {
+            (None, StateStoreBackend::Memory) => Ok(()),
+            (Some(store), StateStoreBackend::Sqlite) => store.check_ready(),
+            _ => Err(FcpError::Conflict {
+                message: "Cron storage must be reopened before dispatch".into(),
+            }),
+        }
+    }
+
+    fn configure(&mut self, provisioning: ProvisioningPolicy) -> FcpResult<()> {
+        let policy = &provisioning.state_store;
+        match policy.backend {
+            StateStoreBackend::Sqlite => self.configure_sqlite(policy)?,
+            StateStoreBackend::Memory => {
+                if self.provisioning.state_store.durable() {
+                    return Err(FcpError::Conflict {
+                        message: "Shut down the durable catalog before selecting a memory catalog"
+                            .into(),
+                    });
+                }
+                policy.check_schedule_count(self.schedules.len())?;
+            }
+        }
+        let expired = self.executions.len().saturating_sub(policy.max_executions);
+        self.executions.drain(..expired);
+        self.provisioning = provisioning;
+        Ok(())
+    }
+
+    fn configure_sqlite(&mut self, policy: &StateStorePolicy) -> FcpResult<()> {
+        if !self.provisioning.state_store.durable()
+            && (!self.schedules.is_empty() || !self.executions.is_empty())
+        {
+            return Err(FcpError::Conflict {
+                message: "Cannot replace a populated memory catalog with a SQLite catalog".into(),
+            });
+        }
+        let root = std::env::var_os("FCP_CONNECTOR_STATE")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute() && dir.is_dir())
+            .ok_or_else(|| {
+                invalid("SQLite requires an existing absolute FCP_CONNECTOR_STATE directory")
+            })?;
+        let path = root
+            .canonicalize()
+            .map_err(|_| invalid("Cannot resolve FCP_CONNECTOR_STATE"))?
+            .join("cron.sqlite3");
+
+        if let Some(store) = self.store.as_mut() {
+            if store.path() != path.as_path() {
+                return Err(FcpError::Conflict {
+                    message: "Shut down the durable catalog before changing its state directory"
+                        .into(),
+                });
+            }
+            if store.check_ready().is_ok() {
+                policy.check_schedule_count(self.schedules.len())?;
+                return store.commit(self.lease_seq, StoreEdit::None, policy.max_executions);
+            }
+        }
+
+        // If the previous commit outcome was uncertain, release its fenced
+        // connection before opening the database and rebuilding the cache.
+        // check_storage() continues to fail if recovery does not finish.
+        self.store = None;
+        let (mut store, snapshot) = SqliteStore::open(&path)?;
+        policy.check_schedule_count(snapshot.schedules.len())?;
+        let sequence = snapshot.lease_seq.max(self.lease_seq);
+        store.commit(sequence, StoreEdit::None, policy.max_executions)?;
+        self.schedules = snapshot.schedules;
+        self.executions = snapshot.executions;
+        self.lease_seq = sequence;
+        self.store = Some(store);
+        Ok(())
+    }
+
+    fn advance_lease(&mut self, sequence: u64) -> FcpResult<()> {
+        if self.lease_seq != Some(sequence) {
+            if let Some(store) = self.store.as_mut() {
+                store.commit(
+                    Some(sequence),
+                    StoreEdit::None,
+                    self.provisioning.state_store.max_executions,
+                )?;
+            }
+            self.lease_seq = Some(sequence);
+        }
+        Ok(())
+    }
+
+    fn publish(&mut self, edit: CatalogEdit) -> FcpResult<()> {
+        if let Some(store) = self.store.as_mut() {
+            let change = match &edit {
+                CatalogEdit::None => return Ok(()),
+                CatalogEdit::Create(schedule) => StoreEdit::Create(schedule),
+                CatalogEdit::Delete(index) => StoreEdit::Delete(&self.schedules[*index].id),
+                CatalogEdit::Trigger(execution) => StoreEdit::Trigger(execution),
+            };
+            store.commit(
+                self.lease_seq,
+                change,
+                self.provisioning.state_store.max_executions,
+            )?;
+        }
+        edit.apply(self);
+        Ok(())
+    }
+
     fn prepare_result(
         &self,
         operation: &str,
@@ -1074,6 +1204,7 @@ impl FcpConnector for CronConnector {
         if !self.configured {
             return Err(FcpError::NotConfigured);
         }
+        self.catalog.get_mut().check_storage()?;
         if req.zone != ZoneId::work() {
             return Err(FcpError::CapabilityDenied {
                 capability: "cron.handshake".into(),
@@ -1094,7 +1225,12 @@ impl FcpConnector for CronConnector {
     }
 
     async fn self_check(&self) -> FcpResult<SelfCheckReport> {
-        if self.configured {
+        if self.configured && self.catalog.lock().check_storage().is_err() {
+            Ok(SelfCheckReport::degraded(
+                "storage_unavailable",
+                "Reconfigure to recover the cron catalog",
+            ))
+        } else if self.configured {
             Ok(SelfCheckReport::ok())
         } else {
             Ok(SelfCheckReport::degraded(
@@ -1156,9 +1292,9 @@ impl FcpConnector for CronConnector {
                     req.capability_token,
                     &resources,
                 )?;
-            self.catalog
-                .lock()
-                .validate_operation(req.operation.as_str(), &req.input)
+            let catalog = self.catalog.lock();
+            catalog.check_storage()?;
+            catalog.validate_operation(req.operation.as_str(), &req.input)
         })();
         Ok(match result {
             Ok(()) => SimulateResponse::allowed(req.id),
@@ -1190,6 +1326,7 @@ impl CronConnector {
             .lease_seq
             .ok_or_else(|| invalid("Cron singleton invocation requires lease_seq"))?;
         let mut catalog = self.catalog.lock();
+        catalog.check_storage()?;
         if catalog.lease_seq.is_some_and(|current| sequence < current) {
             return Err(FcpError::CapabilityDenied {
                 capability: "cron.lease".into(),
@@ -1201,7 +1338,9 @@ impl CronConnector {
             .as_ref()
             .ok_or(FcpError::NotHandshaken)?
             .admit_bounded(req, &resources, 16 * 1024 * 1024)?;
-        catalog.lease_seq = Some(sequence);
+        // A verified lease handoff fences older callers even if the operation
+        // is refused later or the process exits during response preparation.
+        catalog.advance_lease(sequence)?;
         let (output, edit) = catalog
             .prepare_result(operation, &req.input)
             .map_err(|e| e.to_fcp_error())?;
@@ -1209,8 +1348,9 @@ impl CronConnector {
         response.resource_uris = resources;
         contracts()?.validate_response(&req.operation, &req.id, &response)?;
         witness.finish_response(&response)?;
-        // Publish only once the complete correlated response fits the grant.
-        edit.apply(&mut catalog);
+        // Keep storage, reservations, and the cache serialized through commit.
+        // A failed store fences this instance before a grant can be used again.
+        catalog.publish(edit)?;
         Ok(response)
     }
 }
@@ -1261,7 +1401,7 @@ mod tests {
             ClockSource::SystemUtc
         );
         assert_eq!(c.catalog.lock().provisioning.clock.timezone, "UTC");
-        assert!(!c.catalog.lock().provisioning.state_store.persist_to_disk);
+        assert!(!c.catalog.lock().provisioning.state_store.durable());
     }
 
     #[test]
@@ -1279,10 +1419,10 @@ mod tests {
     }
 
     #[test]
-    fn provisioning_policy_rejects_disk_persistence() {
+    fn memory_policy_rejects_disk_persistence() {
         let policy = ProvisioningPolicy {
             state_store: StateStorePolicy {
-                persist_to_disk: true,
+                persist_to_disk: Some(true),
                 ..StateStorePolicy::default()
             },
             clock: ClockPolicy::default(),

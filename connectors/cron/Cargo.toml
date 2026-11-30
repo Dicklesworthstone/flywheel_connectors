@@ -36,7 +36,9 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 sha2.workspace = true
+rusqlite = { version = "0.39.0", features = ["bundled", "limits"] }
 
 [dev-dependencies]
+tempfile = "3"
 ciborium.workspace = true
 fcp-crypto.workspace = true
