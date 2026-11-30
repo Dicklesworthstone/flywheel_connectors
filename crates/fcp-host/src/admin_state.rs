@@ -4631,6 +4631,30 @@ impl HostAdminStateStore {
         })
     }
 
+    /// Check the original authority after target admission ran outside inventory
+    /// ownership, before constructing a guest or starting a native process.
+    ///
+    /// # Errors
+    /// Returns an error if the store or connector revision no longer matches.
+    pub async fn revalidate_runtime_rollback(
+        &self,
+        preparation: &ConnectorRollbackPreparation,
+    ) -> Result<(), LifecycleError> {
+        let snapshot = self.state.read().await;
+        self.require_runtime_rollback_store()?;
+        if !Arc::ptr_eq(&preparation.store_identity, &self.persistence_failed) {
+            return Err(invocation_state_error(
+                "runtime rollback preparation belongs to a different admin store",
+            ));
+        }
+        preparation.require_snapshot(
+            &snapshot,
+            preparation.expected_journal_sequence,
+            preparation.original_desired_state,
+        )?;
+        Ok(())
+    }
+
     /// Durably deny execution before the host retires the selected runtime.
     ///
     /// The caller holds its inventory transaction and has already verified and
@@ -9549,6 +9573,10 @@ mod tests {
             .await
             .unwrap();
         assert!(preparation.should_activate());
+        store
+            .revalidate_runtime_rollback(&preparation)
+            .await
+            .unwrap();
         assert_eq!(preparation.from_version(), &Version::new(1, 5, 0));
         assert_eq!(preparation.to_version(), &target);
         assert_eq!(store.export_snapshot_json().await.unwrap(), before);
@@ -9665,6 +9693,12 @@ mod tests {
             .await
             .unwrap();
         let before = store.export_snapshot_json().await.unwrap();
+        assert!(
+            store
+                .revalidate_runtime_rollback(&preparation)
+                .await
+                .is_err()
+        );
         assert!(
             store
                 .begin_runtime_rollback(&preparation, None)

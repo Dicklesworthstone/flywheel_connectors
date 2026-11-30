@@ -13,6 +13,13 @@ use super::*;
 
 pub(super) const ROLLBACK_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
+
+type InventoryGuard<'a> = futures_util::lock::MutexGuard<'a, ()>;
+
+fn admission_capacity() -> Arc<fcp_async_core::sync::Semaphore> {
+    static CAPACITY: OnceLock<Arc<fcp_async_core::sync::Semaphore>> = OnceLock::new();
+    Arc::clone(CAPACITY.get_or_init(|| Arc::new(fcp_async_core::sync::Semaphore::new(1))))
+}
 const MAX_REASON_BYTES: usize = 4096;
 
 /// The exact record finalized while the caller still holds inventory ownership.
@@ -212,29 +219,62 @@ fn persist_target_inventory(path: &StdPath, configs: &[ConnectorConfig]) -> Host
         })
 }
 
+/// Capture immutable target bytes and validate them without owning inventory.
+/// Admission never receives a registry, starts a connector, or mutates lifecycle.
+/// A detached compiler keeps its slot until it exits even if the request times out.
+async fn admit_outside_inventory<'a, T: Send + 'static>(
+    inventory: &'a futures_util::lock::Mutex<()>,
+    transaction: InventoryGuard<'a>,
+    capacity: Arc<fcp_async_core::sync::Semaphore>,
+    deadline: Instant,
+    admit: impl FnOnce() -> HostResult<T> + Send + 'static,
+) -> HostResult<(T, InventoryGuard<'a>)> {
+    drop(transaction);
+    let permit = capacity.acquire_owned().await.map_err(|_| {
+        HostError::Unavailable("rollback target admission is unavailable".to_owned())
+    })?;
+    require_deadline(deadline)?;
+    let (sender, receiver) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("fcp-rollback-admission".to_owned())
+        .spawn(move || {
+            let result = require_deadline(deadline).and_then(|()| admit());
+            let _ = sender.send(result.map(|value| (value, permit)));
+        })
+        .map_err(|_| {
+            HostError::Unavailable("rollback admission worker could not start".to_owned())
+        })?;
+    let (value, _permit) = receiver.await.map_err(|_| {
+        HostError::Unavailable("rollback admission worker stopped before completion".to_owned())
+    })??;
+    let transaction = inventory.lock().await;
+    require_deadline(deadline)?;
+    Ok((value, transaction))
+}
+
 pub(super) async fn execute(
     state: &AppState,
     request: ConnectorPinnedRollbackRequest,
 ) -> HostResult<ConnectorPinnedRollbackResponse> {
     let deadline = Instant::now() + ROLLBACK_TIMEOUT;
-    let completed = fcp_async_core::time::timeout(ROLLBACK_TIMEOUT, async {
+    let (completed, _transaction) = fcp_async_core::time::timeout(ROLLBACK_TIMEOUT, async {
         let transaction = state.registry.inventory_transaction.lock().await;
-        execute_locked(state, request, deadline, &transaction).await
+        restore(state, request, deadline, transaction).await
     })
     .await
     .map_err(|_| timeout_error())??;
     Ok(completed.response)
 }
 
-/// Reuse the enclosing evaluation transaction and its original deadline.
-/// The guard must belong to this state's registry and remain held through
-/// outcome construction; no re-lock or fresh execution budget is permitted.
-pub(super) async fn execute_locked(
-    state: &AppState,
+/// Capture the evaluated deployment under its original guard, release it only
+/// for inert target admission, then fence and return the guard through outcome
+/// construction. Waiting, admission, and publication share the caller's deadline.
+pub(super) async fn restore<'a>(
+    state: &'a AppState,
     request: ConnectorPinnedRollbackRequest,
     deadline: Instant,
-    _transaction: &futures_util::lock::MutexGuard<'_, ()>,
-) -> HostResult<CompletedRollback> {
+    transaction: InventoryGuard<'a>,
+) -> HostResult<(CompletedRollback, InventoryGuard<'a>)> {
     require_deadline(deadline)?;
     if !cfg!(unix) {
         return Err(HostError::Unavailable(
@@ -296,7 +336,37 @@ pub(super) async fn execute_locked(
             "verified rollback must preserve the current connector zone envelope",
         ));
     }
-    let admitted = validate_target(&request, &connector_id, preparation.should_activate())?;
+    let id = connector_id.clone();
+    let activate = preparation.should_activate();
+    let ((admitted, request), transaction) = admit_outside_inventory(
+        &state.registry.inventory_transaction,
+        transaction,
+        admission_capacity(),
+        deadline,
+        move || {
+            let admitted = validate_target(&request, &id, activate)?;
+            Ok((admitted, request))
+        },
+    )
+    .await?;
+
+    // The previous owner, deployment intent, or managed file may have changed
+    // during compilation. Refuse before starting any target runtime.
+    state.registry.require_generation(generation)?;
+    state
+        .lifecycle
+        .revalidate_runtime_rollback(&preparation)
+        .await
+        .map_err(map_lifecycle_host_error)?;
+    if read_connector_configs_file(inventory_path)? != previous_configs {
+        return Err(HostError::Unavailable(
+            "managed inventory changed during target admission; retry against current inventory"
+                .to_owned(),
+        ));
+    }
+    admitted
+        .state_policy
+        .require_admitted_manifest(&request.connector)?;
     require_deadline(deadline)?;
     let target = if preparation.should_activate() {
         let target = build_registry_entry_with_admission(
@@ -395,12 +465,47 @@ pub(super) async fn execute_locked(
         message: "Verified target executable and managed inventory restored; inspect health before resuming rollout promotion".to_owned(),
         registry_version, runtime_restored: true, desired_state,
     };
-    Ok(CompletedRollback { response, record })
+    Ok((CompletedRollback { response, record }, transaction))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[fcp_async_core::runtime::test(flavor = "multi_thread")]
+    async fn cancelled_rollback_admission_releases_inventory_but_keeps_worker_bounded() {
+        let inventory = futures_util::lock::Mutex::new(());
+        let capacity = Arc::new(fcp_async_core::sync::Semaphore::new(1));
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let (started, entered) = oneshot::channel();
+        let transaction = inventory.lock().await;
+        let pending = Box::pin(admit_outside_inventory(
+            &inventory,
+            transaction,
+            Arc::clone(&capacity),
+            Instant::now() + ROLLBACK_TIMEOUT,
+            move || {
+                let _ = started.send(());
+                wait.recv_timeout(ROLLBACK_TIMEOUT).expect("release admission");
+                Ok(())
+            },
+        ));
+        let pending = match futures_util::future::select(pending, Box::pin(entered)).await {
+            futures_util::future::Either::Right((Ok(()), pending)) => pending,
+            _ => panic!("admission worker must start and wait"),
+        };
+        let other_writer = inventory.try_lock().expect("inventory must be available");
+        drop(pending);
+        assert!(Arc::clone(&capacity).try_acquire_owned().is_err());
+        release.send(()).unwrap();
+        // A cancelled worker has no registry handle and completes even with
+        // another writer still holding inventory. Its permit returns on exit.
+        let _permit = fcp_async_core::time::timeout(ROLLBACK_TIMEOUT, capacity.acquire_owned())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(other_writer);
+    }
 
     #[fcp_async_core::runtime::test(flavor = "multi_thread")]
     async fn active_wasi_rollback_compares_guest_catalog_with_manifest() {

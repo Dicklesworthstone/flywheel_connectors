@@ -21030,8 +21030,8 @@ async fn rollout_evaluate_before(
         observed_at,
         rollback_target,
     } = request;
-    // Evaluation, target preparation, retirement and finalization share one
-    // inventory transaction. Queueing and all work consume the same deadline.
+    // Bind the observation to the current deployment. Rollback releases this
+    // guard only for inert admission and fences its captured revision on return.
     let transaction = state.registry.inventory_transaction.lock().await;
     if Instant::now() >= deadline {
         return Err(rollout_evaluation_timeout_error());
@@ -21084,8 +21084,8 @@ async fn rollout_evaluate_before(
                 connector,
                 reason: Some(required.reason()),
             };
-            let completed =
-                verified_rollback::execute_locked(state, request, deadline, &transaction).await?;
+            let (completed, _transaction) =
+                verified_rollback::restore(state, request, deadline, transaction).await?;
             let outcome = state.rollout.complete_runtime_rollback(
                 *required,
                 completed.record,
