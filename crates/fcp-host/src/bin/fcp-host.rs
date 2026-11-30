@@ -14772,22 +14772,23 @@ async fn load_connector_config_context(
     })
 }
 
-fn current_config_revision_id(context: &ConnectorConfigContext) -> Option<u64> {
+/// A revision identifies the live payload only while its digest matches.
+fn current_config_revision(context: &ConnectorConfigContext) -> Option<&ConfigRevisionRecord> {
     context
         .connector_state
-        .as_ref()
-        .and_then(|state| state.active_config_revision_id)
+        .as_ref()?
+        .active_config_revision()
+        .filter(|revision| revision.payload_digest == context.current.payload_digest)
+}
+
+fn current_config_revision_id(context: &ConnectorConfigContext) -> Option<u64> {
+    current_config_revision(context).map(|revision| revision.revision_id)
 }
 
 fn current_config_snapshot_source(
     context: &ConnectorConfigContext,
 ) -> ConnectorConfigSnapshotSource {
-    if context
-        .connector_state
-        .as_ref()
-        .and_then(ConnectorAdminState::active_config_revision)
-        .is_some_and(|revision| revision.payload_digest == context.current.payload_digest)
-    {
+    if current_config_revision(context).is_some() {
         ConnectorConfigSnapshotSource::ActiveRevision
     } else {
         ConnectorConfigSnapshotSource::ManagedInventory
@@ -14798,23 +14799,18 @@ fn connector_config_snapshot_from_context(
     connector_id: &ConnectorId,
     context: &ConnectorConfigContext,
 ) -> ConnectorConfigSnapshot {
-    let (active_revision_id, active_revision, revision_count, last_journal_sequence) = context
+    let (revision_count, last_journal_sequence) = context
         .connector_state
         .as_ref()
-        .map_or((None, None, 0, 0), |state| {
-            (
-                state.active_config_revision_id,
-                state.active_config_revision().cloned(),
-                state.config_revisions.len(),
-                state.last_journal_sequence,
-            )
+        .map_or((0, 0), |state| {
+            (state.config_revisions.len(), state.last_journal_sequence)
         });
     ConnectorConfigSnapshot {
         connector_id: connector_id.clone(),
         current: context.current.clone(),
         source: current_config_snapshot_source(context),
-        active_revision_id,
-        active_revision,
+        active_revision_id: current_config_revision_id(context),
+        active_revision: current_config_revision(context).cloned(),
         revision_count,
         last_journal_sequence,
     }
@@ -14824,21 +14820,16 @@ fn connector_config_revisions_from_context(
     connector_id: &ConnectorId,
     context: &ConnectorConfigContext,
 ) -> ConnectorConfigRevisionsResponse {
-    let (active_revision_id, revision_count, last_journal_sequence, revisions) = context
+    let (last_journal_sequence, revisions) = context
         .connector_state
         .as_ref()
-        .map_or((None, 0, 0, Vec::new()), |state| {
-            (
-                state.active_config_revision_id,
-                state.config_revisions.len(),
-                state.last_journal_sequence,
-                state.config_revisions.clone(),
-            )
+        .map_or_else(|| (0, Vec::new()), |state| {
+            (state.last_journal_sequence, state.config_revisions.clone())
         });
     ConnectorConfigRevisionsResponse {
         connector_id: connector_id.clone(),
-        active_revision_id,
-        revision_count,
+        active_revision_id: current_config_revision_id(context),
+        revision_count: revisions.len(),
         last_journal_sequence,
         revisions,
     }
@@ -41468,6 +41459,34 @@ done"#;
             assert_eq!(state.registry.inventory().await, live);
             assert_eq!(state.registry.version(), version);
         }
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn interrupted_publication_cannot_authorize_a_write_under_the_old_revision() {
+        let (_directory, state, id) = config_patch_fixture(json!({"timeout": 10})).await;
+        let path = state.connectors_file.as_ref().unwrap();
+        let before = read_connector_configs_file(path).unwrap();
+        let mut after = before.clone();
+        after[0].config = Some(json!({"timeout": 20}));
+        let previous = state.lifecycle.connector_state(&id).await.unwrap();
+        let old_revision = previous.active_config_revision_id.unwrap();
+        state.registry
+            .apply_managed_configs(path, &before, &after, &state.lifecycle)
+            .await
+            .unwrap(); // interruption before the handler's journal append
+        let context = load_connector_config_context(&state, &id).await.unwrap();
+        let snapshot = connector_config_snapshot_from_context(&id, &context);
+        assert_eq!(snapshot.current.payload, json!({"timeout": 20}));
+        assert_eq!(snapshot.source, ConnectorConfigSnapshotSource::ManagedInventory);
+        assert!(snapshot.active_revision.is_none());
+        assert!(snapshot.active_revision_id.is_none());
+        let history = connector_config_revisions_from_context(&id, &context);
+        assert!(history.active_revision_id.is_none());
+        assert_eq!(history.revisions.last().unwrap().revision_id, old_revision);
+        assert!(apply_connector_config_payload(
+            &state, &id, json!({"timeout": 30}), Some(old_revision), None, None,
+        ).await.is_err());
+        assert_eq!(read_connector_configs_file(path).unwrap(), after);
     }
 
     #[fcp_async_core::runtime::test]
