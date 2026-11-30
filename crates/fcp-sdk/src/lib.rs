@@ -87,6 +87,15 @@
 
 pub use async_trait::async_trait;
 
+/// Bounded, instance-bound checkpoint and restore protocol for native handoff.
+pub use fcp_kernel::{
+    CONNECTOR_CHECKPOINT_VERSION, CONNECTOR_HANDOFF_DEPLOYMENT_DIGEST_ENV,
+    CONNECTOR_HANDOFF_RESTORE_ID_ENV, ConnectorCheckpoint, ConnectorCheckpointBinding,
+    ConnectorCheckpointError, ConnectorCheckpointRequest, ConnectorRestoreReceipt,
+    ConnectorRestoreRequest, MAX_CONNECTOR_CHECKPOINT_BYTES,
+    MAX_CONNECTOR_CHECKPOINT_DEADLINE_MS, MAX_CONNECTOR_CHECKPOINT_MESSAGE_BYTES,
+};
+
 /// Execution and lifecycle types owned by `fcp-kernel`.
 pub use fcp_kernel::{
     AgentHint,

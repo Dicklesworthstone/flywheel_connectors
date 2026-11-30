@@ -101,6 +101,15 @@ pub use crate::{
     ConnectorArchetype, ConnectorCrdtType, ConnectorRuntimeFormat, ConnectorStateModel, CursorState,
 };
 
+// Bounded connector checkpoint custody and paused restoration
+pub use crate::{
+    CONNECTOR_CHECKPOINT_VERSION, CONNECTOR_HANDOFF_DEPLOYMENT_DIGEST_ENV,
+    CONNECTOR_HANDOFF_RESTORE_ID_ENV, ConnectorCheckpoint, ConnectorCheckpointBinding,
+    ConnectorCheckpointError, ConnectorCheckpointRequest, ConnectorRestoreReceipt,
+    ConnectorRestoreRequest, MAX_CONNECTOR_CHECKPOINT_BYTES,
+    MAX_CONNECTOR_CHECKPOINT_DEADLINE_MS, MAX_CONNECTOR_CHECKPOINT_MESSAGE_BYTES,
+};
+
 // Checkpoint, lease, and budget primitives
 pub use crate::{
     BudgetEnforcement, BudgetStatus, CheckpointProposal, CheckpointTrigger, ComputationCheckpoint,

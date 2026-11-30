@@ -12,8 +12,10 @@ use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CapabilityToken, ConnectorId, ConstraintsEnforced, EventAck, EventEnvelope, EventNack,
-    FcpResult, HandshakeRequest, HandshakeResponse, HealthSnapshot, InstanceId, Introspection,
+    CapabilityToken, ConnectorCheckpoint, ConnectorCheckpointRequest, ConnectorId,
+    ConnectorRestoreReceipt, ConnectorRestoreRequest, ConstraintsEnforced, EventAck,
+    EventEnvelope, EventNack, FcpResult, HandshakeRequest, HandshakeResponse, HealthSnapshot,
+    InstanceId, Introspection,
     InvokeRequest, InvokeResponse, RateLimitDeclarations, SelfCheckReport, ShutdownRequest,
     SimulateRequest, SimulateResponse, SubscribeRequest, SubscribeResponse, UnsubscribeRequest,
 };
@@ -89,6 +91,39 @@ pub trait FcpConnector: sealed::Sealed + Send + Sync {
 
     /// Get connector metrics.
     fn metrics(&self) -> ConnectorMetrics;
+
+    /// Quiesce and durably checkpoint the exact source for a local handoff.
+    ///
+    /// Success requires all external work to reach a replay-safe boundary and
+    /// exclusive writer custody to remain held until shutdown. Validate the
+    /// request against the independently established startup/session binding.
+    /// Connectors without a complete implementation reject this method.
+    async fn checkpoint(
+        &mut self,
+        _request: ConnectorCheckpointRequest,
+    ) -> FcpResult<ConnectorCheckpoint> {
+        Err(crate::FcpError::InvalidRequest {
+            code: 1003,
+            message: "Connector does not support durable checkpoint handoff".into(),
+        })
+    }
+
+    /// Restore durable state into a fresh, exclusive, paused runtime instance.
+    ///
+    /// The authenticated host must first commit checkpoint custody and confirm
+    /// the exact source exited. Implementations validate the startup restore-id
+    /// pin and current session, persist state, retain the writer lock, and keep
+    /// autonomous work paused until a separately admitted invoke/subscribe.
+    /// A receipt is evidence of restoration, never a grant of execution authority.
+    async fn restore(
+        &mut self,
+        _request: ConnectorRestoreRequest,
+    ) -> FcpResult<ConnectorRestoreReceipt> {
+        Err(crate::FcpError::InvalidRequest {
+            code: 1003,
+            message: "Connector does not support durable checkpoint restore".into(),
+        })
+    }
 
     /// Gracefully shutdown the connector.
     async fn shutdown(&mut self, req: ShutdownRequest) -> FcpResult<()>;
@@ -2142,6 +2177,47 @@ mod tests {
             context: None,
             correlation_id: None,
         }
+    }
+
+    #[test]
+    fn default_checkpoint_and_restore_deny_handoff() {
+        use futures_util::FutureExt;
+
+        let mut connector = DefaultSimulateConnector::new();
+        let request = ConnectorCheckpointRequest {
+            binding: crate::ConnectorCheckpointBinding {
+                connector_id: connector.id().clone(),
+                zone_id: crate::ZoneId::work(),
+                deployment_digest: "ab".repeat(32),
+            },
+            custody_id: uuid::Uuid::from_u128(1),
+            source_instance_id: "inst_source".parse().unwrap(),
+            deadline_ms: 1000,
+        };
+        let checkpoint = ConnectorCheckpoint::new(
+            &request,
+            "fcp.test.cursor.v1",
+            serde_json::json!({"offset": 42}),
+        )
+        .unwrap();
+        assert!(matches!(
+            connector
+                .checkpoint(request)
+                .now_or_never()
+                .expect("default rejection is immediate"),
+            Err(crate::FcpError::InvalidRequest { code: 1003, .. }),
+        ));
+        assert!(matches!(
+            connector
+                .restore(ConnectorRestoreRequest {
+                    checkpoint,
+                    target_instance_id: "inst_target".parse().unwrap(),
+                    deadline_ms: 1000,
+                })
+                .now_or_never()
+                .expect("default rejection is immediate"),
+            Err(crate::FcpError::InvalidRequest { code: 1003, .. }),
+        ));
     }
 
     #[test]

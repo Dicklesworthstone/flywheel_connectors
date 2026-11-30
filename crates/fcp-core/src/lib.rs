@@ -21,6 +21,7 @@ pub mod util;
 // ── Assigned to fcp-kernel (execution lifecycle) ────────────────────
 mod connector;
 mod connector_artifacts;
+mod connector_checkpoint;
 mod connector_descriptors;
 mod connector_state;
 mod crdt;
@@ -65,6 +66,7 @@ pub use capability::*;
 pub use checkpoint::*;
 pub use connector::*;
 pub use connector_artifacts::*;
+pub use connector_checkpoint::*;
 pub use connector_descriptors::*;
 pub use connector_state::*;
 pub use crdt::*;

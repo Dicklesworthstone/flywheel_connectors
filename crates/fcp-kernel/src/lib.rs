@@ -155,6 +155,14 @@ pub use fcp_core::{
 // ── Checkpoint & Recovery ──────────────────────────────────────────
 
 pub use fcp_core::{
+    CONNECTOR_CHECKPOINT_VERSION, CONNECTOR_HANDOFF_DEPLOYMENT_DIGEST_ENV,
+    CONNECTOR_HANDOFF_RESTORE_ID_ENV, ConnectorCheckpoint, ConnectorCheckpointBinding,
+    ConnectorCheckpointError, ConnectorCheckpointRequest, ConnectorRestoreReceipt,
+    ConnectorRestoreRequest, MAX_CONNECTOR_CHECKPOINT_BYTES,
+    MAX_CONNECTOR_CHECKPOINT_DEADLINE_MS, MAX_CONNECTOR_CHECKPOINT_MESSAGE_BYTES,
+};
+
+pub use fcp_core::{
     CheckpointAdvanceState, CheckpointChunkError, CheckpointProposal, CheckpointTransferEncoding,
     CheckpointTrigger, CheckpointValidationError, ChunkedCheckpoint, ChunkedObjectManifest,
     ComputationCheckpoint, ForkDetectionResult, ForkEvidence, FreshnessResult,
