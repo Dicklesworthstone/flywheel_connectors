@@ -4677,6 +4677,31 @@ impl SubprocessRegistry {
         self.publish_configs(prepared).await
     }
 
+    /// Install the managed boot file and the live map at the same publication
+    /// point. Dropping a request during runtime preparation or lock acquisition
+    /// leaves both on the previous deployment.
+    async fn apply_managed_configs(
+        &self,
+        path: &StdPath,
+        previous: &[ConnectorConfig],
+        next: &[ConnectorConfig],
+        lifecycle: &HostAdminStateStore,
+    ) -> HostResult<ConnectorInventoryApplyReport> {
+        let prepared = self
+            .prepare_configs_with_lifecycle(next.to_vec(), lifecycle)
+            .await?;
+        let staged = stage_connector_configs_file(path, next)?;
+        self.publish_configs_after(prepared, || {
+            if read_connector_configs_file(path)? != previous {
+                return Err(HostError::Unavailable(
+                    "managed inventory changed during preparation; reload it before retrying".into(),
+                ));
+            }
+            persist_connector_configs_file(path, staged)
+        })
+        .await
+    }
+
     /// Runtime preparation may wait for process startup. Publish only against
     /// the inventory it observed, leaving the complete live map intact on any
     /// failure. A stale plan must never reuse a different runtime or erase
@@ -4684,6 +4709,14 @@ impl SubprocessRegistry {
     async fn publish_configs(
         &self,
         prepared: PreparedRegistryApply,
+    ) -> HostResult<ConnectorInventoryApplyReport> {
+        self.publish_configs_after(prepared, || Ok(())).await
+    }
+
+    async fn publish_configs_after(
+        &self,
+        prepared: PreparedRegistryApply,
+        persist: impl FnOnce() -> HostResult<()> + Send,
     ) -> HostResult<ConnectorInventoryApplyReport> {
         let mut state = self.state.write().await;
         self.require_running()?;
@@ -4757,6 +4790,9 @@ impl SubprocessRegistry {
             next_entries.insert(connector_id.clone(), entry.clone());
         }
 
+        // All fallible runtime checks precede the rename. No await or fallible
+        // operation separates successful persistence from the live map swap.
+        persist()?;
         // Governance snapshots must observe the generation of their map.
         // Publish it before exposing a replacement runtime, under the same lock.
         self.version.store(registry_version, Ordering::SeqCst);
@@ -10371,61 +10407,55 @@ fn read_connector_configs_file(path: &std::path::Path) -> HostResult<Vec<Connect
         .map_err(|err| HostError::InvalidFilter(format!("invalid connector config json: {err}")))
 }
 
-fn write_connector_configs_file(
-    path: &std::path::Path,
+fn stage_connector_configs_file(
+    path: &StdPath,
     configs: &[ConnectorConfig],
-) -> HostResult<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|err| {
-            HostError::Internal(format!(
-                "failed to create connectors file parent '{}': {err}",
-                parent.display()
-            ))
-        })?;
-    }
+) -> HostResult<tempfile::NamedTempFile> {
+    use std::io::Write;
 
-    let encoded = serde_json::to_string_pretty(configs).map_err(|err| {
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| StdPath::new("."));
+    let stage_error = |error: std::io::Error| {
         HostError::Internal(format!(
-            "failed to serialize connector inventory for '{}': {err}",
+            "failed to stage connector inventory '{}': {error}",
             path.display()
+        ))
+    };
+    std::fs::create_dir_all(parent).map_err(stage_error)?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(stage_error)?;
+    {
+        let mut writer = std::io::BufWriter::new(staged.as_file_mut());
+        serde_json::to_writer_pretty(&mut writer, configs).map_err(|error| {
+            HostError::Internal(format!("failed to encode connector inventory: {error}"))
+        })?;
+        writer.write_all(b"\n").map_err(stage_error)?;
+        writer.flush().map_err(stage_error)?;
+    }
+    if let Ok(metadata) = std::fs::metadata(path) {
+        staged
+            .as_file()
+            .set_permissions(metadata.permissions())
+            .map_err(stage_error)?;
+    }
+    staged.as_file().sync_all().map_err(stage_error)?;
+    Ok(staged)
+}
+
+fn persist_connector_configs_file(path: &StdPath, staged: tempfile::NamedTempFile) -> HostResult<()> {
+    staged.persist(path).map_err(|error| {
+        HostError::Internal(format!(
+            "failed to replace connector inventory '{}': {}",
+            path.display(),
+            error.error
         ))
     })?;
+    Ok(())
+}
 
-    let mut temp_path = path.as_os_str().to_os_string();
-    temp_path.push(".tmp");
-    let temp_path = std::path::PathBuf::from(temp_path);
-
-    let write_result = (|| -> std::io::Result<()> {
-        use std::io::Write;
-        let mut file = std::fs::File::create(&temp_path)?;
-        file.write_all(encoded.as_bytes())?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-
-        #[cfg(not(windows))]
-        std::fs::rename(&temp_path, path)?;
-
-        #[cfg(windows)]
-        {
-            if path.exists() {
-                std::fs::remove_file(path)?;
-            }
-            std::fs::rename(&temp_path, path)?;
-        }
-
-        Ok(())
-    })();
-
-    if write_result.is_err() && temp_path.exists() {
-        let _ = std::fs::remove_file(&temp_path);
-    }
-
-    write_result.map_err(|err| {
-        HostError::Internal(format!(
-            "failed to safely write connectors file '{}': {err}",
-            path.display()
-        ))
-    })
+fn write_connector_configs_file(path: &StdPath, configs: &[ConnectorConfig]) -> HostResult<()> {
+    persist_connector_configs_file(path, stage_connector_configs_file(path, configs)?)
 }
 
 fn replace_connector_update(
@@ -14538,28 +14568,11 @@ async fn connector_inventory_apply_handler(
             })?;
         (preview, next_configs.clone(), current, None)
     } else {
-        write_connector_configs_file(&connectors_file, &next_configs).map_err(map_host_error)?;
-        let apply = match state
+        let apply = state
             .registry
-            .apply_configs_with_lifecycle(next_configs.clone(), &state.lifecycle)
+            .apply_managed_configs(&connectors_file, &previous_configs, &next_configs, &state.lifecycle)
             .await
-        {
-            Ok(report) => report,
-            Err(err) => {
-                let rollback_result =
-                    write_connector_configs_file(&connectors_file, &previous_configs);
-                let rollback_note = match rollback_result {
-                    Ok(()) => "connectors file rolled back".to_string(),
-                    Err(rollback_err) => {
-                        format!("connectors file rollback also failed: {}", rollback_err)
-                    }
-                };
-                return Err(map_host_error(HostError::Internal(format!(
-                    "failed to apply live connector inventory mutation for '{}': {err}; {rollback_note}",
-                    request.connector.id
-                ))));
-            }
-        };
+            .map_err(map_host_error)?;
 
         let current_inventory = state.registry.inventory().await;
         let current = match current_inventory
@@ -14569,8 +14582,13 @@ async fn connector_inventory_apply_handler(
         {
             Some(entry) => entry,
             None => {
-                let rollback_note =
-                    rollback_connector_inventory(&state, &connectors_file, &previous_configs).await;
+                let rollback_note = rollback_connector_inventory(
+                    &state,
+                    &connectors_file,
+                    &next_configs,
+                    &previous_configs,
+                )
+                .await;
                 return Err(map_host_error(HostError::Internal(format!(
                     "connector '{}' was missing from the live registry immediately after apply; {rollback_note}",
                     request.connector.id
@@ -14580,8 +14598,13 @@ async fn connector_inventory_apply_handler(
         let admin_state = match lifecycle_readiness::full(&state.registry, &state.lifecycle).await {
             Ok(report) => report,
             Err(err) => {
-                let rollback_note =
-                    rollback_connector_inventory(&state, &connectors_file, &previous_configs).await;
+                let rollback_note = rollback_connector_inventory(
+                    &state,
+                    &connectors_file,
+                    &next_configs,
+                    &previous_configs,
+                )
+                .await;
                 return Err(map_host_error(HostError::Internal(format!(
                     "failed to reconcile admin state after live connector inventory mutation for '{}': {}; {rollback_note}",
                     request.connector.id,
@@ -14811,29 +14834,24 @@ fn next_inventory_with_config(
 // Reacquiring it here would deadlock the enclosing administrative mutation.
 async fn rollback_connector_inventory(
     state: &AppState,
-    connectors_file: &std::path::Path,
+    connectors_file: &StdPath,
+    applied_configs: &[ConnectorConfig],
     previous_configs: &[ConnectorConfig],
 ) -> String {
-    let file_note = match write_connector_configs_file(connectors_file, previous_configs) {
-        Ok(()) => "connectors file rolled back".to_string(),
-        Err(err) => format!("connectors file rollback also failed: {err}"),
-    };
-    let registry_note = match state
+    if let Err(error) = state
         .registry
-        .apply_configs_with_lifecycle(previous_configs.to_vec(), &state.lifecycle)
+        .apply_managed_configs(connectors_file, applied_configs, previous_configs, &state.lifecycle)
         .await
     {
-        Ok(_) => "live registry rolled back".to_string(),
-        Err(err) => format!("live registry rollback also failed: {err}"),
-    };
-    let lifecycle_note = match lifecycle_readiness::full(&state.registry, &state.lifecycle).await {
-        Ok(_) => "admin state reconciled after rollback".to_string(),
+        return format!("managed inventory and live registry rollback failed: {error}");
+    }
+    match lifecycle_readiness::full(&state.registry, &state.lifecycle).await {
+        Ok(_) => "managed inventory, live registry and admin state rolled back".to_owned(),
         Err(err) => format!(
-            "admin-state rollback reconciliation also failed: {}",
+            "managed inventory and live registry rolled back; admin reconciliation failed: {}",
             map_lifecycle_host_error(err)
         ),
-    };
-    format!("{file_note}; {registry_note}; {lifecycle_note}")
+    }
 }
 
 async fn apply_connector_config_payload(
@@ -14916,21 +14934,10 @@ async fn apply_connector_config_payload_locked(
     };
     let next_configs = next_inventory_with_config(previous_configs.clone(), connector_id, payload)?;
 
-    write_connector_configs_file(&connectors_file, &next_configs)?;
-    let apply = match state
+    let apply = state
         .registry
-        .apply_configs_with_lifecycle(next_configs, &state.lifecycle)
-        .await
-    {
-        Ok(report) => report,
-        Err(err) => {
-            let rollback_note =
-                rollback_connector_inventory(state, &connectors_file, &previous_configs).await;
-            return Err(HostError::Internal(format!(
-                "failed to apply live connector config mutation for '{connector_id}': {err}; {rollback_note}"
-            )));
-        }
-    };
+        .apply_managed_configs(&connectors_file, &previous_configs, &next_configs, &state.lifecycle)
+        .await?;
 
     let current_inventory = state.registry.inventory().await;
     let current_entry = match find_connector_inventory_entry(&current_inventory, connector_id)
@@ -14938,8 +14945,13 @@ async fn apply_connector_config_payload_locked(
     {
         Some(entry) => entry,
         None => {
-            let rollback_note =
-                rollback_connector_inventory(state, &connectors_file, &previous_configs).await;
+            let rollback_note = rollback_connector_inventory(
+                state,
+                &connectors_file,
+                &next_configs,
+                &previous_configs,
+            )
+            .await;
             return Err(HostError::Internal(format!(
                 "connector '{connector_id}' was missing from the live registry immediately after config apply; {rollback_note}"
             )));
@@ -14951,8 +14963,13 @@ async fn apply_connector_config_payload_locked(
     let admin_state = match lifecycle_readiness::full(&state.registry, &state.lifecycle).await {
         Ok(report) => report,
         Err(err) => {
-            let rollback_note =
-                rollback_connector_inventory(state, &connectors_file, &previous_configs).await;
+            let rollback_note = rollback_connector_inventory(
+                state,
+                &connectors_file,
+                &next_configs,
+                &previous_configs,
+            )
+            .await;
             return Err(HostError::Internal(format!(
                 "failed to reconcile admin state after live connector config mutation for '{connector_id}': {}; {rollback_note}",
                 map_lifecycle_host_error(err)
@@ -14971,8 +14988,13 @@ async fn apply_connector_config_payload_locked(
     {
         Ok(revision) => revision,
         Err(err) => {
-            let rollback_note =
-                rollback_connector_inventory(state, &connectors_file, &previous_configs).await;
+            let rollback_note = rollback_connector_inventory(
+                state,
+                &connectors_file,
+                &next_configs,
+                &previous_configs,
+            )
+            .await;
             return Err(HostError::Internal(format!(
                 "failed to persist config revision for '{connector_id}': {}; {rollback_note}",
                 map_lifecycle_host_error(err)
@@ -41080,6 +41102,57 @@ done"#;
             path: vec![fcp_host::ConnectorConfigPathSegment::Field(name.to_owned())],
             value,
         }
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn cancelling_config_apply_before_publication_preserves_boot_and_live_inventory() {
+        let (_directory, state, id) = config_patch_fixture(json!({"timeout": 10})).await;
+        let path = state.connectors_file.as_ref().unwrap();
+        let before = read_connector_configs_file(path).unwrap();
+        let version = state.registry.version();
+
+        // Concurrent readers let admission prepare a dormant replacement but
+        // hold off the publication write lock until the client drops its request.
+        let reader = state.registry.state.read().await;
+        let mut pending = Box::pin(apply_connector_config_payload(
+            &state, &id, json!({"timeout": 20}), None, None, None,
+        ));
+        assert!(futures_util::poll!(pending.as_mut()).is_pending());
+        assert_eq!(read_connector_configs_file(path).unwrap(), before);
+        drop(pending);
+        drop(reader);
+        assert_eq!(state.registry.version(), version);
+        assert_eq!(state.registry.inventory().await, before);
+
+        let applied = apply_connector_config_payload(
+            &state, &id, json!({"timeout": 20}), None, None, None,
+        ).await.unwrap();
+        assert!(applied.changed);
+        let committed = read_connector_configs_file(path).unwrap();
+        assert_eq!(committed[0].config, Some(json!({"timeout": 20})));
+        assert_eq!(state.registry.inventory().await, committed);
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn managed_publication_preserves_concurrent_boot_inventory_edits() {
+        let (_directory, state, _) = config_patch_fixture(json!({"timeout": 10})).await;
+        let path = state.connectors_file.as_ref().unwrap();
+        let before = read_connector_configs_file(path).unwrap();
+        let version = state.registry.version();
+        let mut requested = before.clone();
+        requested[0].config = Some(json!({"timeout": 20}));
+        let mut edited = before.clone();
+        edited[0].config = Some(json!({"timeout": 30}));
+        write_connector_configs_file(path, &edited).unwrap();
+
+        let result = state.registry
+            .apply_managed_configs(path, &before, &requested, &state.lifecycle)
+            .await;
+        assert!(matches!(result, Err(HostError::Unavailable(message))
+            if message.contains("managed inventory changed")));
+        assert_eq!(read_connector_configs_file(path).unwrap(), edited);
+        assert_eq!(state.registry.version(), version);
+        assert_eq!(state.registry.inventory().await, before);
     }
 
     #[fcp_async_core::runtime::test]
