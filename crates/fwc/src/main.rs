@@ -36837,7 +36837,7 @@ fn task_dispatch(args: &TaskArgs, explicit_host: Option<&str>) -> Result<Dispatc
         TaskCommand::Ask(args) => task_ask_dispatch(args),
         TaskCommand::Advance(args) => task_advance_dispatch(args, explicit_host),
         TaskCommand::Bind(args) => task_bind_dispatch(args),
-        TaskCommand::Approve(args) => task_approve_dispatch(args),
+        TaskCommand::Approve(args) => task_approve_dispatch(args, explicit_host),
         TaskCommand::Run(args) => task_run_dispatch(args, explicit_host),
         TaskCommand::Resume(args) => task_resume_dispatch(args, explicit_host),
         TaskCommand::Reconcile(args) => task_reconcile_cmd::dispatch(args, explicit_host),
@@ -37210,9 +37210,13 @@ fn task_bind_dispatch(args: &TaskBindArgs) -> Result<DispatchOutcome> {
     })
 }
 
-fn task_approve_dispatch(args: &TaskIdArgs) -> Result<DispatchOutcome> {
+fn task_approve_dispatch(args: &TaskIdArgs, explicit_host: Option<&str>) -> Result<DispatchOutcome> {
     let store = workflow::TaskStore::discover()?;
-    let Some(task) = store.approve(&args.task_id)? else {
+    let approved = match explicit_host {
+        Some(host) => store.lock_task(&args.task_id)?.approve_at_host(host)?,
+        None => store.approve(&args.task_id)?,
+    };
+    let Some(task) = approved else {
         return Ok(missing_task_dispatch(&args.task_id));
     };
 
@@ -37398,10 +37402,18 @@ fn begin_and_materialize_task(
 )> {
     let bindings = workflow::effective_bindings(task);
     let prepared = prepare_compiled_input(&task.compiled, Some(&bindings), explicit_host, true);
-    if approve && task.approval.workflow {
+    if task.approval.workflow {
         let input = prepared.as_ref().map_err(|error| {
             workflow::TaskAccessError::ApprovalInput(error.message.clone())
         })?;
+        if let Some(selected) = &task.approval.destination
+            && input.destination.as_ref() != Some(selected)
+        {
+            return Err(workflow::TaskAccessError::ApprovalInput(
+                "The selected host or zone differs from the saved task approval.".to_owned(),
+            )
+            .into());
+        }
         let digest =
             workflow::approval_plan_digest(&task.compiled, &bindings, input.payload.as_deref())?;
         if task.approval.plan_digest.as_deref() != Some(digest.as_str()) {
@@ -37993,6 +38005,7 @@ fn compiled_workflow_input_error(command: &str, error: InvokeInputError) -> Disp
 
 struct PreparedCompiledInput {
     payload: Option<String>,
+    destination: Option<workflow::TaskDestination>,
     task_binding: Option<workflow::TaskResumeBinding>,
 }
 
@@ -38003,13 +38016,19 @@ fn prepare_compiled_input(
     saved_task: bool,
 ) -> std::result::Result<PreparedCompiledInput, InvokeInputError> {
     let payload = load_compiled_workflow_payload(bindings)?;
-    let task_binding = if saved_task {
-        compiled_task_resume_binding(compiled, bindings, explicit_host, payload.as_deref())
+    let destination = if saved_task {
+        workflow::resolve_task_destination(compiled, explicit_host)
+            .ok()
+            .flatten()
     } else {
         None
     };
+    let task_binding = destination.as_ref().and_then(|destination| {
+        compiled_task_resume_binding(compiled, bindings, destination, payload.as_deref())
+    });
     Ok(PreparedCompiledInput {
         payload,
+        destination,
         task_binding,
     })
 }
@@ -38021,28 +38040,26 @@ fn prepare_compiled_input(
 fn compiled_task_resume_binding(
     compiled: &intent::CompiledIntent,
     bindings: Option<&BTreeMap<String, String>>,
-    explicit_host: Option<&str>,
+    destination: &workflow::TaskDestination,
     payload: Option<&str>,
 ) -> Option<workflow::TaskResumeBinding> {
-    let host = resolve_host_config(explicit_host).ok()??;
-    let endpoint = normalize_host_endpoint(&host.endpoint).ok()?;
-    let default_zone = resolved_zone(compiled.zone.as_deref(), &host);
+    let endpoint = destination.host.as_str();
     if compiled.steps.is_empty() {
         return None;
     }
     for step in &compiled.steps {
         let (mut argv, _) = resolve_step_argv(step, bindings);
-        let mut parsed = parse_compiled_step_cli(&mut argv, Some(&endpoint)).ok()?;
+        let mut parsed = parse_compiled_step_cli(&mut argv, Some(endpoint)).ok()?;
         if parsed
             .host
             .as_deref()
             .and_then(|host| normalize_host_endpoint(host).ok())
             .as_deref()
-            != Some(endpoint.as_str())
+            != Some(endpoint)
         {
             return None;
         }
-        inherit_compiled_operation_payload(&mut parsed, compiled, Some(&endpoint), payload).ok()?;
+        inherit_compiled_operation_payload(&mut parsed, compiled, Some(endpoint), payload).ok()?;
         match &parsed.command {
             Commands::Invoke(request) | Commands::Simulate(SimulateArgs { request, .. }) => {
                 if request.stdin || request.file.is_some() || request.auth.is_present() {
@@ -38052,7 +38069,7 @@ fn compiled_task_resume_binding(
                     &request.connector,
                     parsed.host.as_deref(),
                     compiled,
-                    Some(&endpoint),
+                    Some(endpoint),
                     true,
                 )
                 .ok()?;
@@ -38073,8 +38090,8 @@ fn compiled_task_resume_binding(
             "bindings": bindings,
             "payload": payload,
         }),
-        endpoint,
-        default_zone,
+        destination.host.clone(),
+        destination.default_zone.clone(),
     )
     .ok()
 }
@@ -38131,9 +38148,9 @@ fn materialize_prepared_compiled_steps(
     // Freeze context-derived host/zone for this execution, as well as its input.
     // A later context-file edit cannot redirect an unstarted task primitive.
     let explicit_host = prepared
-        .task_binding
+        .destination
         .as_ref()
-        .map(|binding| binding.host.as_str())
+        .map(|destination| destination.host.as_str())
         .or(explicit_host);
 
     for (index, step) in compiled.steps.iter().enumerate() {
@@ -38196,13 +38213,13 @@ fn materialize_prepared_compiled_steps(
         let mut primitive_dispatched = false;
         let mut primitive = match parsed {
             Ok(mut parsed) => {
-                if let Some(binding) = &prepared.task_binding {
+                if let Some(destination) = &prepared.destination {
                     match &mut parsed.command {
                         Commands::Invoke(request)
                         | Commands::Simulate(SimulateArgs { request, .. })
                             if request.zone.is_none() =>
                         {
-                            request.zone = Some(binding.default_zone.clone());
+                            request.zone = Some(destination.default_zone.clone());
                         }
                         _ => {}
                     }
@@ -47711,6 +47728,56 @@ deny_ptrace = true
         assert!(requests.lock().unwrap().is_empty());
     }
 
+    #[test]
+    fn lifecycle_task_approval_pins_the_host_without_requiring_a_resumable_plan() {
+        let temp = TempDir::new().unwrap();
+        let store = super::workflow::TaskStore::at_path(temp.path().join("task-state"));
+        let task = store
+            .create(super::workflow::WorkflowRequest {
+                intent: "restart the github connector".to_owned(),
+                connector_override: Some("github".to_owned()),
+                zone_override: Some("z:work".to_owned()),
+            })
+            .unwrap();
+        let lease = store.lock_task(&task.id).unwrap();
+        let approved = lease
+            .approve_at_host("http://127.0.0.1:1/")
+            .unwrap()
+            .unwrap();
+        assert!(approved.has_side_effects());
+        let bindings = super::workflow::effective_bindings(&approved);
+        let original = super::prepare_compiled_input(
+            &approved.compiled,
+            Some(&bindings),
+            Some("tcp://127.0.0.1:1"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(approved.approval.destination, original.destination);
+        assert!(original.destination.is_some());
+        assert!(original.task_binding.is_none());
+
+        let (other, server, requests, stop) =
+            spawn_mock_host_sequence_with_observer(Vec::new(), |_, _| {});
+        let error = super::begin_and_materialize_task(
+            &lease,
+            &approved,
+            "run",
+            true,
+            Some(&other),
+            &LiveAuthArgs::default(),
+        )
+        .expect_err("a different host must require approval");
+        assert!(matches!(
+            error.downcast_ref::<super::workflow::TaskAccessError>(),
+            Some(super::workflow::TaskAccessError::ApprovalInput(_))
+        ));
+        assert!(lease.load().unwrap().unwrap().execution_fence.is_none());
+        stop.send(()).unwrap();
+        server.join().unwrap();
+        assert!(requests.lock().unwrap().is_empty());
+    }
+
     fn task_journal_fixture_path(store: &super::workflow::TaskStore, task_id: &str) -> PathBuf {
         store
             .root_dir()
@@ -48095,9 +48162,8 @@ deny_ptrace = true
             vec!["fwc", "list", "--host", "http://127.0.0.1:2"],
         ] {
             let compiled = compiled_workflow_test_plan(&[&argv]);
-            assert!(
-                super::compiled_task_resume_binding(&compiled, None, Some(host), None).is_none()
-            );
+            let prepared = super::prepare_compiled_input(&compiled, None, Some(host), true).unwrap();
+            assert!(prepared.task_binding.is_none());
         }
     }
 
