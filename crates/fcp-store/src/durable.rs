@@ -9,8 +9,8 @@
 //! - writers enforce the recovery size limits before appending a record or
 //!   publishing a checkpoint, preserving the previous recovery chain on refusal;
 //! - writable startup replays only checksum-valid WAL records and truncates an
-//!   incomplete final append; authenticated malformed complete records fail
-//!   closed without discarding their contents or any later records;
+//!   incomplete final append; malformed complete records fail closed without
+//!   discarding their contents or any later records, including in unkeyed stores;
 //! - recovery applies one WAL record at a time, so historical overwritten or
 //!   deleted data does not accumulate in memory alongside the recovered state;
 //! - observational opens never create, repair, or checkpoint files, and writable
@@ -81,8 +81,8 @@ enum DurableAccess {
 /// memory: a torn write or adversarial single-line WAL cannot exhaust
 /// memory by withholding the trailing newline.
 ///
-/// Records exceeding this cap fail closed when a MAC key is configured.
-/// Legacy unkeyed stores treat them as torn tails and truncate them.
+/// Records exceeding this cap fail closed. The bounded reader cannot establish
+/// that unseen bytes contain only an interrupted final append.
 /// The writer enforces the same cap before opening the WAL for append.
 const MAX_WAL_RECORD_BYTES: usize = 512 * 1024 * 1024;
 
@@ -1865,8 +1865,8 @@ fn load_durable_symbol_state(
 /// Reads bytes from `reader` into `buf` until `delim` is encountered
 /// OR `max_bytes` would be exceeded. Returns `(bytes_read, hit_cap)`:
 /// - `(n, false)` — record terminated naturally with `delim` (or EOF
-///   before `delim` for `n > 0` — caller still treats as torn via the
-///   parse step, since the envelope will not deserialize)
+///   before `delim` for `n > 0` — caller treats the missing delimiter as
+///   an incomplete final append, even when the payload parses as valid JSON)
 /// - `(n, true)` — `max_bytes` was reached without seeing `delim`;
 ///   caller must stop scanning and apply its oversized-record policy
 /// - `(0, false)` — clean EOF, no more records
@@ -2091,12 +2091,25 @@ where
     }
 }
 
+/// Complete invalid records are corruption, not evidence of an interrupted
+/// append. Preserve them for recovery rather than erase later acknowledged
+/// writes. Authenticated stores retain the stronger typed tampering diagnosis.
+fn invalid_wal_record(path: &Path, authenticated: bool, reason: String) -> DurableIoError {
+    if authenticated {
+        DurableIoError::Tampered {
+            path: path.display().to_string(),
+            reason,
+        }
+    } else {
+        DurableIoError::Other(format!("corrupt wal {}: {reason}", path.display()))
+    }
+}
+
 /// Authenticate and apply records in order without retaining the whole WAL.
 /// The callback must only change unpublished recovery state: a later invalid
 /// record makes the entire open fail. Repair happens only after all complete
 /// records have passed both envelope and semantic validation.
-#[allow(clippy::too_many_lines)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn replay_wal_records<T, E>(
     path: &Path,
     min_seq: u64,
@@ -2147,49 +2160,50 @@ where
         }
         if hit_cap {
             // A bounded reader cannot establish that the remaining bytes are
-            // an incomplete final append. In authenticated mode, truncation
-            // here would let an oversized replacement erase acknowledged
-            // records without ever reaching MAC verification.
-            if mac_key.is_some() {
-                return Err(DurableIoError::Tampered {
-                    path: path.display().to_string(),
-                    reason: format!(
-                        "authenticated wal record at byte {valid_prefix_len} exceeds {max_record_bytes} bytes"
-                    ),
-                }.into());
-            }
-            truncated = true;
-            break;
+            // an incomplete final append. Truncation here could erase later
+            // acknowledged records, with or without a configured MAC key.
+            let authentication = if mac_key.is_some() {
+                "authenticated "
+            } else {
+                ""
+            };
+            return Err(invalid_wal_record(
+                path,
+                mac_key.is_some(),
+                format!(
+                    "{authentication}wal record at byte {valid_prefix_len} exceeds {max_record_bytes} bytes"
+                ),
+            )
+            .into());
         }
         if raw.last() != Some(&b'\n') {
             // Only an unterminated EOF suffix is a recoverable interrupted
-            // append in authenticated mode. Complete invalid records must
-            // remain on disk for diagnosis instead of silently rolling back
+            // append. Complete invalid records must remain on disk for
+            // diagnosis instead of silently rolling back
             // every acknowledged operation that follows them.
             truncated = true;
             break;
         }
 
         let Ok(envelope) = serde_json::from_slice::<WalEnvelope<T>>(&raw) else {
-            if mac_key.is_some() {
-                return Err(DurableIoError::Tampered {
-                    path: path.display().to_string(),
-                    reason: format!(
-                        "malformed authenticated wal record at byte {valid_prefix_len}"
-                    ),
-                }
-                .into());
-            }
-            truncated = true;
-            break;
+            let authentication = if mac_key.is_some() {
+                "authenticated "
+            } else {
+                ""
+            };
+            return Err(invalid_wal_record(
+                path,
+                mac_key.is_some(),
+                format!("malformed {authentication}wal record at byte {valid_prefix_len}"),
+            )
+            .into());
         };
 
         // Version-aware authentication. Mismatches (V1 with mac_key
         // set + legacy not allowed; V2 without mac_key; bad MAC; bad
-        // checksum) are tampering signals — surface them as a typed
-        // error rather than silently truncating. Truncating tampered
-        // tails would let an attacker DoS later writes by cutting the
-        // WAL after their own forged record.
+        // checksum) fail closed rather than silently truncating. A complete
+        // corrupt record cannot be distinguished from damage to acknowledged
+        // history. Authenticated failures retain their typed tampering signal.
         let auth_result: Result<(), DurableIoError> = match envelope.version {
             v if v == WAL_VERSION_V2 => match mac_key {
                 Some(key) => {
@@ -2232,59 +2246,35 @@ where
                     if expected == envelope.checksum {
                         Ok(())
                     } else {
-                        // V1 mismatch is treated as a torn-tail signal
-                        // (legacy behaviour) only when no mac_key is set
-                        // — otherwise it is a tampering signal.
-                        if mac_key.is_some() {
-                            Err(DurableIoError::Tampered {
-                                path: path.display().to_string(),
-                                reason: format!("wal V1 checksum mismatch at seq {}", envelope.seq),
-                            })
-                        } else {
-                            // Fall through to torn-tail truncation below.
-                            truncated = true;
-                            break;
-                        }
+                        Err(invalid_wal_record(
+                            path,
+                            mac_key.is_some(),
+                            format!("wal V1 checksum mismatch at seq {}", envelope.seq),
+                        ))
                     }
                 }
             }
-            _ => {
-                // Unknown version: torn or adversarial. Treat as
-                // torn-tail under the legacy-unauth rules; under V2
-                // surface as tampering.
-                if mac_key.is_some() {
-                    Err(DurableIoError::Tampered {
-                        path: path.display().to_string(),
-                        reason: format!(
-                            "wal unknown envelope version {} at seq {}",
-                            envelope.version, envelope.seq
-                        ),
-                    })
-                } else {
-                    truncated = true;
-                    break;
-                }
-            }
+            _ => Err(invalid_wal_record(
+                path,
+                mac_key.is_some(),
+                format!(
+                    "wal unknown envelope version {} at seq {}",
+                    envelope.version, envelope.seq
+                ),
+            )),
         };
         auth_result?;
 
         if envelope.seq <= last_seq_in_file {
-            // Out-of-order seq with valid MAC: treat as tampering when
-            // V2/keyed; treat as torn-tail when V1/unkeyed. An attacker
-            // replaying an old keyed record at a lower seq fails this
-            // check.
-            if mac_key.is_some() {
-                return Err(DurableIoError::Tampered {
-                    path: path.display().to_string(),
-                    reason: format!(
-                        "wal seq regression: {} <= last seen {}",
-                        envelope.seq, last_seq_in_file
-                    ),
-                }
-                .into());
-            }
-            truncated = true;
-            break;
+            return Err(invalid_wal_record(
+                path,
+                mac_key.is_some(),
+                format!(
+                    "wal seq regression: {} <= last seen {}",
+                    envelope.seq, last_seq_in_file
+                ),
+            )
+            .into());
         }
 
         last_seq_in_file = envelope.seq;
@@ -2997,7 +2987,8 @@ mod tests {
     fn writer_excluded_observers_hold_the_lock_until_the_last_view_drops() {
         let directory = TempDir::new().unwrap();
         let config = DurableObjectStoreConfig::new(directory.path());
-        let observe = || DurableObjectStore::open_read_only_writer_excluded_bounded(config.clone(), 1024);
+        let observe =
+            || DurableObjectStore::open_read_only_writer_excluded_bounded(config.clone(), 1024);
         assert!(observe().is_err());
         assert!(stored_file_bytes(directory.path()).is_empty());
 
@@ -5114,10 +5105,11 @@ mod tests {
                     |meta| meta.oti.alignment = 4,
                 ];
                 for (index, corrupt) in corruptions.into_iter().enumerate() {
-                    let mut config = DurableSymbolStoreConfig::new(directory.path().join(format!(
-                        "{}-{checkpointed}-{index}",
-                        mac_key.is_some()
-                    )));
+                    let mut config = DurableSymbolStoreConfig::new(
+                        directory
+                            .path()
+                            .join(format!("{}-{checkpointed}-{index}", mac_key.is_some())),
+                    );
                     config.mac_key = mac_key;
                     config.checkpoint_after_ops = 0;
                     // Create the normal writer lock before capturing unchanged
@@ -5748,37 +5740,49 @@ mod tests {
     #[fcp_async_core::runtime::test]
     async fn durable_symbol_store_truncates_torn_wal_tail() {
         let temp_dir = TempDir::new().expect("temp dir");
-        let mut config = DurableSymbolStoreConfig::new(temp_dir.path().join("symbols"));
-        config.checkpoint_after_ops = 0;
+        for mac_key in [None, Some(TEST_MAC_KEY)] {
+            let mut config = DurableSymbolStoreConfig::new(
+                temp_dir
+                    .path()
+                    .join(format!("symbols-{}", mac_key.is_some())),
+            );
+            config.checkpoint_after_ops = 0;
+            config.mac_key = mac_key;
 
-        let store = DurableSymbolStore::open(config.clone()).expect("open symbol store");
-        store
-            .put_object_meta(test_symbol_meta(8))
-            .await
-            .expect("put meta");
-        store
-            .put_symbol(test_symbol(8, 0, 4))
-            .await
-            .expect("put symbol");
-        drop(store);
+            let store = DurableSymbolStore::open(config.clone()).expect("open symbol store");
+            store
+                .put_object_meta(test_symbol_meta(8))
+                .await
+                .expect("put meta");
+            store
+                .put_symbol(test_symbol(8, 0, 4))
+                .await
+                .expect("put symbol");
+            drop(store);
 
-        let wal_path = config.root_dir.join("symbols.wal.jsonl");
-        let valid_len = fs::metadata(&wal_path).expect("wal metadata").len();
-        let mut wal = OpenOptions::new()
-            .append(true)
-            .open(&wal_path)
-            .expect("open wal");
-        wal.write_all(br#"{"version":1,"seq":999"#)
-            .expect("append torn tail");
-        wal.sync_all().expect("sync torn tail");
-        drop(wal);
+            let wal_path = config.root_dir.join("symbols.wal.jsonl");
+            let committed = fs::read(&wal_path).unwrap();
+            let mut wal = OpenOptions::new()
+                .append(true)
+                .open(&wal_path)
+                .expect("open wal");
+            wal.write_all(br#"{"version":1,"seq":999"#)
+                .expect("append torn tail");
+            wal.sync_all().expect("sync torn tail");
+            drop(wal);
 
-        let reopened = DurableSymbolStore::open(config).expect("reopen symbol store");
-        assert_eq!(reopened.symbol_count(&test_object_id(8)).await, 1);
-        let truncated_len = fs::metadata(&wal_path)
-            .expect("wal metadata after reopen")
-            .len();
-        assert_eq!(truncated_len, valid_len, "corrupt tail should be truncated");
+            let before = fs::read(&wal_path).unwrap();
+            assert!(DurableSymbolStore::open_read_only(config.clone()).is_err());
+            assert_eq!(fs::read(&wal_path).unwrap(), before);
+
+            let reopened = DurableSymbolStore::open(config.clone()).expect("reopen symbol store");
+            assert_eq!(reopened.symbol_count(&test_object_id(8)).await, 1);
+            assert_eq!(fs::read(&wal_path).unwrap(), committed);
+            reopened.put_symbol(test_symbol(8, 1, 5)).await.unwrap();
+            drop(reopened);
+            let recovered = DurableSymbolStore::open(config).unwrap();
+            assert_eq!(recovered.symbol_count(&test_object_id(8)).await, 2);
+        }
     }
 
     // ─────────────────────────────────────────────────────────────────
@@ -5823,135 +5827,224 @@ mod tests {
         config
     }
 
-    fn malformed_wal_record_bytes(
+    #[derive(Clone, Copy, Debug)]
+    enum CompleteWalCorruption {
+        MalformedJson,
+        MissingOperation,
+        ChecksumMismatch,
+        UnknownVersion,
+        SequenceRegression,
+    }
+
+    impl CompleteWalCorruption {
+        const ALL: [Self; 5] = [
+            Self::MalformedJson,
+            Self::MissingOperation,
+            Self::ChecksumMismatch,
+            Self::UnknownVersion,
+            Self::SequenceRegression,
+        ];
+
+        const fn reason_fragment(self) -> &'static str {
+            match self {
+                Self::MalformedJson | Self::MissingOperation => "malformed",
+                Self::ChecksumMismatch => "mismatch",
+                Self::UnknownVersion => "unknown envelope version",
+                Self::SequenceRegression => "seq regression",
+            }
+        }
+    }
+
+    fn corrupt_complete_wal_record<T: Serialize + DeserializeOwned>(
         original: &[u8],
         record_index: usize,
-        malformed_json: bool,
+        corruption: CompleteWalCorruption,
+        mac_key: Option<&[u8; 32]>,
     ) -> Vec<u8> {
         let mut records: Vec<_> = original
             .split_inclusive(|byte| *byte == b'\n')
             .map(<[u8]>::to_vec)
             .collect();
-        if malformed_json {
-            records[record_index][0] = b'!';
-        } else {
-            // Valid JSON with an invalid envelope must fail just as safely as
-            // invalid JSON. Neither may bypass authentication by failing to
-            // deserialize before the MAC check.
-            let mut envelope: serde_json::Value =
-                serde_json::from_slice(&records[record_index]).unwrap();
-            envelope.as_object_mut().unwrap().remove("op");
-            records[record_index] = serde_json::to_vec(&envelope).unwrap();
-            records[record_index].push(b'\n');
+        match corruption {
+            CompleteWalCorruption::MalformedJson => records[record_index][0] = b'!',
+            CompleteWalCorruption::MissingOperation => {
+                // A complete invalid envelope must remain on disk even if it
+                // cannot be deserialized far enough to check its checksum.
+                let mut envelope: serde_json::Value =
+                    serde_json::from_slice(&records[record_index]).unwrap();
+                envelope.as_object_mut().unwrap().remove("op");
+                records[record_index] = serde_json::to_vec(&envelope).unwrap();
+                records[record_index].push(b'\n');
+            }
+            CompleteWalCorruption::ChecksumMismatch
+            | CompleteWalCorruption::UnknownVersion
+            | CompleteWalCorruption::SequenceRegression => {
+                let mut envelope: WalEnvelope<T> =
+                    serde_json::from_slice(&records[record_index]).unwrap();
+                match corruption {
+                    CompleteWalCorruption::ChecksumMismatch => envelope.checksum[0] ^= 1,
+                    CompleteWalCorruption::UnknownVersion => envelope.version = 99,
+                    CompleteWalCorruption::SequenceRegression => {
+                        envelope.seq -= 1;
+                        // Authenticate the changed sequence so this case must
+                        // reach the ordering check, not fail the checksum first.
+                        envelope.checksum = hash_json_bounded(
+                            mac_key,
+                            &(envelope.version, envelope.seq, &envelope.op),
+                            u64::MAX,
+                        )
+                        .unwrap();
+                    }
+                    _ => unreachable!("JSON corruption cases were handled separately"),
+                }
+                records[record_index] = serde_json::to_vec(&envelope).unwrap();
+                records[record_index].push(b'\n');
+            }
         }
         records.concat()
     }
 
     #[tokio::test]
-    async fn authenticated_object_wal_rejects_malformed_complete_records_without_truncation() {
+    async fn object_wal_rejects_corrupt_complete_records_without_truncation() {
         let temp_dir = TempDir::new().unwrap();
-        let config = dgbtx_object_config(temp_dir.path(), Some(TEST_MAC_KEY), false);
-        let store = DurableObjectStore::open(config.clone()).unwrap();
-        for seed in 1..=3 {
-            store.put(test_object(seed)).await.unwrap();
-        }
-        let wal_path = store.wal_path.clone();
-        drop(store);
-        let original = fs::read(&wal_path).unwrap();
+        for mac_key in [None, Some(TEST_MAC_KEY)] {
+            let root = temp_dir
+                .path()
+                .join(format!("objects-{}", mac_key.is_some()));
+            let config = dgbtx_object_config(&root, mac_key, false);
+            let store = DurableObjectStore::open(config.clone()).unwrap();
+            for seed in 1..=3 {
+                store.put(test_object(seed)).await.unwrap();
+            }
+            let wal_path = store.wal_path.clone();
+            drop(store);
+            let original = fs::read(&wal_path).unwrap();
 
-        for record_index in 0..3 {
-            for malformed_json in [false, true] {
-                let corrupt = malformed_wal_record_bytes(&original, record_index, malformed_json);
-                fs::write(&wal_path, &corrupt).unwrap();
-                let before = stored_file_bytes(&config.root_dir);
-                for allow_legacy_unauth in [false, true] {
-                    let mut recovery_config = config.clone();
-                    recovery_config.allow_legacy_unauth = allow_legacy_unauth;
-                    for access in [DurableAccess::ReadOnly, DurableAccess::ReadWrite] {
-                        let result = if access == DurableAccess::ReadOnly {
-                            DurableObjectStore::open_read_only(recovery_config.clone())
-                        } else {
-                            DurableObjectStore::open(recovery_config.clone())
-                        };
-                        assert!(matches!(
-                            result,
-                            Err(ObjectStoreError::TamperedAuditEnvelope { reason, .. })
-                                if reason.contains("malformed authenticated wal record")
-                        ));
-                        assert_eq!(stored_file_bytes(&config.root_dir), before);
+            // Damage both interior records and the final complete record.
+            // Neither one is evidence of an interrupted append.
+            for record_index in 0..3 {
+                for corruption in CompleteWalCorruption::ALL {
+                    let corrupt = corrupt_complete_wal_record::<ObjectWalOp>(
+                        &original,
+                        record_index,
+                        corruption,
+                        mac_key.as_ref(),
+                    );
+                    fs::write(&wal_path, &corrupt).unwrap();
+                    let before = stored_file_bytes(&config.root_dir);
+                    for allow_legacy_unauth in [false, true] {
+                        let mut recovery_config = config.clone();
+                        recovery_config.allow_legacy_unauth = allow_legacy_unauth;
+                        for access in [DurableAccess::ReadOnly, DurableAccess::ReadWrite] {
+                            let result = if access == DurableAccess::ReadOnly {
+                                DurableObjectStore::open_read_only(recovery_config.clone())
+                            } else {
+                                DurableObjectStore::open(recovery_config.clone())
+                            };
+                            let error = result.err().expect("complete corruption must fail closed");
+                            match error {
+                                ObjectStoreError::TamperedAuditEnvelope { reason, .. }
+                                    if mac_key.is_some() =>
+                                {
+                                    assert!(reason.contains(corruption.reason_fragment()));
+                                }
+                                ObjectStoreError::Io(reason) if mac_key.is_none() => {
+                                    assert!(reason.contains(corruption.reason_fragment()));
+                                }
+                                other => panic!("unexpected {corruption:?} error: {other}"),
+                            }
+                            assert_eq!(stored_file_bytes(&config.root_dir), before);
+                        }
                     }
                 }
             }
-        }
 
-        // Once the damaged fixture is restored, every acknowledged operation
-        // remains recoverable, including those after the malformed record.
-        fs::write(&wal_path, &original).unwrap();
-        let recovered = DurableObjectStore::open(config).unwrap();
-        for seed in 1..=3 {
-            assert_eq!(
-                recovered.get(&test_object_id(seed)).await.unwrap().body,
-                test_object(seed).body
-            );
+            // Restoring the damaged fixture recovers every acknowledged
+            // operation, including records after the corruption.
+            fs::write(&wal_path, &original).unwrap();
+            let recovered = DurableObjectStore::open(config).unwrap();
+            for seed in 1..=3 {
+                assert_eq!(
+                    recovered.get(&test_object_id(seed)).await.unwrap().body,
+                    test_object(seed).body
+                );
+            }
+            assert_eq!(fs::read(&wal_path).unwrap(), original);
         }
-        assert_eq!(fs::read(&wal_path).unwrap(), original);
     }
 
     #[tokio::test]
-    async fn authenticated_symbol_wal_rejects_malformed_complete_records_without_truncation() {
+    async fn symbol_wal_rejects_corrupt_complete_records_without_truncation() {
         let temp_dir = TempDir::new().unwrap();
-        let config = dgbtx_symbol_config(temp_dir.path(), Some(TEST_MAC_KEY), false);
-        let store = DurableSymbolStore::open(config.clone()).unwrap();
-        store.put_object_meta(test_symbol_meta(1)).await.unwrap();
-        store.put_symbol(test_symbol(1, 0, 7)).await.unwrap();
-        store.put_symbol(test_symbol(1, 1, 8)).await.unwrap();
-        let wal_path = store.wal_path.clone();
-        drop(store);
-        let original = fs::read(&wal_path).unwrap();
+        for mac_key in [None, Some(TEST_MAC_KEY)] {
+            let root = temp_dir
+                .path()
+                .join(format!("symbols-{}", mac_key.is_some()));
+            let config = dgbtx_symbol_config(&root, mac_key, false);
+            let store = DurableSymbolStore::open(config.clone()).unwrap();
+            store.put_object_meta(test_symbol_meta(1)).await.unwrap();
+            store.put_symbol(test_symbol(1, 0, 7)).await.unwrap();
+            store.put_symbol(test_symbol(1, 1, 8)).await.unwrap();
+            let wal_path = store.wal_path.clone();
+            drop(store);
+            let original = fs::read(&wal_path).unwrap();
 
-        for record_index in 0..3 {
-            for malformed_json in [false, true] {
-                let corrupt = malformed_wal_record_bytes(&original, record_index, malformed_json);
-                fs::write(&wal_path, &corrupt).unwrap();
-                let before = stored_file_bytes(&config.root_dir);
-                for allow_legacy_unauth in [false, true] {
-                    let mut recovery_config = config.clone();
-                    recovery_config.allow_legacy_unauth = allow_legacy_unauth;
-                    for access in [DurableAccess::ReadOnly, DurableAccess::ReadWrite] {
-                        let result = if access == DurableAccess::ReadOnly {
-                            DurableSymbolStore::open_read_only(recovery_config.clone())
-                        } else {
-                            DurableSymbolStore::open(recovery_config.clone())
-                        };
-                        assert!(matches!(
-                            result,
-                            Err(SymbolStoreError::TamperedAuditEnvelope { reason, .. })
-                                if reason.contains("malformed authenticated wal record")
-                        ));
-                        assert_eq!(stored_file_bytes(&config.root_dir), before);
+            for record_index in 0..3 {
+                for corruption in CompleteWalCorruption::ALL {
+                    let corrupt = corrupt_complete_wal_record::<SymbolWalOp>(
+                        &original,
+                        record_index,
+                        corruption,
+                        mac_key.as_ref(),
+                    );
+                    fs::write(&wal_path, &corrupt).unwrap();
+                    let before = stored_file_bytes(&config.root_dir);
+                    for allow_legacy_unauth in [false, true] {
+                        let mut recovery_config = config.clone();
+                        recovery_config.allow_legacy_unauth = allow_legacy_unauth;
+                        for access in [DurableAccess::ReadOnly, DurableAccess::ReadWrite] {
+                            let result = if access == DurableAccess::ReadOnly {
+                                DurableSymbolStore::open_read_only(recovery_config.clone())
+                            } else {
+                                DurableSymbolStore::open(recovery_config.clone())
+                            };
+                            let error = result.err().expect("complete corruption must fail closed");
+                            match error {
+                                SymbolStoreError::TamperedAuditEnvelope { reason, .. }
+                                    if mac_key.is_some() =>
+                                {
+                                    assert!(reason.contains(corruption.reason_fragment()));
+                                }
+                                SymbolStoreError::Io(reason) if mac_key.is_none() => {
+                                    assert!(reason.contains(corruption.reason_fragment()));
+                                }
+                                other => panic!("unexpected {corruption:?} error: {other}"),
+                            }
+                            assert_eq!(stored_file_bytes(&config.root_dir), before);
+                        }
                     }
                 }
             }
-        }
 
-        fs::write(&wal_path, &original).unwrap();
-        let recovered = DurableSymbolStore::open(config).unwrap();
-        assert_eq!(recovered.symbol_count(&test_object_id(1)).await, 2);
-        for (esi, source_node) in [(0, 7), (1, 8)] {
-            assert_eq!(
-                recovered
-                    .get_symbol(&test_object_id(1), esi)
-                    .await
-                    .unwrap()
-                    .data,
-                test_symbol(1, esi, source_node).data
-            );
+            fs::write(&wal_path, &original).unwrap();
+            let recovered = DurableSymbolStore::open(config).unwrap();
+            assert_eq!(recovered.symbol_count(&test_object_id(1)).await, 2);
+            for (esi, source_node) in [(0, 7), (1, 8)] {
+                assert_eq!(
+                    recovered
+                        .get_symbol(&test_object_id(1), esi)
+                        .await
+                        .unwrap()
+                        .data,
+                    test_symbol(1, esi, source_node).data
+                );
+            }
+            assert_eq!(fs::read(&wal_path).unwrap(), original);
         }
-        assert_eq!(fs::read(&wal_path).unwrap(), original);
     }
 
     #[test]
-    fn authenticated_wal_rejects_oversized_records_without_truncation() {
+    fn wal_rejects_oversized_records_without_truncation() {
         let temp_dir = TempDir::new().unwrap();
         for mac_key in [None, Some(TEST_MAC_KEY)] {
             for access in [DurableAccess::ReadOnly, DurableAccess::ReadWrite] {
@@ -5998,15 +6091,14 @@ mod tests {
                         Err(DurableIoError::Tampered { reason, .. })
                             if reason.contains("exceeds")
                     ));
-                    assert_eq!(fs::read(&wal_path).unwrap(), oversized);
-                } else if access == DurableAccess::ReadOnly {
-                    assert!(matches!(result, Err(DurableIoError::Other(_))));
-                    assert_eq!(fs::read(&wal_path).unwrap(), oversized);
                 } else {
-                    result.unwrap();
-                    assert_eq!(replayed, 1);
-                    assert_eq!(fs::read(&wal_path).unwrap(), original);
+                    assert!(matches!(
+                        result,
+                        Err(DurableIoError::Other(reason)) if reason.contains("exceeds")
+                    ));
                 }
+                assert_eq!(replayed, 1);
+                assert_eq!(fs::read(&wal_path).unwrap(), oversized);
             }
         }
     }
