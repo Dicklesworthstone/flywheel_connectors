@@ -52,14 +52,22 @@ const LIST_REMINDERS_SCRIPT: &str = r#"
 on run argv
   set requestedList to ""
   if (count of argv) ≥ 1 then set requestedList to item 1 of argv
+  set requestedId to ""
+  if (count of argv) ≥ 2 then set requestedId to item 2 of argv
   set outputLines to {}
   tell application "Reminders"
-    repeat with theList in lists
-      if requestedList is "" or (name of theList as text) is requestedList then
+    if requestedId is not "" then
+      set selectedList to list id requestedId
+      set sourceLists to {selectedList}
+    else
+      set sourceLists to lists
+    end if
+    repeat with theList in sourceLists
+      if requestedId is not "" or requestedList is "" or (name of theList as text) is requestedList then
         repeat with theReminder in reminders of theList
           set dueText to ""
           if due date of theReminder is not missing value then set dueText to (due date of theReminder as text)
-          set end of outputLines to {(id of theReminder as text), (name of theReminder as text), (name of theList as text), ((completed of theReminder) as text), dueText}
+          set end of outputLines to {(id of theReminder as text), (name of theReminder as text), (name of theList as text), ((completed of theReminder) as text), dueText, (id of theList as text)}
         end repeat
       end if
     end repeat
@@ -72,14 +80,21 @@ const CREATE_REMINDER_SCRIPT: &str = r#"
 on run argv
   set reminderTitle to item 1 of argv
   set requestedList to item 2 of argv
+  set requestedId to ""
+  if (count of argv) ≥ 3 then set requestedId to item 3 of argv
   tell application "Reminders"
-    if requestedList is "" then
+    if requestedId is not "" then
+      set targetList to list id requestedId
+    else if requestedList is "" then
       set targetList to first list
     else
-      set targetList to list requestedList
+      set matchingLists to every list whose name is requestedList
+      if (count of matchingLists) is 0 then error "Reminder list was not found"
+      if (count of matchingLists) > 1 then error "Multiple reminder lists match; select a list_id"
+      set targetList to item 1 of matchingLists
     end if
     set createdReminder to make new reminder at end of reminders of targetList with properties {name:reminderTitle}
-    return my encodeResult({(id of createdReminder as text), (name of createdReminder as text), (name of targetList as text)})
+    return my encodeResult({(id of createdReminder as text), (name of createdReminder as text), (name of targetList as text), (id of targetList as text)})
   end tell
 end run
 "#;
@@ -128,14 +143,14 @@ fn parse_list_output(raw: &str) -> AppleRemindersResult<Vec<Value>> {
 }
 
 fn parse_reminder_output(raw: &str) -> AppleRemindersResult<Vec<Value>> {
-    let rows: Vec<[String; 5]> = decode_result(raw)?;
+    let rows: Vec<[String; 6]> = decode_result(raw)?;
     rows.into_iter()
-        .map(|[id, title, list, completed, due]| {
+        .map(|[id, title, list, completed, due, list_id]| {
             let completed = completed.parse::<bool>().map_err(|_| {
                 AppleRemindersError::Parse("Invalid completion state from Reminders".into())
             })?;
             Ok(json!({
-                "id": id, "title": title, "list": list, "completed": completed, "due": due,
+                "id": id, "title": title, "list": list, "list_id": list_id, "completed": completed, "due": due,
             }))
         })
         .collect()
@@ -261,7 +276,19 @@ impl AppleRemindersClient {
     }
 
     pub fn list_reminders(&self, list_name: Option<&str>) -> AppleRemindersResult<Value> {
-        let raw = self.run_invocation(self.list_reminders_invocation(list_name))?;
+        self.list_reminders_in(list_name, None)
+    }
+
+    pub(crate) fn list_reminders_in(
+        &self,
+        list_name: Option<&str>,
+        list_id: Option<&str>,
+    ) -> AppleRemindersResult<Value> {
+        let mut invocation = self.list_reminders_invocation(list_name);
+        if let Some(id) = list_id {
+            invocation.args = vec![String::new(), id.to_owned()];
+        }
+        let raw = self.run_invocation(invocation)?;
         let reminders = parse_reminder_output(&raw)?;
         Ok(json!({ "reminders": reminders }))
     }
@@ -271,17 +298,33 @@ impl AppleRemindersClient {
         title: &str,
         list_name: Option<&str>,
     ) -> AppleRemindersResult<Value> {
+        self.create_reminder_in(title, list_name, None)
+    }
+
+    pub(crate) fn create_reminder_in(
+        &self,
+        title: &str,
+        list_name: Option<&str>,
+        list_id: Option<&str>,
+    ) -> AppleRemindersResult<Value> {
         if title.trim().is_empty() {
             return Err(AppleRemindersError::Config(
                 "title must not be empty".into(),
             ));
         }
-        let raw = self.run_invocation(self.create_reminder_invocation(title, list_name))?;
-        let [id, title, list]: [String; 3] = decode_result(&raw)?;
+        let mut invocation = self.create_reminder_invocation(title, list_name);
+        if let Some(id) = list_id {
+            invocation.args = vec![title.to_owned(), String::new(), id.to_owned()];
+        }
+        let raw = self.run_invocation(invocation)?;
+        let [id, title, list, actual_list]: [String; 4] = decode_result(&raw)?;
+        if list_id.is_some_and(|requested| requested != actual_list) {
+            return Err(AppleRemindersError::Parse("Created reminder belongs to a different list".into()));
+        }
         if id.is_empty() {
             return Err(AppleRemindersError::Parse("Created reminder has no id".into()));
         }
-        Ok(json!({ "id": id, "title": title, "list": list }))
+        Ok(json!({ "id": id, "title": title, "list": list, "list_id": actual_list }))
     }
 
     pub fn complete_reminder(&self, reminder_id: &str) -> AppleRemindersResult<Value> {
@@ -435,7 +478,7 @@ case "$*" in
   *FCP_FAKE_NONZERO*) printf 'bounded stderr redacted\n' >&2; exit 7 ;;
   *FCP_FAKE_TIMEOUT*) exec /bin/sleep 30 ;;
   *FCP_FAKE_LARGE_STDERR*) dd if=/dev/zero bs=1024 count=1030 2>/dev/null | tr '\000' x >&2; exit 9 ;;
-  *) printf '["rem-1","Fake Reminder","Personal"]\n'; exit 0 ;;
+  *) printf '["rem-1","Fake Reminder","Personal","L1"]\n'; exit 0 ;;
 esac
 "#,
             shell_quote(&argv_log)
@@ -785,13 +828,13 @@ esac
         assert_eq!(lists[0]["name"], name);
         assert_eq!(lists[1]["id"], "L2");
         let rows = json!([
-            ["R1", title, name, "false", "Friday 6:00 PM"],
-            ["R2", title, name, "true", ""],
+            ["R1", title, name, "false", "Friday 6:00 PM", "L1"],
+            ["R2", title, name, "true", "", "L1"],
         ]);
         let reminders = parse_reminder_output(&rows.to_string()).expect("complete reminders");
         assert_eq!(reminders.len(), 2);
         assert_eq!(reminders[1], json!({
-            "id": "R2", "list": name, "title": title, "completed": true, "due": ""
+            "id": "R2", "list": name, "list_id": "L1", "title": title, "completed": true, "due": ""
         }));
         assert!(parse_reminder_output("[]").unwrap().is_empty());
     }
@@ -801,7 +844,7 @@ esac
         for raw in ["", r#"[["1","Work"],"#, r#"[["1","Work"],["2"]]"#] {
             assert!(parse_list_output(raw).is_err());
         }
-        assert!(parse_reminder_output(r#"[["R","title","Work","unknown",""]]"#).is_err());
+        assert!(parse_reminder_output(r#"[["R","title","Work","unknown","","L1"]]"#).is_err());
     }
 
     #[test]
