@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use cap_fs_ext::{AccessType, DirExt};
 use cap_primitives::fs::AccessModes;
@@ -295,21 +295,45 @@ impl ObsidianClient {
     ///
     /// Returns an error if the note path is invalid or reading the vault directory fails.
     pub fn get_backlinks(&self, note_path: &str) -> ObsidianResult<Vec<Backlink>> {
-        // Derive the link target name from the note path
-        let target_name = Path::new(note_path)
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .ok_or_else(|| ObsidianError::InvalidInput("invalid note path".into()))?;
-
-        let link_pattern = format!("[[{target_name}");
-        let mut backlinks = Vec::new();
-        self.visit_notes(Path::new("."), |path| {
-            if path == Path::new(note_path) {
-                return;
+        sanitize_path_segment(note_path)?;
+        // A wikilink may refer to a note that has not been created yet.
+        let requested = Path::new(note_path);
+        let target = match self.vault.canonicalize(requested) {
+            Ok(path) => path,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                let mut path: PathBuf = requested.components().collect();
+                if path.extension().is_none() && path.file_name().is_some() {
+                    path.as_mut_os_string().push(".md");
+                }
+                path
             }
-            if let Ok(content) = self.vault.read_to_string(path) {
+            Err(error) => return Err(error.into()),
+        };
+        if target.file_stem().is_none() {
+            return Err(ObsidianError::InvalidInput("invalid note path".into()));
+        }
+        let mut paths = Vec::new();
+        self.visit_notes(Path::new("."), |path| paths.push(path.to_owned()))?;
+        // Index only notes sharing this filename. Resolve references without
+        // opening paths supplied by note content or rereading an entire vault.
+        let mut same_name: Vec<_> = paths
+            .iter()
+            .filter(|path| path.file_name() == target.file_name())
+            .cloned()
+            .collect();
+        if same_name.is_empty() {
+            same_name.push(target.clone());
+        }
+        let mut backlinks = Vec::new();
+        for path in paths {
+            if path == target {
+                continue;
+            }
+            if let Ok(content) = self.vault.read_to_string(&path) {
                 for (i, line) in content.lines().enumerate() {
-                    if line.contains(&link_pattern) {
+                    if wikilink_destinations(line).any(|link| {
+                        links_to_note(link, &path, &target, &same_name)
+                    }) {
                         backlinks.push(Backlink {
                             source_path: path.to_string_lossy().into_owned(),
                             source_title: path
@@ -323,7 +347,7 @@ impl ObsidianClient {
                     }
                 }
             }
-        })?;
+        }
         backlinks.sort_by(|a, b| a.source_path.cmp(&b.source_path));
         Ok(backlinks)
     }
@@ -377,6 +401,65 @@ impl ObsidianClient {
                 .with_request_timeout(std::time::Duration::from_secs(10)),
         )
     }
+}
+
+// A backlink is a complete wikilink destination. Display text, headings and
+// block anchors do not participate in filename resolution.
+fn wikilink_destinations(line: &str) -> impl Iterator<Item = &str> {
+    line.split("[[").skip(1).filter_map(|tail| {
+        let (body, _) = tail.split_once("]]")?;
+        let destination = body.split(['|', '#']).next()?.trim();
+        (!destination.is_empty()).then_some(destination)
+    })
+}
+
+fn links_to_note(link: &str, source: &Path, target: &Path, same_name: &[PathBuf]) -> bool {
+    let link = Path::new(link);
+    let Some(filename) = link.file_name() else {
+        return false;
+    };
+    // A dotted note title can itself end in something other than ".md".
+    if Some(filename) != target.file_name() && Some(filename) != target.file_stem() {
+        return false;
+    }
+    let mut note = link.to_owned();
+    if Some(filename) != target.file_name() {
+        note.as_mut_os_string().push(".md");
+    }
+    let parent = source.parent().unwrap_or(Path::new(""));
+    if matches!(
+        link.components().next(),
+        Some(Component::CurDir | Component::ParentDir)
+    ) {
+        let mut resolved = parent.to_owned();
+        for part in note.components() {
+            match part {
+                Component::Normal(name) => resolved.push(name),
+                Component::ParentDir if resolved.pop() => {}
+                Component::CurDir => {}
+                _ => return false,
+            }
+        }
+        return resolved == target;
+    }
+    if let Ok(absolute) = note.strip_prefix("/") {
+        return absolute == target;
+    }
+    // Prefer a sibling for a bare filename. For paths with folders, an
+    // exact vault path wins; a shorter suffix must identify a single note.
+    if note.components().count() == 1 {
+        let sibling = parent.join(&note);
+        if same_name.contains(&sibling) {
+            return sibling == target;
+        }
+    }
+    if same_name.contains(&note) || (note == target && note.components().count() > 1) {
+        return note == target;
+    }
+    if !target.ends_with(&note) {
+        return false;
+    }
+    !same_name.iter().any(|path| path != target && path.ends_with(&note))
 }
 
 /// Sanitize a path segment to prevent directory traversal attacks.
@@ -666,6 +749,40 @@ mod tests {
         let backlinks = client.get_backlinks("target.md").unwrap();
         assert_eq!(backlinks.len(), 1);
         assert_eq!(backlinks[0].source_path, "source.md");
+    }
+
+    #[test]
+    fn backlinks_resolve_complete_wikilinks_to_one_vault_path() {
+        let (_dir, client) = setup_vault();
+        client.create_note("work/Plan.md", "").unwrap();
+        client.create_note("archive/Plan.md", "").unwrap();
+        client
+            .create_note("work/meeting.md", "[[Plan]]\n[[../archive/Plan]]\n[[Planets]]")
+            .unwrap();
+        client
+            .create_note(
+                "index.md",
+                "[[Plan]]\n[[Planets]]\n![[work/Plan.md#Agenda|today]]\n[[work/Plan\n[[other|Plan]]",
+            )
+            .unwrap();
+
+        let work = client.get_backlinks("./work/Plan.md").unwrap();
+        assert_eq!(work.len(), 2);
+        assert_eq!(
+            (work[0].source_path.as_str(), work[0].line),
+            ("index.md", 3)
+        );
+        assert_eq!(
+            (work[1].source_path.as_str(), work[1].line),
+            ("work/meeting.md", 1)
+        );
+        assert_eq!(client.get_backlinks("work/Plan").unwrap().len(), 2);
+        let archive = client.get_backlinks("archive/Plan.md").unwrap();
+        assert_eq!(archive.len(), 1);
+        assert_eq!(archive[0].line, 2);
+        assert!(client.get_backlinks("missing/Plan.md").unwrap().is_empty());
+        client.create_note("draft.md", "[[future/Idea]]").unwrap();
+        assert_eq!(client.get_backlinks("future/Idea.md").unwrap().len(), 1);
     }
 
     #[test]
