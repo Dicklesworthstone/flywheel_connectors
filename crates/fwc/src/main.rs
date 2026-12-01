@@ -37729,6 +37729,13 @@ fn task_resume_dispatch(
         Some((&lease, &ticket)),
         prepared,
     );
+    if let Some(previous) = pending_task
+        .last_execution()
+        .and_then(|receipt| receipt.execution.get("retry_after_pre_dispatch_failure"))
+        .filter(|previous| !previous.is_null())
+    {
+        execution.payload["retry_after_pre_dispatch_failure"] = previous.clone();
+    }
     let retained_receipts = ticket
         .completed_prefix()
         .iter()
@@ -37770,7 +37777,7 @@ fn task_resume_dispatch(
         "command": "task",
         "subcommand": "resume",
         "message": if execution.exit_code.is_success() {
-            "Continued the unchanged task from its first unstarted primitive."
+            "Continued the unchanged task without repeating its completed primitives."
         } else {
             "Task continuation stopped. Original evidence and newly dispatched work remain in the same fenced attempt."
         },
@@ -37796,7 +37803,7 @@ fn task_resume_refusal(task: &workflow::WorkflowTask) -> DispatchOutcome {
             "automatic_retry_allowed": false,
             "error": {
                 "type": "task-resume-refused",
-                "message": "Continuation requires the original plan, payload, host and zone. Approved attempts need confirmed completion for every started step and untouched remaining steps. Simulation recovery requires receipts for the entire read-only prefix and an untouched effect suffix.",
+                "message": "Continuation requires the original plan, payload, host and zone. Approved attempts may continue their successful prefix or retry the next step only after a retained pre-dispatch refusal with no invocation reservation. Bound or uncertain effects must be reconciled first. Simulation recovery requires receipts for the entire read-only prefix and an untouched effect suffix.",
                 "recoverable": false,
             },
             "next_actions": [
@@ -48352,6 +48359,9 @@ deny_ptrace = true
             if !allowed {
                 routes[2].1 = mock_preflight_response_json(false);
                 routes.pop();
+                // Explicit continuation must recheck current authority before
+                // the one remaining invocation can reach the host.
+                routes.extend(task_journal_host_routes(&task.compiled, 1));
             }
             let (host, server, requests, stop) =
                 spawn_mock_host_sequence_with_observer(routes, |_, _| {});
@@ -48428,6 +48438,54 @@ deny_ptrace = true
                     super::workflow::TaskExecutionState::NeedsReview
                 }
             );
+            if !allowed {
+                let failed_step = fence.journal.as_ref().unwrap().steps.last().unwrap();
+                assert!(failed_step.invocation.is_none());
+                let denied_receipt = failed_step.receipt.as_ref().unwrap();
+                let invalid_token = "INVALID_RUNTIME_SECRET_MUST_NOT_BE_RETAINED";
+                let (invalid_exit, invalid) = execute_json(&[
+                    "fwc", "--json", "--host", &host, "task", "resume", &task.id,
+                    "--capability-token", invalid_token,
+                ]);
+                assert_eq!(invalid_exit, CliExitCode::Validation.into(), "{invalid}");
+                assert_eq!(invalid["error"]["type"], "invalid-capability-token");
+                assert_eq!(
+                    &invalid["execution"]["retry_after_pre_dispatch_failure"]["receipt"],
+                    denied_receipt
+                );
+                assert_eq!(requests.lock().unwrap().len(), 3);
+                let credential_failure = invalid["execution"]["executed_steps"]
+                    .as_array().unwrap().last().unwrap().clone();
+                let (continued_exit, continued) = execute_json(&[
+                    "fwc", "--json", "--host", &host, "task", "resume", &task.id,
+                    "--capability-token", &token,
+                ]);
+                assert_eq!(continued_exit, CliExitCode::Success.into(), "{continued}");
+                assert_eq!(
+                    continued["execution"]["retry_after_pre_dispatch_failure"]["receipt"],
+                    credential_failure
+                );
+                assert_eq!(
+                    continued["execution"]["resumed_count"],
+                    original_receipts.len()
+                );
+                assert_eq!(continued["execution"]["newly_executed_count"], 1);
+                assert_eq!(continued["execution"]["automatic_retry_allowed"], false);
+                for (index, receipt) in original_receipts.iter().enumerate() {
+                    assert_eq!(&continued["execution"]["executed_steps"][index], receipt);
+                }
+                let complete = store.load(&task.id).unwrap().unwrap();
+                let completed_fence = complete.execution_fence.as_ref().unwrap();
+                assert_eq!(completed_fence.state, super::workflow::TaskExecutionState::Completed);
+                assert_eq!(completed_fence.attempt_id, ticket.attempt_id());
+                assert_eq!(completed_fence.resume_generation, 3);
+                assert!(complete.execution_history.iter().any(|receipt|
+                    &receipt.execution["retry_after_pre_dispatch_failure"]["receipt"] == denied_receipt
+                ));
+                let encoded = serde_json::to_string(&complete).unwrap();
+                assert!(!encoded.contains(invalid_token));
+                assert!(!encoded.contains(&token));
+            }
             let (again_exit, again) = execute_json(&[
                 "fwc",
                 "--json",
@@ -48445,17 +48503,22 @@ deny_ptrace = true
             let _ = stop.send(());
             server.join().unwrap();
             let requests = requests.lock().unwrap();
-            assert_eq!(requests.len(), if allowed { 4 } else { 3 });
+            assert_eq!(requests.len(), if allowed { 4 } else { 7 });
             assert_eq!(
-                requests
-                    .iter()
-                    .filter(|(route, _)| route == "POST /rpc/invoke")
-                    .count(),
-                usize::from(allowed)
+                requests.iter().filter(|(route, _)| route == "POST /rpc/invoke").count(),
+                1
             );
             let preflight: Value = serde_json::from_str(&requests[2].1).unwrap();
             assert_eq!(preflight["zone_id"], "z:work");
             assert!(preflight.get("capability_token").is_some());
+            if !allowed {
+                let fresh: Value = serde_json::from_str(&requests[5].1).unwrap();
+                let invoked: Value = serde_json::from_str(&requests[6].1).unwrap();
+                assert_eq!(fresh["request_id"], preflight["request_id"]);
+                assert_eq!(invoked["id"], fresh["request_id"]);
+                assert_eq!(fresh["zone_id"], preflight["zone_id"]);
+                assert_eq!(fresh["params"], preflight["params"]);
+            }
             assert!(!serde_json::to_string(&saved).unwrap().contains(&token));
         }
     }

@@ -342,6 +342,71 @@ impl TaskStepExecution {
         value
     }
 
+    fn is_untouched(&self) -> bool {
+        self.started_at.is_none()
+            && self.invocation.is_none()
+            && self.observed_attempt.is_none()
+            && self.reconciliation.is_none()
+            && self.output_recovery.is_none()
+            && self.finished_at.is_none()
+            && self.receipt.is_none()
+    }
+
+    /// The invoke executor durably reserves its request before any effectful
+    /// I/O. Only a finished, explicit refusal before that boundary can be
+    /// retried. Other primitives qualify only if dispatch never began.
+    fn has_retryable_pre_dispatch_failure(&self) -> bool {
+        if self.started_at.is_none()
+            || self.finished_at.is_none()
+            || self.invocation.is_some()
+            || self.observed_attempt.is_some()
+            || self.reconciliation.is_some()
+            || self.output_recovery.is_some()
+        {
+            return false;
+        }
+        let Some(receipt) = &self.receipt else {
+            return false;
+        };
+        if validate_step_receipt(self, receipt).is_err() || receipt["status"] != "failed" {
+            return false;
+        }
+        let result = &receipt["result"];
+        if result["invoke_attempted"] == true
+            || result["execution_fence_retained"] == true
+            || result["phase"] == "execution"
+            || result.get("response").is_some()
+            || result.get("outcome").is_some()
+            || result["error"]["type"] == "invoke-outcome-unknown"
+        {
+            return false;
+        }
+        if receipt["primitive_dispatched"] == false {
+            return true;
+        }
+        self.command == "invoke"
+            && (result["invoke_attempted"] == false
+                || (result["phase"] == "preflight" && result["preflight"]["allowed"] == false)
+                || (result["phase"] == "input-authoring" && result["status"] == "error")
+                || matches!(
+                    result["error"]["type"].as_str(),
+                    Some(
+                        "missing-host-endpoint"
+                            | "missing-capability-token"
+                            | "invalid-capability-token"
+                            | "invalid-approval-token"
+                            | "invalid-holder-proof"
+                            | "invalid-workflow-auth"
+                            | "invalid-workflow-input"
+                            | "conflicting-input-sources"
+                            | "unreadable-input-file"
+                            | "invalid-input-file"
+                            | "invalid-inline-input"
+                            | "parse-error"
+                    )
+                ))
+    }
+
     /// A retained refusal or definitive connector failure cannot be replaced
     /// with a later successful host observation.
     #[must_use]
@@ -1451,9 +1516,9 @@ impl TaskLease<'_> {
         Ok(task)
     }
 
-    /// Continue only the untouched suffix after a proven successful prefix.
-    /// The task lease, original attempt and immutable plan remain in force.
-    /// No started primitive, including a known failure, is ever sent again.
+    /// Continue the unchanged attempt without replaying completed effects.
+    /// An explicit resume may retry only the next primitive's proven
+    /// pre-dispatch failure; its original receipt remains in execution history.
     pub fn resume_execution(&self, binding: &TaskResumeBinding) -> Result<TaskExecutionTicket> {
         binding.validate()?;
         let mut task = self
@@ -1482,7 +1547,7 @@ impl TaskLease<'_> {
         );
         let journal = fence
             .journal
-            .as_ref()
+            .as_mut()
             .context("legacy workflow execution cannot resume")?;
         ensure!(
             journal.matches_plan(&task.compiled),
@@ -1494,26 +1559,35 @@ impl TaskLease<'_> {
             .take_while(|step| step.is_complete())
             .count();
         ensure!(
-            prefix_len < journal.steps.len()
-                && (prefix_len > 0 || fence.state == TaskExecutionState::Pending),
-            "workflow resume requires unstarted remaining work and a pending or proven prefix"
+            prefix_len < journal.steps.len(),
+            "workflow resume requires remaining work"
         );
+        let retry_failed_step = journal.steps[prefix_len].has_retryable_pre_dispatch_failure();
         ensure!(
-            journal.steps[prefix_len..].iter().all(|step| {
-                step.started_at.is_none()
-                    && step.invocation.is_none()
-                    && step.observed_attempt.is_none()
-                    && step.reconciliation.is_none()
-                    && step.output_recovery.is_none()
-                    && step.finished_at.is_none()
-                    && step.receipt.is_none()
-            }),
-            "workflow resume cannot repeat a started, failed or uncertain primitive; reconcile its exact outcome first"
+            prefix_len > 0 || fence.state == TaskExecutionState::Pending || retry_failed_step,
+            "workflow resume requires a pending attempt, a proven prefix or a pre-dispatch refusal"
+        );
+        let untouched_start = prefix_len + usize::from(retry_failed_step);
+        ensure!(
+            journal.steps[untouched_start..]
+                .iter()
+                .all(TaskStepExecution::is_untouched),
+            "workflow resume can retry only a proven pre-dispatch refusal; reconcile started or uncertain work first"
         );
         fence.resume_generation = fence
             .resume_generation
             .checked_add(1)
             .context("workflow resume generation exhausted")?;
+        let restarted_step = retry_failed_step.then(|| {
+            let step = &mut journal.steps[prefix_len];
+            let previous = step.redacted_view();
+            // Archive and reopen in the same atomic save. An interrupted save
+            // cannot erase the refusal while leaving an older ticket usable.
+            step.started_at = None;
+            step.finished_at = None;
+            step.receipt = None;
+            previous
+        });
         fence.state = TaskExecutionState::Pending;
         let ticket = TaskExecutionTicket {
             attempt_id: fence.attempt_id.clone(),
@@ -1530,6 +1604,7 @@ impl TaskLease<'_> {
                 "attempt_id": ticket.attempt_id,
                 "resume_generation": ticket.resume_generation,
                 "completed_prefix_count": prefix_len,
+                "retry_after_pre_dispatch_failure": restarted_step,
                 "automatic_retry_allowed": false,
             }),
         );
@@ -2700,7 +2775,7 @@ fn build_task_next_actions(task: &WorkflowTask) -> Vec<String> {
                 .is_some_and(|fence| fence.mode == "approve" && fence.resume_binding.is_some())
             {
                 actions.push(format!(
-                    "After every started primitive is confirmed successful, continue only unstarted work with `fwc task resume {}` and fresh runtime credentials. Keep the original payload, selected host/context and zone unchanged; use --host only if it preserves the original zone selection.",
+                    "Continue after the confirmed successful prefix with `fwc task resume {}` and fresh runtime credentials. The next step may be retried only if its retained refusal proves dispatch never began. Keep the original payload, selected host/context and zone unchanged; use --host only if it preserves the original zone selection.",
                     task.id
                 ));
             }
@@ -3626,7 +3701,7 @@ mod tests {
     }
 
     #[test]
-    fn task_resume_never_clears_original_progress_on_a_definite_suffix_refusal() {
+    fn task_resume_archives_pre_dispatch_refusal_without_clearing_prior_progress() {
         let store = store();
         let task = ready_task(&store);
         let lease = store.lock_task(&task.id).unwrap();
@@ -3659,18 +3734,172 @@ mod tests {
             .record_step_finished(&resumed, next.ordinal, failure.clone())
             .unwrap();
         let finished = lease.finish_execution(&resumed, json!({
-            "status":"stopped-on-primitive-error", "executed_count":2, "executed_steps":[receipt,failure],
+            "status":"stopped-on-primitive-error", "executed_count":2,
+            "executed_steps":[receipt.clone(),failure.clone()],
         })).unwrap().unwrap();
         assert_eq!(
             finished.execution_fence.as_ref().unwrap().state,
             super::TaskExecutionState::NeedsReview
         );
+        drop(lease);
+
+        let lease = store.lock_task(&task.id).unwrap();
+        let retry = lease.resume_execution(&binding).unwrap();
+        assert_eq!(retry.attempt_id(), original.attempt_id());
+        assert_eq!(retry.resume_generation, 2);
+        assert_eq!(retry.completed_prefix().len(), 1);
+        assert_eq!(retry.completed_prefix()[0].receipt.as_ref(), Some(&receipt));
+        let pending = lease.load().unwrap().unwrap();
+        let archive = &pending.last_execution().unwrap().execution
+            ["retry_after_pre_dispatch_failure"];
+        assert_eq!(archive["ordinal"], next.ordinal);
+        assert_eq!(archive["receipt"], failure);
+        assert!(archive["started_at"].is_string());
+        assert!(archive["finished_at"].is_string());
+        let pending_steps = &pending.execution_fence.as_ref().unwrap().journal.as_ref().unwrap().steps;
+        assert_eq!(pending_steps[0].receipt.as_ref(), Some(&receipt));
+        assert!(pending_steps[1].is_untouched());
         assert_eq!(
-            finished.execution_fence.as_ref().unwrap().attempt_id,
-            original.attempt_id()
+            pending.execution_history[pending.execution_history.len() - 2].execution,
+            finished.last_execution().unwrap().execution
         );
-        assert!(lease.resume_execution(&binding).is_err());
+        assert!(lease.record_step_started(&original, next.ordinal).is_err());
+        assert!(lease.record_step_started(&resumed, next.ordinal).is_err());
+        assert!(lease.record_step_started(&retry, first.ordinal).is_err());
         assert!(lease.begin_execution("run", "approve").is_err());
+        lease.record_step_started(&retry, next.ordinal).unwrap();
+    }
+
+    #[test]
+    fn task_resume_recovers_pre_dispatch_failures_without_an_aggregate_receipt() {
+        for refusal in ["preflight", "credentials", "deadline", "local-input"] {
+            let store = store();
+            let task = ready_task(&store);
+            let binding = resume_binding(&task);
+            let lease = store.lock_task(&task.id).unwrap();
+            let original = lease
+                .begin_execution_with_context("run", "approve", Some(&binding))
+                .unwrap();
+            let journal = lease.load().unwrap().unwrap().execution_fence.unwrap().journal.unwrap();
+            let (invoke, prefix) = journal.steps.split_last().unwrap();
+            assert_eq!(invoke.command, "invoke");
+            let mut receipts = Vec::new();
+            for step in prefix {
+                lease.record_step_started(&original, step.ordinal).unwrap();
+                let receipt = successful_step_receipt(step);
+                lease.record_step_finished(&original, step.ordinal, receipt.clone()).unwrap();
+                receipts.push(receipt);
+            }
+            lease.record_step_started(&original, invoke.ordinal).unwrap();
+            let mut failure = successful_step_receipt(invoke);
+            failure["status"] = json!("failed");
+            failure["exit_code"] = json!(2);
+            failure["primitive_dispatched"] = json!(refusal != "local-input");
+            failure["result"] = match refusal {
+                "preflight" => json!({
+                    "status":"denied", "phase":"preflight", "preflight":{"allowed":false},
+                    "error":{"type":"policy-denied"},
+                }),
+                "credentials" => json!({
+                    "status":"error", "error":{"type":"invalid-capability-token"},
+                }),
+                "deadline" => json!({
+                    "status":"error", "phase":"preflight", "invoke_attempted":false,
+                    "error":{"type":"execution-deadline-exceeded"},
+                }),
+                _ => json!({
+                    "status":"error", "error":{"type":"invalid-workflow-input"},
+                }),
+            };
+            lease.record_step_finished(&original, invoke.ordinal, failure.clone()).unwrap();
+            // The process stopped before saving the aggregate receipt. The
+            // incremental refusal is enough, and must survive the continuation.
+            drop(lease);
+            let lease = store.lock_task(&task.id).unwrap();
+            let retry = lease.resume_execution(&binding).unwrap();
+            assert_eq!(retry.attempt_id(), original.attempt_id(), "{refusal}");
+            assert_eq!(retry.completed_prefix().len(), prefix.len(), "{refusal}");
+            assert!(lease.record_step_started(&original, invoke.ordinal).is_err());
+            assert!(lease.record_step_started(&retry, prefix[0].ordinal).is_err());
+            let pending = lease.load().unwrap().unwrap();
+            assert_eq!(
+                pending.last_execution().unwrap().execution
+                    ["retry_after_pre_dispatch_failure"]["receipt"],
+                failure,
+                "{refusal}"
+            );
+            lease.record_step_started(&retry, invoke.ordinal).unwrap();
+            lease.record_invocation_binding(
+                &retry, invoke.ordinal, invocation_binding("req-after-refusal")
+            ).unwrap();
+            let mut success = successful_step_receipt(invoke);
+            success["result"]["request_id"] = json!("req-after-refusal");
+            lease.record_step_finished(&retry, invoke.ordinal, success.clone()).unwrap();
+            receipts.push(success);
+            let complete = lease.finish_execution(&retry, json!({
+                "status":"materialized", "executed_count":receipts.len(), "executed_steps":receipts,
+            })).unwrap().unwrap();
+            assert_eq!(
+                complete.execution_fence.as_ref().unwrap().state,
+                super::TaskExecutionState::Completed
+            );
+            assert!(complete.execution_history.iter().any(|receipt|
+                receipt.execution["retry_after_pre_dispatch_failure"]["receipt"] == failure
+            ));
+            assert!(lease.resume_execution(&binding).is_err());
+        }
+    }
+
+    #[test]
+    fn task_resume_keeps_bound_uncertain_or_contradictory_refusals_fenced() {
+        for evidence in [
+            "reservation", "unknown", "unknown-error", "response", "execution",
+            "attempted", "retained-fence", "unrecognized",
+        ] {
+            let store = store();
+            let task = ready_task(&store);
+            let binding = resume_binding(&task);
+            let lease = store.lock_task(&task.id).unwrap();
+            let original = lease
+                .begin_execution_with_context("run", "approve", Some(&binding))
+                .unwrap();
+            let journal = lease.load().unwrap().unwrap().execution_fence.unwrap().journal.unwrap();
+            let (invoke, prefix) = journal.steps.split_last().unwrap();
+            assert_eq!(invoke.command, "invoke");
+            for step in prefix {
+                lease.record_step_started(&original, step.ordinal).unwrap();
+                lease.record_step_finished(&original, step.ordinal, successful_step_receipt(step)).unwrap();
+            }
+            lease.record_step_started(&original, invoke.ordinal).unwrap();
+            let mut failure = successful_step_receipt(invoke);
+            failure["status"] = json!("failed");
+            failure["exit_code"] = json!(3);
+            failure["result"] = json!({
+                "status":"denied", "phase":"preflight", "preflight":{"allowed":false},
+                "request_id":"req-fenced-refusal",
+            });
+            match evidence {
+                "reservation" => {
+                    lease.record_invocation_binding(
+                        &original, invoke.ordinal, invocation_binding("req-fenced-refusal")
+                    ).unwrap();
+                    failure["result"]["invoke_attempted"] = json!(false);
+                }
+                "unknown" => failure["result"]["outcome"] = json!("outcome_unknown"),
+                "unknown-error" => {
+                    failure["result"]["error"] = json!({"type":"invoke-outcome-unknown"});
+                }
+                "response" => failure["result"]["response"] = serde_json::Value::Null,
+                "execution" => failure["result"]["phase"] = json!("execution"),
+                "attempted" => failure["result"]["invoke_attempted"] = json!(true),
+                "retained-fence" => failure["result"]["execution_fence_retained"] = json!(true),
+                _ => failure["result"] = json!({"status":"error"}),
+            }
+            lease.record_step_finished(&original, invoke.ordinal, failure).unwrap();
+            let before = fs::read(store.task_path(&task.id)).unwrap();
+            assert!(lease.resume_execution(&binding).is_err(), "{evidence}");
+            assert_eq!(fs::read(store.task_path(&task.id)).unwrap(), before, "{evidence}");
+        }
     }
 
     #[test]
