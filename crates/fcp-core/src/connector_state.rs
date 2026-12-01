@@ -109,6 +109,7 @@ pub fn connector_state_resource_uri(connector_id: &ConnectorId) -> String {
 pub struct ConnectorStateWriteAuthorization {
     connector_id: ConnectorId,
     zone_id: ZoneId,
+    instance_id: InstanceId,
     writer_public_key: [u8; 32],
 }
 
@@ -142,7 +143,7 @@ impl ConnectorStateWriteAuthorization {
                 )
             })?;
 
-        Self::from_bound_append_token(&bound, connector_id, zone_id, verifier.host_public_key)
+        Self::from_bound_append_token(&bound, connector_id, zone_id, verifier)
     }
 
     /// Connector authorized by this witness.
@@ -155,6 +156,12 @@ impl ConnectorStateWriteAuthorization {
     #[must_use]
     pub const fn zone_id(&self) -> &ZoneId {
         &self.zone_id
+    }
+
+    /// Connector instance against which the token's target binding was verified.
+    #[must_use]
+    pub const fn instance_id(&self) -> &InstanceId {
+        &self.instance_id
     }
 
     /// Public key that verified the append capability token.
@@ -170,7 +177,7 @@ impl ConnectorStateWriteAuthorization {
         token: &CapabilityToken<BoundVerified>,
         connector_id: &ConnectorId,
         zone_id: &ZoneId,
-        writer_public_key: [u8; 32],
+        verifier: &CapabilityVerifier,
     ) -> Result<Self, ConnectorStateError> {
         let claims = token.claims();
         let token_zone = claims.get_zone_id().ok_or_else(|| {
@@ -235,7 +242,13 @@ impl ConnectorStateWriteAuthorization {
         Ok(Self {
             connector_id: connector_id.clone(),
             zone_id: zone_id.clone(),
-            writer_public_key,
+            instance_id: verifier.instance_id.clone().ok_or_else(|| {
+                connector_state_authorization_denied(
+                    connector_id,
+                    "connector-state append requires an instance-bound verifier".to_string(),
+                )
+            })?,
+            writer_public_key: verifier.host_public_key,
         })
     }
 }
@@ -3488,6 +3501,10 @@ mod tests {
 
         assert_eq!(authorization.connector_id(), &connector_id);
         assert_eq!(authorization.zone_id(), &zone_id);
+        assert_eq!(
+            Some(authorization.instance_id()),
+            verifier.instance_id.as_ref()
+        );
     }
 
     #[test]

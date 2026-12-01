@@ -684,7 +684,7 @@ impl FcpStoreConnectorStateStore {
         connector_id: ConnectorId,
         zone_id: ZoneId,
     ) -> Self {
-        let change_bus = shared_change_bus(&object_store, &connector_id, &zone_id);
+        let change_bus = shared_change_bus(&object_store, &connector_id, &zone_id, None);
         Self {
             object_store,
             object_id_key,
@@ -783,6 +783,12 @@ impl FcpStoreConnectorStateStore {
     #[must_use]
     pub fn with_instance_id(mut self, instance_id: InstanceId) -> Self {
         self.instance_id = Some(instance_id);
+        self.change_bus = shared_change_bus(
+            &self.object_store,
+            &self.connector_id,
+            &self.zone_id,
+            self.instance_id.as_ref(),
+        );
         self.root_cache = Arc::new(RwLock::new(None));
         self
     }
@@ -3514,6 +3520,14 @@ impl FcpStoreConnectorStateStore {
                 ),
             });
         }
+        if let Some(instance) = &self.instance_id
+            && authorization.instance_id() != instance
+        {
+            return Err(ConnectorStateError::AuthorizationDenied {
+                connector_id: connector_id.clone(),
+                reason: "append authorization targets a different connector instance".to_string(),
+            });
+        }
         if let Some(trusted) = &self.trusted_writer_keys
             && !trusted.contains(&authorization.writer_public_key())
         {
@@ -3886,6 +3900,7 @@ struct ConnectorStateChangeBusKey {
     object_store_addr: usize,
     connector_id: String,
     zone_id: String,
+    instance_id: Option<InstanceId>,
 }
 
 type ConnectorStateChangeBusRegistry =
@@ -3900,11 +3915,13 @@ fn shared_change_bus(
     object_store: &Arc<dyn ObjectStore>,
     connector_id: &ConnectorId,
     zone_id: &ZoneId,
+    instance_id: Option<&InstanceId>,
 ) -> Arc<ConnectorStateChangeBus> {
     let key = ConnectorStateChangeBusKey {
         object_store_addr: Arc::as_ptr(object_store).cast::<()>() as usize,
         connector_id: connector_id.to_string(),
         zone_id: zone_id.as_str().to_owned(),
+        instance_id: instance_id.cloned(),
     };
     let mut registry = change_bus_registry().lock();
     if let Some(existing) = registry.get(&key).and_then(Weak::upgrade) {
@@ -6847,6 +6864,70 @@ mod tests {
             .expect("instance-scoped test state should sign");
         append_ok(&scoped, scoped_state);
         assert!(run_async(scoped.read_root()).unwrap().is_some());
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn scoped_append_and_change_streams_honor_the_verified_instance() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let objects = Arc::new(
+            DurableObjectStore::open(DurableObjectStoreConfig::new(directory.path())).unwrap(),
+        );
+        let shared = test_store(objects.clone())
+            .with_snapshot_every_entries(0)
+            .with_snapshot_every_secs(0);
+        let (authority, key) = write_authorization_with_key();
+        let own_id = authority.instance_id().clone();
+        let other_id = InstanceId::new();
+        let own = shared.clone().with_instance_id(own_id.clone());
+        let other = shared.clone().with_instance_id(other_id.clone());
+        let reader = test_store(objects.clone()).with_instance_id(own_id.clone());
+        let mut own_changes = reader.subscribe_changes(&connector_id()).await.unwrap();
+        let mut shared_changes = shared.subscribe_changes(&connector_id()).await.unwrap();
+        let mut other_changes = other.subscribe_changes(&connector_id()).await.unwrap();
+
+        let mut state = signed_state(0, None, lease_id(1), &key);
+        state.instance_id = Some(other_id);
+        state.sign_with(&key).unwrap();
+        assert!(matches!(
+            ConnectorStateStore::append_object(&other, &connector_id(), &authority, state.clone())
+                .await,
+            Err(ConnectorStateError::AuthorizationDenied { .. })
+        ));
+        assert!(objects.list_zone(&zone_id()).await.is_empty());
+
+        // Connector-wide state is a separate namespace used across restarts.
+        state.instance_id = None;
+        state.sign_with(&key).unwrap();
+        ConnectorStateStore::append_object(&shared, &connector_id(), &authority, state.clone())
+            .await
+            .unwrap();
+        assert!(futures_util::poll!(own_changes.next()).is_pending());
+        assert!(futures_util::poll!(other_changes.next()).is_pending());
+        for _ in 0..2 {
+            let change = shared_changes.next().await.unwrap().unwrap();
+            assert!(change.instance_id.is_none());
+        }
+
+        state.instance_id = Some(own_id.clone());
+        state.sign_with(&key).unwrap();
+        let ConnectorStateAppendOutcome::Committed { root_object_id, .. } =
+            ConnectorStateStore::append_object(&own, &connector_id(), &authority, state)
+                .await
+                .unwrap()
+        else {
+            panic!("first scoped append should commit");
+        };
+        for kind in [
+            ConnectorStateChangeKind::ObjectAppended,
+            ConnectorStateChangeKind::RootUpdated,
+        ] {
+            let change = own_changes.next().await.unwrap().unwrap();
+            assert_eq!(change.kind, kind);
+            assert_eq!(change.instance_id.as_ref(), Some(&own_id));
+        }
+        assert!(futures_util::poll!(shared_changes.next()).is_pending());
+        assert!(futures_util::poll!(other_changes.next()).is_pending());
+        assert_eq!(reader.read_root().await.unwrap().unwrap().0, root_object_id);
     }
 
     #[test]
