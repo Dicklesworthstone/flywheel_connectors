@@ -29596,7 +29596,10 @@ fn batch_setup_deadline_dispatch(
 }
 
 fn validate_payload_against_schema(payload: &Value, schema: &Value) -> (bool, Vec<Value>) {
-    let validation = validate::validate(payload, schema);
+    payload_validation_details(&validate::validate(payload, schema))
+}
+
+fn payload_validation_details(validation: &validate::ValidationResult) -> (bool, Vec<Value>) {
     let errors = validation
         .errors
         .iter()
@@ -32443,8 +32446,15 @@ fn pipe_dispatch(args: &PipeArgs, explicit_host: Option<&str>) -> Result<Dispatc
             "Provide --source-capability-token or --source-capability-token-file for the source instance; --capability-token authorizes the target.",
         ));
     };
-    let (valid, errors) =
-        validate_payload_against_schema(&source_input, &source.operation.input_schema);
+    let source_contracts = match WorkflowContracts::compile("pipe", "source", &source.operation) {
+        Ok(contract) => contract,
+        Err(outcome) => return Ok(outcome),
+    };
+    let target_contracts = match WorkflowContracts::compile("pipe", "target", &target.operation) {
+        Ok(contract) => contract,
+        Err(outcome) => return Ok(outcome),
+    };
+    let (valid, errors) = source_contracts.validate_input(&source_input, &source.operation);
     if !valid {
         let mut outcome = pipe_error(
             "source",
@@ -32468,18 +32478,10 @@ fn pipe_dispatch(args: &PipeArgs, explicit_host: Option<&str>) -> Result<Dispatc
     } else {
         PipelinePlanMode::Run
     };
-    let source_output_contract = match compile_workflow_output("pipe", "source", &source.operation) {
-        Ok(contract) => contract,
-        Err(outcome) => return Ok(outcome),
-    };
-    let target_output_contract = match compile_workflow_output("pipe", "target", &target.operation) {
-        Ok(contract) => contract,
-        Err(outcome) => return Ok(outcome),
-    };
     let source_result = match execute_pipe_stage(
         &client,
         &source,
-        &source_output_contract,
+        &source_contracts.output,
         "source",
         &source_input,
         &zone,
@@ -32546,8 +32548,7 @@ fn pipe_dispatch(args: &PipeArgs, explicit_host: Option<&str>) -> Result<Dispatc
         return Ok(outcome);
     };
     let mapped = pipe::apply_mapping(&source_output, &mapping);
-    let (valid, errors) =
-        validate_payload_against_schema(&mapped.output, &target.operation.input_schema);
+    let (valid, errors) = target_contracts.validate_input(&mapped.output, &target.operation);
     if !mapped.errors.is_empty() || !valid {
         let mut outcome = pipe_error(
             "mapping",
@@ -32585,7 +32586,7 @@ fn pipe_dispatch(args: &PipeArgs, explicit_host: Option<&str>) -> Result<Dispatc
     let target_result = match execute_pipe_stage(
         &client,
         &target,
-        &target_output_contract,
+        &target_contracts.output,
         "target",
         &mapped.output,
         &zone,
@@ -33429,28 +33430,51 @@ const fn pipeline_error_can_trigger(error: &fcp_core::FcpError) -> bool {
     )
 }
 
-fn compile_workflow_output(
-    command: &str,
-    step: &str,
-    operation: &HostToolDescriptor,
-) -> Result<jsonschema::Validator, DispatchOutcome> {
-    fcp_manifest::compile_dynamic_schema(&operation.output_schema).map_err(|_| {
-        let mut outcome = pipeline_execution_failure(
-            command,
-            step,
-            "introspection",
-            "invalid-workflow-output-schema",
-            "The output schema could not be compiled locally. No workflow step was invoked.",
-            CliExitCode::Validation,
-        );
-        outcome.payload["invoke_attempted"] = json!(false);
-        outcome
-    })
+/// Bind both halves of the advertised contract before the first external effect.
+struct WorkflowContracts {
+    input: jsonschema::Validator,
+    output: jsonschema::Validator,
+}
+
+impl WorkflowContracts {
+    fn compile(
+        command: &str,
+        step: &str,
+        operation: &HostToolDescriptor,
+    ) -> Result<Self, DispatchOutcome> {
+        let compile = |schema: &Value, kind: &str| {
+            fcp_manifest::compile_dynamic_schema(schema).map_err(|_| {
+                let mut outcome = pipeline_execution_failure(
+                    command,
+                    step,
+                    "introspection",
+                    &format!("invalid-workflow-{kind}-schema"),
+                    &format!("The {kind} schema could not be compiled locally. No workflow step was invoked."),
+                    CliExitCode::Validation,
+                );
+                outcome.payload["invoke_attempted"] = json!(false);
+                outcome
+            })
+        };
+        Ok(Self {
+            input: compile(&operation.input_schema, "input")?,
+            output: compile(&operation.output_schema, "output")?,
+        })
+    }
+
+    fn validate_input(&self, input: &Value, operation: &HostToolDescriptor) -> (bool, Vec<Value>) {
+        payload_validation_details(&validate::validate_compiled(
+            input,
+            &operation.input_schema,
+            &self.input,
+            &BTreeSet::new(),
+        ))
+    }
 }
 
 struct ResolvedWorkflow {
     operations: BTreeMap<String, ResolvedHostOperation>,
-    output_contracts: BTreeMap<String, jsonschema::Validator>,
+    contracts: BTreeMap<String, WorkflowContracts>,
 }
 
 fn resolve_live_pipeline_operations(
@@ -33460,7 +33484,7 @@ fn resolve_live_pipeline_operations(
     catalog: &HostConnectorCatalog,
 ) -> Result<ResolvedWorkflow, DispatchOutcome> {
     let mut operations = BTreeMap::new();
-    let mut output_contracts = BTreeMap::new();
+    let mut contracts = BTreeMap::new();
 
     for step in &plan.steps {
         if operations.contains_key(&step.operation) {
@@ -33475,14 +33499,14 @@ fn resolve_live_pipeline_operations(
             Ok(resolved) => resolved,
             Err(outcome) => return Err(outcome),
         };
-        let output_contract = compile_workflow_output(command, &step.id, &resolved.operation)?;
-        output_contracts.insert(step.operation.clone(), output_contract);
+        let contract = WorkflowContracts::compile(command, &step.id, &resolved.operation)?;
+        contracts.insert(step.operation.clone(), contract);
         operations.insert(step.operation.clone(), resolved);
     }
 
     Ok(ResolvedWorkflow {
         operations,
-        output_contracts,
+        contracts,
     })
 }
 
@@ -33917,7 +33941,7 @@ fn execute_live_pipeline_plan(
                 for (id, output) in &checkpoint.snapshot().outputs {
                     let step = steps_by_id.get(id.as_str()).context("unknown checkpoint step")?;
                     anyhow::ensure!(
-                        workflow.output_contracts[&step.operation].is_valid(output),
+                        workflow.contracts[&step.operation].output.is_valid(output),
                         "saved output for step `{id}` violates its bound operation schema"
                     );
                 }
@@ -34269,7 +34293,7 @@ fn execute_live_pipeline_plan(
             }
         };
         let (valid, validation_errors) =
-            validate_payload_against_schema(&rendered_input, &resolved.operation.input_schema);
+            workflow.contracts[&step.operation].validate_input(&rendered_input, &resolved.operation);
         if step_budget.remaining_ms(std::time::Instant::now()).is_err() {
             error_steps += 1;
             step_statuses.insert(step.id.clone(), "error");
@@ -34691,7 +34715,7 @@ fn execute_live_pipeline_plan(
             let response = match client.invoke_workflow(
                 command,
                 &invoke_request,
-                &workflow.output_contracts[&step.operation],
+                &workflow.contracts[&step.operation].output,
             ) {
                 Ok(response) => response,
                 Err(mut unknown) => {
@@ -58564,6 +58588,62 @@ input = {{ message = "{{{{steps.first.output.message}}}}" }}
                 assert_eq!(payload["automatic_retry_allowed"], false);
                 assert!(payload["execution"].get("target").is_none());
             }
+        }
+    }
+
+    #[test]
+    fn live_workflows_refuse_unusable_downstream_inputs_before_source_effects() {
+        let directory = TempDir::new().unwrap();
+        let pipeline = workflow_auth_pipeline_fixture(directory.path());
+        let pipeline_path = pipeline.to_str().unwrap();
+        let token = test_capability_token_arg();
+
+        for command in ["pipe", "pipeline", "recipe"] {
+            let mut routes = if command == "pipeline" {
+                workflow_auth_mock_catalog()
+            } else {
+                pipe_mock_catalog(false)
+            };
+            let (_, target) = routes.last_mut().unwrap();
+            target["tools"][0]["input_schema"] = json!({"$ref": "urn:unavailable:private-input"});
+            let expected_reads = routes.len();
+            let (host, server, requests) = spawn_mock_host_sequence_with_body_log(routes);
+            let mut args = vec!["fwc", "--json", "--host", &host, command];
+            match command {
+                "pipe" => args.extend([
+                    "github.search_issues",
+                    "slack.post_message",
+                    "--input",
+                    r#"{"query":"open"}"#,
+                    "--map",
+                    "title -> text",
+                    "--source-capability-token",
+                    &token,
+                ]),
+                "pipeline" => args.extend(["run", pipeline_path]),
+                _ => args.extend(["run", "github-open-issues-to-slack"]),
+            }
+            args.extend(["--capability-token", &token]);
+            let (exit, payload) = execute_json(&args);
+            server.join().unwrap();
+            assert_eq!(exit, CliExitCode::Validation.into(), "{command}: {payload}");
+            assert_eq!(payload["error"]["type"], "invalid-workflow-input-schema");
+            assert_eq!(payload["phase"], "introspection");
+            assert_eq!(
+                payload["failed_step"],
+                if command == "pipe" {
+                    "target"
+                } else {
+                    "notify"
+                }
+            );
+            assert_eq!(payload["invoke_attempted"], false);
+            assert!(
+                !payload
+                    .to_string()
+                    .contains("urn:unavailable:private-input")
+            );
+            assert_eq!(requests.lock().unwrap().len(), expected_reads);
         }
     }
 

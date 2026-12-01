@@ -74,35 +74,45 @@ pub fn validate_partial(
         }
         let (_, validator) = cached.as_ref().expect("schema compiled above");
 
-        // A projection can temporarily violate oneOf, enum, or a conditional
-        // branch. Only the resolved payload can be checked against the entire
-        // contract. For projections keep the known-field diagnostics below.
-        let failure = if deferred_paths.is_empty() {
-            match validator.validate(input) {
-                Ok(()) => return ValidationResult { errors: Vec::new() },
-                Err(error) => Some(error),
-            }
-        } else {
-            None
-        };
-        let mut errors = Vec::new();
-        validate_value(input, schema, &[], &[], deferred_paths, &mut errors);
-        if errors.is_empty()
-            && let Some(error) = failure
-        {
-            let path = error.instance_path().to_string();
-            errors.push(ValidationError {
-                path: if path.is_empty() {
-                    "<root>".to_owned()
-                } else {
-                    path
-                },
-                message: error.masked().to_string(),
-                suggestion: "check the input against the selected operation's schema".to_owned(),
-            });
-        }
-        ValidationResult { errors }
+        validate_compiled(input, schema, validator, deferred_paths)
     })
+}
+
+/// Validate with a previously admitted schema and retain the normal field diagnostics.
+pub fn validate_compiled(
+    input: &Value,
+    schema: &Value,
+    validator: &jsonschema::Validator,
+    deferred_paths: &BTreeSet<Vec<String>>,
+) -> ValidationResult {
+    // A projection can temporarily violate oneOf, enum, or a conditional
+    // branch. Only the resolved payload can be checked against the entire
+    // contract. For projections keep the known-field diagnostics below.
+    let failure = if deferred_paths.is_empty() {
+        match validator.validate(input) {
+            Ok(()) => return ValidationResult { errors: Vec::new() },
+            Err(error) => Some(error),
+        }
+    } else {
+        None
+    };
+    let mut errors = Vec::new();
+    validate_value(input, schema, &[], &[], deferred_paths, &mut errors);
+    if errors.is_empty()
+        && let Some(error) = failure
+    {
+        let path = error.instance_path().to_string();
+        errors.push(ValidationError {
+            path: if path.is_empty() {
+                "<root>".to_owned()
+            } else {
+                path
+            },
+            message: error.masked().to_string(),
+            suggestion: "check the input against the selected operation's schema".to_owned(),
+        });
+    }
+    ValidationResult { errors }
 }
 
 fn validate_value(
