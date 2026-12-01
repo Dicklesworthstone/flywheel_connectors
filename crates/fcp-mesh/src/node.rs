@@ -3159,8 +3159,10 @@ impl MeshNode {
 
         let target_peer = response.from.clone();
         let zone_id = response.zone_id.clone();
+        // The lists describe the responder's inventory. Here we are its peer,
+        // so peer_missing_objects names the bytes it can supply to us.
         let missing_objects: Vec<_> = response
-            .we_missing_objects
+            .peer_missing_objects
             .into_iter()
             .filter(|object_id| !self.gossip.has_object(&zone_id, object_id))
             .collect();
@@ -7106,8 +7108,8 @@ mod tests {
         let response = ReconcileResponse {
             from: TailscaleNodeId::new("peer-1"),
             zone_id: zone_id.clone(),
-            peer_missing_objects: vec![peer_missing],
-            we_missing_objects: vec![already_known, missing],
+            peer_missing_objects: vec![already_known, missing],
+            we_missing_objects: vec![peer_missing],
             timestamp: 1_000,
         };
         let payload =
@@ -7128,6 +7130,136 @@ mod tests {
         assert_eq!(followup.request.object_ids, vec![missing]);
         assert!(followup.request.symbols.is_empty());
         assert_eq!(followup.request.timestamp, 1_000);
+    }
+
+    #[test]
+    fn reconciliation_fetches_remote_objects_and_stops_after_catch_up() {
+        fcp_async_core::runtime::block_on_sync(async {
+            let zone_id = ZoneId::work();
+            let mut verifier = fcp_store::KeyedObjectIdVerifier::default();
+            verifier.insert(zone_id.clone(), ObjectIdKey::from_bytes([0x99; 32]));
+            let mut requester = test_node_with_verifier("requester", verifier.clone());
+            let mut responder = test_node_with_verifier("responder", verifier);
+            enroll_fetch_peer(&mut requester, "responder", &zone_id);
+            enroll_fetch_peer(&mut responder, "requester", &zone_id);
+
+            let shared = test_stored_object(&zone_id, "shared", b"shared payload");
+            let requester_only =
+                test_stored_object(&zone_id, "requester-only", b"local payload");
+            let responder_only =
+                test_stored_object(&zone_id, "responder-only", b"remote payload");
+            for (node, unique) in [
+                (&mut requester, &requester_only),
+                (&mut responder, &responder_only),
+            ] {
+                for object in [&shared, unique] {
+                    node.object_store.put(object.clone()).await.unwrap();
+                    assert!(node.announce_object(
+                        &zone_id,
+                        &object.object_id,
+                        ObjectAdmissionClass::Admitted,
+                        50_000,
+                    ));
+                }
+            }
+
+            // Exercise the producer and consumer together through byte admission.
+            // A hand-written response can accidentally invert both lists and
+            // conceal a failure to fetch any real missing data.
+            {
+                let receiver = &mut requester;
+                let donor = &mut responder;
+                let expected = &responder_only;
+                let summary = receiver
+                    .gossip
+                    .create_summary(&zone_id, EpochId::new("epoch-1"))
+                    .unwrap();
+                let request = ReconcileRequest {
+                    from: receiver.local_node_ts.clone(),
+                    zone_id: zone_id.clone(),
+                    iblt: summary.iblt,
+                    object_filter_digest: summary.object_filter_digest,
+                    symbol_filter_digest: summary.symbol_filter_digest,
+                    timestamp: 50,
+                };
+                let wire = serde_json::to_vec(&GossipMessage::ReconcileRequest(request)).unwrap();
+                let response = donor
+                    .dispatch_gossip_payload(&wire, 50)
+                    .unwrap()
+                    .reconcile_response
+                    .unwrap();
+                assert_eq!(response.peer_missing_objects, vec![expected.object_id]);
+                assert_eq!(response.we_missing_objects, vec![requester_only.object_id]);
+                let wire = serde_json::to_vec(&GossipMessage::ReconcileResponse(response.clone()))
+                    .unwrap();
+                let followup = receiver
+                    .dispatch_gossip_payload(&wire, 50)
+                    .unwrap()
+                    .followup_request
+                    .expect("requester must fetch the donor's additional object");
+                assert_eq!(followup.peer, donor.local_node_ts);
+                assert_eq!(followup.request.object_ids, vec![expected.object_id]);
+
+                let wire = serde_json::to_vec(&GossipMessage::Request(followup.request)).unwrap();
+                let reply = donor
+                    .dispatch_gossip_payload_with_fetch_reply(&wire, 50)
+                    .await
+                    .unwrap()
+                    .fetch_reply
+                    .unwrap();
+                let plan = receiver
+                    .handle_gossip_response(reply.response, 50)
+                    .unwrap()
+                    .unwrap();
+                let applied = receiver
+                    .apply_gossip_fetch_payload(
+                        &plan,
+                        reply.payload.objects,
+                        reply.payload.symbols,
+                        50_001,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(applied.objects_applied, vec![expected.object_id]);
+                let stored = receiver.object_store.get(&expected.object_id).await.unwrap();
+                assert_eq!(stored.body, expected.body);
+                assert!(
+                    receiver
+                        .handle_reconcile_response(response, 50)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+
+            // After catch-up, the donor has nothing else the requester lacks.
+            let summary = requester
+                .gossip
+                .create_summary(&zone_id, EpochId::new("epoch-1"))
+                .unwrap();
+            let response = responder
+                .handle_reconcile_request(
+                    ReconcileRequest {
+                        from: requester.local_node_ts.clone(),
+                        zone_id: zone_id.clone(),
+                        iblt: summary.iblt,
+                        object_filter_digest: summary.object_filter_digest,
+                        symbol_filter_digest: summary.symbol_filter_digest,
+                        timestamp: 50,
+                    },
+                    50,
+                )
+                .unwrap()
+                .unwrap();
+            assert!(response.peer_missing_objects.is_empty());
+            assert_eq!(response.we_missing_objects, vec![requester_only.object_id]);
+            assert!(
+                requester
+                    .handle_reconcile_response(response, 50)
+                    .unwrap()
+                    .is_none()
+            );
+        })
+        .expect("runtime");
     }
 
     #[test]
