@@ -25882,7 +25882,8 @@ fn classify_action_family(capability: &str) -> String {
 
 fn template_dispatch_host(args: &TemplateArgs, host: &str) -> Result<DispatchOutcome> {
     let client = HostAdminClient::new(host)?;
-    let (catalog, _) = client.catalog(None)?;
+    let (catalog, ready_introspection) =
+        client.introspection_catalog_for(Some(&args.connector))?;
     let connector = match catalog.resolve_connector(&args.connector) {
         Ok(connector) => connector,
         Err(error) => {
@@ -25893,7 +25894,10 @@ fn template_dispatch_host(args: &TemplateArgs, host: &str) -> Result<DispatchOut
             ));
         }
     };
-    let introspection = client.introspect(connector.summary.id.as_str())?;
+    let introspection = match ready_introspection {
+        Some(response) => response,
+        None => client.introspect(connector.summary.id.as_str())?,
+    };
     let operation = match resolve_host_tool(&introspection.tools, &args.operation) {
         Ok(operation) => operation,
         Err(error) => {
@@ -26071,7 +26075,8 @@ fn template_dispatch(args: &TemplateArgs, host: Option<&str>) -> Result<Dispatch
 
 fn validate_dispatch_host(args: &ValidateArgs, host: &str) -> Result<DispatchOutcome> {
     let client = HostAdminClient::new(host)?;
-    let (catalog, _) = client.catalog(None)?;
+    let (catalog, ready_introspection) =
+        client.introspection_catalog_for(Some(&args.connector))?;
     let connector = match catalog.resolve_connector(&args.connector) {
         Ok(connector) => connector,
         Err(error) => {
@@ -26082,7 +26087,10 @@ fn validate_dispatch_host(args: &ValidateArgs, host: &str) -> Result<DispatchOut
             ));
         }
     };
-    let introspection = client.introspect(connector.summary.id.as_str())?;
+    let introspection = match ready_introspection {
+        Some(response) => response,
+        None => client.introspect(connector.summary.id.as_str())?,
+    };
     let operation = match resolve_host_tool(&introspection.tools, &args.operation) {
         Ok(operation) => operation,
         Err(error) => {
@@ -46306,7 +46314,7 @@ deny_ptrace = true
     fn qualified_connector_commands_read_only_the_selected_connector() {
         let id = "fcp.github:enterprise:v1";
         let token = test_capability_token_arg();
-        for command in ["show", "schema", "ops", "examples", "preflight", "invoke"] {
+        for command in ["show", "schema", "ops", "examples", "template", "validate", "preflight", "invoke"] {
             let mut routes = Vec::new();
             if matches!(command, "show" | "schema") {
                 routes.push((format!("GET /rpc/connectors/{id}"), mock_inventory_response_json()));
@@ -46320,12 +46328,17 @@ deny_ptrace = true
             }
             let (host, server) = spawn_mock_host_sequence(routes);
             let mut args = vec!["fwc", "--json", "--host", host.as_str(), command, id];
-            if matches!(command, "preflight" | "invoke") {
+            if matches!(command, "template" | "validate" | "preflight" | "invoke") {
+                args.push("issues.create");
+            }
+            if matches!(command, "validate" | "preflight" | "invoke") {
                 args.extend([
-                    "issues.create", "--input",
+                    "--input",
                     r#"{"owner":"octocat","repo":"hello-world","title":"Bug report"}"#,
-                    "--capability-token", token.as_str(),
                 ]);
+            }
+            if matches!(command, "preflight" | "invoke") {
+                args.extend(["--capability-token", token.as_str()]);
             }
             let (exit, payload) = execute_json(&args);
             server.join().unwrap();
@@ -76081,7 +76094,7 @@ require_attestation_types = ["in-toto"]"#,
                     mock_invoke_response_json(json!({"number": 43})),
                 ),
             ])),
-            8,
+            6,
         );
         let mut keys = Vec::new();
         for _ in 0..2 {
@@ -76146,7 +76159,7 @@ require_attestation_types = ["in-toto"]"#,
                 "POST /rpc/preflight".to_owned(),
                 mock_preflight_response_json(false),
             )])),
-            3,
+            2,
         );
         let (exit_code, payload) = execute_json(&[
             "fwc",
@@ -76322,7 +76335,7 @@ require_attestation_types = ["in-toto"]"#,
                     json!({"unexpected": "replay-host-body-secret"}),
                 ),
             ])),
-            4,
+            3,
         );
         let (exit_code, payload) = execute_json(&[
             "fwc",

@@ -4903,11 +4903,14 @@ fn remote_connector_show_and_schema_use_the_live_catalog() {
         vec!["show", connector_id],
         vec!["schema", "test.mesh-remote", "mesh.echo"],
     ] {
-        let (host, server) = spawn_mock_host_sequence(vec![
-            (
+        let mut routes = Vec::new();
+        if command[1] != connector_id {
+            routes.push((
                 "POST /rpc/discover".to_owned(),
                 mock_discovery_response_json(std::slice::from_ref(&connector)),
-            ),
+            ));
+        }
+        routes.extend([
             (
                 format!("GET /rpc/connectors/{connector_id}"),
                 json!({ "connector": connector, "registry_version": 7 }),
@@ -4917,6 +4920,7 @@ fn remote_connector_show_and_schema_use_the_live_catalog() {
                 mock_introspection_response_json(&connector, std::slice::from_ref(&tool)),
             ),
         ]);
+        let (host, server) = spawn_mock_host_sequence(routes);
         let mut args = vec!["--json", "--host", &host];
         args.extend(command);
         args.extend(["--require-source", "mesh-or-host"]);
