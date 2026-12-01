@@ -1288,7 +1288,10 @@ pub struct ReconcileResponse {
     pub from: TailscaleNodeId,
     /// Zone.
     pub zone_id: ZoneId,
-    /// Objects we have that peer is missing (bounded).
+    /// Objects we have that peer may be missing (bounded).
+    ///
+    /// If the IBLT is overloaded, this is an incremental page of admitted
+    /// availability hints. Recipients must filter objects they already have.
     pub peer_missing_objects: Vec<ObjectId>,
     /// Objects peer has that we're missing (bounded).
     pub we_missing_objects: Vec<ObjectId>,
@@ -1798,10 +1801,19 @@ pub struct MeshGossip {
     zone_states: HashMap<ZoneId, GossipState>,
     /// Known peer states.
     peer_states: HashMap<TailscaleNodeId, PeerGossipState>,
+    /// Bounded progress through admitted inventories when IBLT peeling stalls.
+    /// Cursors are independent for each peer and zone.
+    reconciliation_cursors: HashMap<(TailscaleNodeId, ZoneId), ReconciliationCursor>,
     /// Last successful direct revocation-push fanout per zone, in ms.
     last_priority_push_at_ms: HashMap<ZoneId, u64>,
     /// Configuration.
     config: GossipConfig,
+}
+
+#[derive(Debug)]
+struct ReconciliationCursor {
+    after: ObjectId,
+    last_used: u64,
 }
 
 /// Gossip configuration.
@@ -1850,6 +1862,8 @@ pub struct GossipConfig {
     /// `MeshGossip::handle_summary` doc) can inflate the map to exhaust
     /// memory within a single TTL window, before `prune_stale_peers` runs.
     /// This cap bounds that growth regardless of pruning cadence.
+    /// It also bounds the number of active fallback reconciliation cursors
+    /// across all peer/zone pairs. Zero disables cursor retention and fallback.
     ///
     /// Default: 4096, sized well above realistic zone peer counts and
     /// below the point where peer-state book-keeping dominates memory on
@@ -2081,6 +2095,7 @@ impl MeshGossip {
             local_node,
             zone_states: HashMap::new(),
             peer_states: HashMap::new(),
+            reconciliation_cursors: HashMap::new(),
             last_priority_push_at_ms: HashMap::new(),
             config,
         }
@@ -2702,11 +2717,16 @@ impl MeshGossip {
     ///
     /// Returns a bounded `ReconcileResponse` identifying objects each side is
     /// missing. When the IBLT decode is incomplete (peel stalls), the response
-    /// lists only the objects recovered before stalling — the caller should
-    /// fall back to paginated list exchange for the remainder.
+    /// lists the next bounded page of admitted objects instead. Existing
+    /// request/fetch callers filter local objects and fetch the remainder.
+    /// Repeated anti-entropy rounds advance a separate cursor for each peer
+    /// and zone, wrapping at the end so failed transfers can be retried.
+    ///
+    /// Callers must authenticate the peer and its zone access before invoking
+    /// this state mutator. [`crate::node::MeshNode`] does so before dispatch.
     #[must_use]
     pub fn reconcile_zone_iblt(
-        &self,
+        &mut self,
         zone_id: &ZoneId,
         peer_id: &TailscaleNodeId,
         peer_iblt: &Iblt,
@@ -2742,8 +2762,14 @@ impl MeshGossip {
             decode_us,
         );
 
-        let max_objects = MAX_OBJECT_IDS_PER_REQUEST;
-        let peer_missing: Vec<ObjectId> = result.only_left.into_iter().take(max_objects).collect();
+        let max_objects = self.max_objects_per_request();
+        let peer_missing: Vec<ObjectId> = if complete {
+            self.reconciliation_cursors
+                .remove(&(peer_id.clone(), zone_id.clone()));
+            result.only_left.into_iter().take(max_objects).collect()
+        } else {
+            self.next_reconciliation_page(zone_id, peer_id, max_objects, now)
+        };
         let we_missing: Vec<ObjectId> = result.only_right.into_iter().take(max_objects).collect();
 
         if complete {
@@ -2782,7 +2808,7 @@ impl MeshGossip {
                 remaining_cells = remaining_nonzero_cells,
                 peer_missing_count = peer_missing.len(),
                 we_missing_count = we_missing.len(),
-                "IBLT peel incomplete — caller should fall back to paginated list exchange"
+                "IBLT peel incomplete; advancing bounded admitted-object page"
             );
         }
 
@@ -2793,6 +2819,73 @@ impl MeshGossip {
             we_missing_objects: we_missing,
             timestamp: now,
         })
+    }
+
+    fn next_reconciliation_page(
+        &mut self,
+        zone_id: &ZoneId,
+        peer_id: &TailscaleNodeId,
+        limit: usize,
+        now: u64,
+    ) -> Vec<ObjectId> {
+        if limit == 0 || self.config.max_peer_states == 0 {
+            return Vec::new();
+        }
+        let key = (peer_id.clone(), zone_id.clone());
+        let after = self
+            .reconciliation_cursors
+            .get(&key)
+            .filter(|cursor| now.saturating_sub(cursor.last_used) <= self.config.summary_ttl_secs)
+            .map(|cursor| cursor.after);
+        let Some(state) = self.zone_states.get(zone_id) else {
+            return Vec::new();
+        };
+        // Range lookup is O(log inventory + page size), even for a large
+        // zone. Advancing past every advertised ID also handles pages that
+        // the requester already possesses without getting stuck on them.
+        let mut page: Vec<_> = after.map_or_else(Vec::new, |after| {
+            state
+                .admitted_objects
+                .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
+                .take(limit)
+                .copied()
+                .collect()
+        });
+        if page.is_empty() {
+            page.extend(state.admitted_objects.iter().take(limit).copied());
+        }
+        if let Some(after) = page.last().copied() {
+            if !self.reconciliation_cursors.contains_key(&key)
+                && self.reconciliation_cursors.len() >= self.config.max_peer_states
+            {
+                // Losing a cursor only restarts a scan; it never authorizes
+                // an object. Break timestamp ties deterministically.
+                let oldest = self
+                    .reconciliation_cursors
+                    .iter()
+                    .min_by(|(left_key, left), (right_key, right)| {
+                        (left.last_used, left_key.0.as_str(), left_key.1.as_str()).cmp(&(
+                            right.last_used,
+                            right_key.0.as_str(),
+                            right_key.1.as_str(),
+                        ))
+                    })
+                    .map(|(key, _)| key.clone());
+                if let Some(oldest) = oldest {
+                    self.reconciliation_cursors.remove(&oldest);
+                }
+            }
+            self.reconciliation_cursors.insert(
+                key,
+                ReconciliationCursor {
+                    after,
+                    last_used: now,
+                },
+            );
+        } else {
+            self.reconciliation_cursors.remove(&key);
+        }
+        page
     }
 
     /// Get stats for a zone.
@@ -2828,6 +2921,8 @@ impl MeshGossip {
     pub fn prune_stale_peers(&mut self, now: u64) -> usize {
         let ttl_secs = self.config.summary_ttl_secs;
         let mut removed = 0usize;
+        self.reconciliation_cursors
+            .retain(|_, cursor| now.saturating_sub(cursor.last_used) <= ttl_secs);
 
         self.peer_states.retain(|peer_id, state| {
             let stale = state.is_stale(now, ttl_secs);
@@ -5348,8 +5443,158 @@ mod tests {
     }
 
     #[test]
+    fn fallback_reconciliation_pages_wrap_and_exclude_quarantine() {
+        let config = GossipConfig {
+            reconciliation_batch_size: 1,
+            max_objects_per_request: 7,
+            ..GossipConfig::default()
+        };
+        let mut gossip = MeshGossip::new(test_node("donor"), config);
+        let zone = test_zone();
+        let peer = test_node("receiver");
+        let ids: BTreeSet<_> = (0..128)
+            .map(|i| test_object_id(&format!("page-object-{i}")))
+            .collect();
+        for id in &ids {
+            gossip.announce_object(&zone, id, ObjectAdmissionClass::Admitted, 1);
+        }
+        let quarantined = test_object_id("quarantined-page-object");
+        gossip.announce_object(&zone, &quarantined, ObjectAdmissionClass::Quarantined, 1);
+        let empty_peer = Iblt::with_expected_difference(1);
+        assert!(
+            !gossip.zone_states[&zone]
+                .reconcile_with_peer_iblt(&empty_peer, 1)
+                .unwrap()
+                .complete,
+            "fixture must overload the IBLT"
+        );
+
+        let ordered: Vec<_> = ids.iter().copied().collect();
+        for expected in ordered.chunks(7) {
+            let response = gossip
+                .reconcile_zone_iblt(&zone, &peer, &empty_peer, 1, 10)
+                .unwrap();
+            assert_eq!(response.peer_missing_objects.as_slice(), expected);
+            assert!(!response.peer_missing_objects.contains(&quarantined));
+            assert!(response.we_missing_objects.is_empty());
+        }
+        // No transfer acknowledgement is required for progress. A lost page
+        // becomes discoverable again when the next inventory scan wraps.
+        let wrapped = gossip
+            .reconcile_zone_iblt(&zone, &peer, &empty_peer, 1, 10)
+            .unwrap();
+        assert_eq!(wrapped.peer_missing_objects, ordered[..7]);
+        assert_eq!(gossip.reconciliation_cursors.len(), 1);
+
+        let complete_peer = gossip.build_zone_iblt(&zone, 1).unwrap();
+        let converged = gossip
+            .reconcile_zone_iblt(&zone, &peer, &complete_peer, 1, 11)
+            .unwrap();
+        assert!(converged.peer_missing_objects.is_empty());
+        assert!(gossip.reconciliation_cursors.is_empty());
+        let restarted = gossip
+            .reconcile_zone_iblt(&zone, &peer, &empty_peer, 1, 12)
+            .unwrap();
+        assert_eq!(restarted.peer_missing_objects, ordered[..7]);
+    }
+
+    #[test]
+    fn fallback_reconciliation_isolates_zones_and_bounds_cursor_state() {
+        let config = GossipConfig {
+            reconciliation_batch_size: 1,
+            max_objects_per_request: 5,
+            max_peer_states: 2,
+            summary_ttl_secs: 30,
+            ..GossipConfig::default()
+        };
+        let mut gossip = MeshGossip::new(test_node("donor"), config);
+        let work = ZoneId::work();
+        let owner = ZoneId::owner();
+        let ids: BTreeSet<_> = (0..128)
+            .map(|i| test_object_id(&format!("isolated-page-{i}")))
+            .collect();
+        for zone in [&work, &owner] {
+            for id in &ids {
+                gossip.announce_object(zone, id, ObjectAdmissionClass::Admitted, 1);
+            }
+        }
+        let ordered: Vec<_> = ids.into_iter().collect();
+        let empty_peer = Iblt::with_expected_difference(1);
+        let peer_a = test_node("peer-a");
+        let peer_b = test_node("peer-b");
+        for (zone, now) in [(&work, 10), (&owner, 11)] {
+            let response = gossip
+                .reconcile_zone_iblt(zone, &peer_a, &empty_peer, 1, now)
+                .unwrap();
+            assert_eq!(response.peer_missing_objects, ordered[..5]);
+        }
+        let second_work = gossip
+            .reconcile_zone_iblt(&work, &peer_a, &empty_peer, 1, 12)
+            .unwrap();
+        assert_eq!(second_work.peer_missing_objects, ordered[5..10]);
+
+        let new_peer = gossip
+            .reconcile_zone_iblt(&work, &peer_b, &empty_peer, 1, 13)
+            .unwrap();
+        assert_eq!(new_peer.peer_missing_objects, ordered[..5]);
+        assert_eq!(gossip.reconciliation_cursors.len(), 2);
+        assert!(
+            !gossip
+                .reconciliation_cursors
+                .contains_key(&(peer_a.clone(), owner.clone())),
+            "the oldest peer/zone cursor must be evicted"
+        );
+        let next_work = gossip
+            .reconcile_zone_iblt(&work, &peer_a, &empty_peer, 1, 14)
+            .unwrap();
+        assert_eq!(next_work.peer_missing_objects, ordered[10..15]);
+
+        gossip.prune_stale_peers(45);
+        assert!(gossip.reconciliation_cursors.is_empty());
+        let after_expiry = gossip
+            .reconcile_zone_iblt(&work, &peer_a, &empty_peer, 1, 46)
+            .unwrap();
+        assert_eq!(after_expiry.peer_missing_objects, ordered[..5]);
+    }
+
+    #[test]
+    fn fallback_reconciliation_respects_disabled_budgets() {
+        for (max_objects_per_request, max_peer_states) in [(0, 2), (7, 0)] {
+            let mut gossip = MeshGossip::new(
+                test_node("donor"),
+                GossipConfig {
+                    reconciliation_batch_size: 1,
+                    max_objects_per_request,
+                    max_peer_states,
+                    ..GossipConfig::default()
+                },
+            );
+            let zone = test_zone();
+            for i in 0..128 {
+                gossip.announce_object(
+                    &zone,
+                    &test_object_id(&format!("disabled-page-{i}")),
+                    ObjectAdmissionClass::Admitted,
+                    1,
+                );
+            }
+            let response = gossip
+                .reconcile_zone_iblt(
+                    &zone,
+                    &test_node("peer"),
+                    &Iblt::with_expected_difference(1),
+                    1,
+                    10,
+                )
+                .unwrap();
+            assert!(response.peer_missing_objects.is_empty());
+            assert!(gossip.reconciliation_cursors.is_empty());
+        }
+    }
+
+    #[test]
     fn mesh_gossip_reconcile_unknown_zone_returns_none() {
-        let gossip = MeshGossip::with_defaults(test_node("local"));
+        let mut gossip = MeshGossip::with_defaults(test_node("local"));
         let iblt = Iblt::with_expected_difference(0);
         let result = gossip.reconcile_zone_iblt(&ZoneId::owner(), &test_node("peer"), &iblt, 0, 1);
         assert!(result.is_none(), "unknown zone should return None");

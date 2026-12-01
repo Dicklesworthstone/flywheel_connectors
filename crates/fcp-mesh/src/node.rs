@@ -7263,6 +7263,174 @@ mod tests {
     }
 
     #[test]
+    fn reconciliation_recovers_large_partition_through_bounded_fetch_rounds() {
+        fcp_async_core::runtime::block_on_sync(async {
+            let zone_id = ZoneId::work();
+            let mut verifier = fcp_store::KeyedObjectIdVerifier::default();
+            verifier.insert(zone_id.clone(), ObjectIdKey::from_bytes([0x99; 32]));
+            let mut requester = test_node_with_verifier("requester", verifier.clone());
+            let mut responder = test_node_with_verifier("responder", verifier);
+            let config = GossipConfig {
+                reconciliation_batch_size: 1,
+                max_objects_per_request: 7,
+                ..GossipConfig::default()
+            };
+            requester.gossip = MeshGossip::new(requester.local_node_ts.clone(), config.clone());
+            responder.gossip = MeshGossip::new(responder.local_node_ts.clone(), config);
+            enroll_fetch_peer(&mut requester, "responder", &zone_id);
+            enroll_fetch_peer(&mut responder, "requester", &zone_id);
+
+            let mut objects: Vec<_> = (0..160)
+                .map(|i| {
+                    test_stored_object(&zone_id, &format!("partition-object-{i}"), b"durable bytes")
+                })
+                .collect();
+            objects.sort_by_key(|object| object.object_id);
+            for object in &objects {
+                responder.object_store.put(object.clone()).await.unwrap();
+                responder.announce_object(
+                    &zone_id,
+                    &object.object_id,
+                    ObjectAdmissionClass::Admitted,
+                    50_000,
+                );
+            }
+            // The first two fallback pages contain nothing new. They must
+            // still advance, or the missing tail of the inventory is lost.
+            for object in objects.iter().take(14) {
+                requester.object_store.put(object.clone()).await.unwrap();
+                requester.announce_object(
+                    &zone_id,
+                    &object.object_id,
+                    ObjectAdmissionClass::Admitted,
+                    50_000,
+                );
+            }
+            let quarantined = test_stored_object(&zone_id, "quarantined-partition", b"untrusted");
+            responder.announce_object(
+                &zone_id,
+                &quarantined.object_id,
+                ObjectAdmissionClass::Quarantined,
+                50_000,
+            );
+
+            let mut dropped_transfer = false;
+            let mut converged = false;
+            for round in 0..80_u64 {
+                let now = 50 + round;
+                let summary = requester
+                    .gossip
+                    .create_summary(&zone_id, EpochId::new("epoch-1"))
+                    .unwrap();
+                let request = ReconcileRequest {
+                    from: requester.local_node_ts.clone(),
+                    zone_id: zone_id.clone(),
+                    iblt: summary.iblt,
+                    object_filter_digest: summary.object_filter_digest,
+                    symbol_filter_digest: summary.symbol_filter_digest,
+                    timestamp: now,
+                };
+                let wire =
+                    serde_json::to_vec(&GossipMessage::ReconcileRequest(request.clone())).unwrap();
+                let response = responder
+                    .dispatch_gossip_payload(&wire, now)
+                    .unwrap()
+                    .reconcile_response
+                    .unwrap();
+                assert!(response.peer_missing_objects.len() <= 7);
+                assert!(
+                    !response
+                        .peer_missing_objects
+                        .contains(&quarantined.object_id)
+                );
+                if round < 2 {
+                    let start = usize::try_from(round).unwrap() * 7;
+                    let expected: Vec<_> = objects[start..start + 7]
+                        .iter()
+                        .map(|object| object.object_id)
+                        .collect();
+                    assert_eq!(response.peer_missing_objects, expected);
+                }
+                if round == 0 {
+                    let mut denied = request.clone();
+                    denied.zone_id = ZoneId::owner();
+                    let wire =
+                        serde_json::to_vec(&GossipMessage::ReconcileRequest(denied)).unwrap();
+                    assert!(matches!(
+                        responder.dispatch_gossip_payload(&wire, now),
+                        Err(MeshNodeError::UnauthorizedZone { .. })
+                    ));
+                    let mut malformed = request;
+                    malformed.iblt.clear();
+                    let wire =
+                        serde_json::to_vec(&GossipMessage::ReconcileRequest(malformed)).unwrap();
+                    assert!(matches!(
+                        responder.dispatch_gossip_payload(&wire, now),
+                        Err(MeshNodeError::GossipDecode(_))
+                    ));
+                }
+                let wire =
+                    serde_json::to_vec(&GossipMessage::ReconcileResponse(response)).unwrap();
+                let followup = requester
+                    .dispatch_gossip_payload(&wire, now)
+                    .unwrap()
+                    .followup_request;
+                if round < 2 {
+                    assert!(followup.is_none(), "already-owned pages must be filtered");
+                }
+                let Some(followup) = followup else {
+                    if objects
+                        .iter()
+                        .all(|object| requester.gossip.has_object(&zone_id, &object.object_id))
+                    {
+                        converged = true;
+                        break;
+                    }
+                    continue;
+                };
+                assert!(followup.request.object_ids.len() <= 7);
+                if !dropped_transfer {
+                    dropped_transfer = true;
+                    continue;
+                }
+
+                let wire = serde_json::to_vec(&GossipMessage::Request(followup.request)).unwrap();
+                let reply = responder
+                    .dispatch_gossip_payload_with_fetch_reply(&wire, now)
+                    .await
+                    .unwrap()
+                    .fetch_reply
+                    .unwrap();
+                let plan = requester
+                    .handle_gossip_response(reply.response, now)
+                    .unwrap()
+                    .unwrap();
+                requester
+                    .apply_gossip_fetch_payload(
+                        &plan,
+                        reply.payload.objects,
+                        reply.payload.symbols,
+                        now * 1000,
+                    )
+                    .await
+                    .unwrap();
+            }
+            assert!(dropped_transfer, "exercise recovery after a lost transfer");
+            assert!(converged, "bounded fallback rounds must recover the partition");
+            for expected in &objects {
+                let stored = requester
+                    .object_store
+                    .get(&expected.object_id)
+                    .await
+                    .unwrap();
+                assert_eq!(stored.body, expected.body);
+            }
+            assert!(!requester.gossip.has_object(&zone_id, &quarantined.object_id));
+        })
+        .expect("runtime");
+    }
+
+    #[test]
     fn dispatch_gossip_payload_rejects_request_from_unknown_peer_without_peer_state() {
         let mut node = test_node("node-1");
         let request = GossipRequest::for_objects(
