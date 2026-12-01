@@ -63,22 +63,9 @@ impl OperationContractSet {
         input_schema: &Value,
         output_schema: &Value,
     ) -> FcpResult<Self> {
-        let compile = |schema: &Value| {
-            check_dynamic_schema_bounds(schema)?;
-            jsonschema::options()
-                .with_retriever(LocalOnly)
-                .with_pattern_options(
-                    jsonschema::PatternOptions::regex()
-                        .size_limit(64 * 1024)
-                        .dfa_size_limit(64 * 1024),
-                )
-                .build(schema)
-                .map(Arc::new)
-                .map_err(|_| invalid_dynamic_contract())
-        };
         let contract = CompiledOperation {
-            input: compile(input_schema)?,
-            output: compile(output_schema)?,
+            input: Arc::new(compile_dynamic_schema(input_schema)?),
+            output: Arc::new(compile_dynamic_schema(output_schema)?),
         };
         Ok(Self {
             operations: BTreeMap::from([(operation.as_str().to_owned(), contract)]),
@@ -220,6 +207,27 @@ impl OperationContractSet {
         }
         Ok(())
     }
+}
+
+/// Compile one schema from a connector for local validation without external retrieval.
+///
+/// Applies the same representation limits and non-backtracking pattern settings
+/// as [`OperationContractSet::from_operation_schemas`]. Retain the compiled
+/// validator when checking multiple values against the same schema.
+///
+/// # Errors
+/// Returns a redacted error for invalid, unsupported or excessive schemas.
+pub fn compile_dynamic_schema(schema: &Value) -> FcpResult<Validator> {
+    check_dynamic_schema_bounds(schema)?;
+    jsonschema::options()
+        .with_retriever(LocalOnly)
+        .with_pattern_options(
+            jsonschema::PatternOptions::regex()
+                .size_limit(64 * 1024)
+                .dfa_size_limit(64 * 1024),
+        )
+        .build(schema)
+        .map_err(|_| invalid_dynamic_contract())
 }
 
 fn check_dynamic_schema_bounds(schema: &Value) -> FcpResult<()> {

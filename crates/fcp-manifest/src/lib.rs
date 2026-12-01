@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod operation_contracts;
-pub use operation_contracts::OperationContractSet;
+pub use operation_contracts::{OperationContractSet, compile_dynamic_schema};
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;

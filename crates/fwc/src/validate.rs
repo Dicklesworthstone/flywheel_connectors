@@ -3,6 +3,7 @@
 //! Validates operation inputs against JSON Schema BEFORE sending to the
 //! connector, catching errors locally and producing actionable fix suggestions.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 use serde::Serialize;
@@ -31,6 +32,13 @@ impl ValidationResult {
     }
 }
 
+// Homogeneous batches validate each item against the same discovered schema.
+// Cache by the full schema, so a changed connector contract takes effect even
+// when the connector and operation IDs stay the same.
+thread_local! {
+    static LAST_SCHEMA: RefCell<Option<(Value, jsonschema::Validator)>> = const { RefCell::new(None) };
+}
+
 /// Validate an input value against a JSON Schema.
 pub fn validate(input: &Value, schema: &Value) -> ValidationResult {
     validate_partial(input, schema, &BTreeSet::new())
@@ -48,9 +56,53 @@ pub fn validate_partial(
     schema: &Value,
     deferred_paths: &BTreeSet<Vec<String>>,
 ) -> ValidationResult {
-    let mut errors = Vec::new();
-    validate_value(input, schema, &[], &[], deferred_paths, &mut errors);
-    ValidationResult { errors }
+    LAST_SCHEMA.with_borrow_mut(|cached| {
+        if cached
+            .as_ref()
+            .is_none_or(|(previous, _)| previous != schema)
+        {
+            let Ok(validator) = fcp_manifest::compile_dynamic_schema(schema) else {
+                return ValidationResult {
+                    errors: vec![ValidationError {
+                        path: "<root>".to_owned(),
+                        message: "operation input schema could not be validated locally".to_owned(),
+                        suggestion: "inspect the connector schema for invalid constraints, external references or excessive size".to_owned(),
+                    }],
+                };
+            };
+            *cached = Some((schema.clone(), validator));
+        }
+        let (_, validator) = cached.as_ref().expect("schema compiled above");
+
+        // A projection can temporarily violate oneOf, enum, or a conditional
+        // branch. Only the resolved payload can be checked against the entire
+        // contract. For projections keep the known-field diagnostics below.
+        let failure = if deferred_paths.is_empty() {
+            match validator.validate(input) {
+                Ok(()) => return ValidationResult { errors: Vec::new() },
+                Err(error) => Some(error),
+            }
+        } else {
+            None
+        };
+        let mut errors = Vec::new();
+        validate_value(input, schema, &[], &[], deferred_paths, &mut errors);
+        if errors.is_empty()
+            && let Some(error) = failure
+        {
+            let path = error.instance_path().to_string();
+            errors.push(ValidationError {
+                path: if path.is_empty() {
+                    "<root>".to_owned()
+                } else {
+                    path
+                },
+                message: error.masked().to_string(),
+                suggestion: "check the input against the selected operation's schema".to_owned(),
+            });
+        }
+        ValidationResult { errors }
+    })
 }
 
 fn validate_value(
@@ -246,20 +298,25 @@ fn validate_array(
 }
 
 fn validate_string(s: &str, schema: &Value, path: &str, errors: &mut Vec<ValidationError>) {
+    // JSON Schema lengths count Unicode scalar values, including in previews.
+    if schema.get("minLength").is_none() && schema.get("maxLength").is_none() {
+        return;
+    }
+    let length = s.chars().count();
     if let Some(min_len) = schema.get("minLength").and_then(Value::as_u64) {
-        if (s.len() as u64) < min_len {
+        if (length as u64) < min_len {
             errors.push(ValidationError {
                 path: path.to_string(),
-                message: format!("string too short: {} chars, minimum {min_len}", s.len()),
+                message: format!("string too short: {length} chars, minimum {min_len}"),
                 suggestion: format!("provide at least {min_len} characters"),
             });
         }
     }
     if let Some(max_len) = schema.get("maxLength").and_then(Value::as_u64) {
-        if (s.len() as u64) > max_len {
+        if (length as u64) > max_len {
             errors.push(ValidationError {
                 path: path.to_string(),
-                message: format!("string too long: {} chars, maximum {max_len}", s.len()),
+                message: format!("string too long: {length} chars, maximum {max_len}"),
                 suggestion: format!("shorten to at most {max_len} characters"),
             });
         }
@@ -290,7 +347,9 @@ fn validate_number(n: f64, schema: &Value, path: &str, errors: &mut Vec<Validati
 fn type_matches(value: &Value, expected: &str) -> bool {
     match expected {
         "string" => value.is_string(),
-        "integer" => value.is_i64() || value.is_u64(),
+        "integer" => {
+            value.is_i64() || value.is_u64() || value.as_f64().is_some_and(|n| n.fract() == 0.0)
+        }
         "number" => value.is_number(),
         "boolean" => value.is_boolean(),
         "object" => value.is_object(),
@@ -1300,7 +1359,78 @@ mod tests {
         assert!(result.errors[0].path.contains("[1]"));
     }
 
-    // ── Extra properties (no additionalProperties enforcement) ─────
+    fn manifest_input_schema(source: &str, operation: &str) -> Value {
+        let manifest = source.parse::<toml::Table>().unwrap();
+        serde_json::to_value(&manifest["provides"]["operations"][operation]["input_schema"]).unwrap()
+    }
+
+    #[test]
+    fn gmail_and_slack_inputs_obey_the_shipped_alternative_schemas() {
+        let gmail = manifest_input_schema(
+            include_str!("../../../connectors/gmail/manifest.toml"),
+            "gmail.send_message",
+        );
+        assert!(!validate(&json!({"to": "recipient"}), &gmail).is_valid());
+        assert!(validate(&json!({"raw": "content"}), &gmail).is_valid());
+        assert!(
+            validate(&json!({"to": "recipient", "subject": "", "body": ""}), &gmail).is_valid()
+        );
+
+        let slack = manifest_input_schema(
+            include_str!("../../../connectors/slack/manifest.toml"),
+            "slack.upload_file",
+        );
+        let mut upload = json!({"channels": "C1", "resolved_content": "text"});
+        assert!(validate(&upload, &slack).is_valid());
+        upload["content_base64"] = json!("YQ==");
+        assert!(!validate(&upload, &slack).is_valid());
+    }
+
+    #[test]
+    fn closed_schemas_and_local_references_take_effect_when_contract_changes() {
+        let open = json!({"type": "object", "properties": {"id": {"type": "string"}}});
+        let mut closed = open.clone();
+        closed["additionalProperties"] = json!(false);
+        closed["$defs"] = json!({"id": {"pattern": "^x[0-9]+$"}});
+        closed["properties"]["id"]["$ref"] = json!("#/$defs/id");
+        let extra = json!({"id": "x2", "typo": true});
+        assert!(validate(&extra, &open).is_valid());
+        assert!(!validate(&extra, &closed).is_valid());
+        assert!(!validate(&json!({"id": "x"}), &closed).is_valid());
+        assert!(validate(&json!({"id": "x2"}), &closed).is_valid());
+        assert!(validate(&extra, &open).is_valid());
+    }
+
+    #[test]
+    fn unresolved_alternatives_wait_for_the_bound_input() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "choice": {"oneOf": [{"const": "text"}, {"type": "integer"}]},
+                "label": {"type": "string", "maxLength": 1}
+            }
+        });
+        let mut input = json!({"choice": null, "label": "é"});
+        let deferred = BTreeSet::from([vec!["choice".to_owned()]]);
+        assert!(validate_partial(&input, &schema, &deferred).is_valid());
+        assert!(!validate(&input, &schema).is_valid());
+        input["choice"] = json!("text");
+        assert!(validate(&input, &schema).is_valid());
+        input["label"] = json!("aa");
+        assert!(!validate_partial(&input, &schema, &deferred).is_valid());
+    }
+
+    #[test]
+    fn unresolvable_contract_is_an_error_even_for_a_deferred_value() {
+        let schema = json!({"$ref": "urn:unavailable:external-contract"});
+        for deferred in [BTreeSet::new(), BTreeSet::from([Vec::new()])] {
+            let result = validate_partial(&Value::Null, &schema, &deferred);
+            assert!(!result.is_valid());
+            assert!(!result.errors[0].message.contains("urn:"));
+        }
+    }
+
+    // ── Extra properties without an explicit restriction ──────────
 
     #[test]
     fn extra_properties_accepted() {

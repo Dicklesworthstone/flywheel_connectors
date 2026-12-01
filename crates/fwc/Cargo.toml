@@ -60,6 +60,7 @@ base64.workspace = true
 blake3.workspace = true
 hex.workspace = true
 ipnet = "2.9"
+jsonschema.workspace = true
 keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
@@ -76,7 +77,6 @@ zeroize.workspace = true
 
 [dev-dependencies]
 criterion = { workspace = true }
-jsonschema.workspace = true
 tempfile = "3"
 
 [[bench]]
