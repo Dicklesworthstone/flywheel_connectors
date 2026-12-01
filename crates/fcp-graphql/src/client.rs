@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use fcp_async_core::http::{HttpClient, HttpClientBuilder, Method};
+use fcp_async_core::http::{HttpClient, HttpClientBuilder, HttpClientError, Method};
 use fcp_async_core::{AsyncError, time};
 use futures_util::future::{BoxFuture, FutureExt, Shared};
 use serde::Serialize;
@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Number, Value};
 use tracing::debug;
 
-use crate::error::{GraphqlClientError, GraphqlError};
+use crate::error::{GraphqlClientError, GraphqlError, HttpErrorInfo};
 use crate::operation::{
     GraphqlBatchItem, GraphqlIntrospectionPolicy, GraphqlOperation, GraphqlQuery,
     GraphqlQueryLimits, GraphqlRequest, GraphqlResponse,
@@ -738,8 +738,11 @@ impl GraphqlClient {
                 errors: response.errors,
             });
         }
-        response.data.ok_or_else(|| GraphqlClientError::Protocol {
-            message: "missing GraphQL data".to_string(),
+        response.data.ok_or_else(|| {
+            GraphqlClientError::Protocol {
+                message: "missing GraphQL data".to_string(),
+            }
+            .with_unknown_outcome(!O::is_idempotent())
         })
     }
 
@@ -782,8 +785,30 @@ impl GraphqlClient {
         let body = serde_json::Value::Object(body_map);
 
         let bytes = self.execute_bytes(body, idempotent).await?;
-        let response: GraphqlResponse<R> = serde_json::from_slice(&bytes)?;
+        let response = self
+            .decode_response(&bytes, response_schema)
+            .map_err(|error| error.with_unknown_outcome(!idempotent))?;
 
+        if response.errors.is_empty() {
+            self.metrics
+                .requests_success
+                .fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.metrics.requests_error.fetch_add(1, Ordering::Relaxed);
+        }
+
+        Ok(response)
+    }
+
+    fn decode_response<R>(
+        &self,
+        bytes: &[u8],
+        response_schema: Option<&'static str>,
+    ) -> Result<GraphqlResponse<R>, GraphqlClientError>
+    where
+        R: DeserializeOwned + Serialize,
+    {
+        let response: GraphqlResponse<R> = serde_json::from_slice(bytes)?;
         if let (
             SchemaValidationMode::VariablesAndResponse | SchemaValidationMode::ResponseOnly,
             Some(schema),
@@ -793,14 +818,6 @@ impl GraphqlClient {
                 let value = serde_json::to_value(data)?;
                 self.schema_cache.validate(schema, &value)?;
             }
-        }
-
-        if response.errors.is_empty() {
-            self.metrics
-                .requests_success
-                .fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.metrics.requests_error.fetch_add(1, Ordering::Relaxed);
         }
 
         Ok(response)
@@ -875,7 +892,9 @@ impl GraphqlClient {
         let expected_responses = items.len();
         let body = batch_body_with_correlations(&items)?;
         let bytes = self.execute_bytes(body, idempotent).await?;
-        let response = self.decode_batch_response(&bytes, expected_responses, response_schema)?;
+        let response = self
+            .decode_batch_response(&bytes, expected_responses, response_schema)
+            .map_err(|error| error.with_unknown_outcome(!idempotent))?;
 
         if response.iter().all(|item| item.errors.is_empty()) {
             self.metrics
@@ -962,7 +981,8 @@ impl GraphqlClient {
         let started = Instant::now();
         // A single timer owns the complete request. In particular, a retry
         // cannot renew the time spent connecting, reading a body, or backing off.
-        time::timeout(timeout, async {
+        let mut may_have_executed = false;
+        let result = time::timeout(timeout, async {
             let mut attempt = 1;
             loop {
                 if started.elapsed() >= timeout {
@@ -975,7 +995,7 @@ impl GraphqlClient {
                         .requests_retried
                         .fetch_add(1, Ordering::Relaxed);
                 }
-                let result = self.send_once(&body_bytes).await;
+                let result = self.send_once(&body_bytes, &mut may_have_executed).await;
                 match result {
                     Ok(bytes) => return Ok(bytes),
                     Err(err) => {
@@ -998,11 +1018,21 @@ impl GraphqlClient {
             }
         })
         .await
-        .map_err(|error| map_request_async_error(error, timeout))?
+        .unwrap_or_else(|error| Err(map_request_async_error(error, timeout)));
+        result.map_err(|error| error.with_unknown_outcome(!idempotent && may_have_executed))
     }
 
-    async fn send_once(&self, body_bytes: &[u8]) -> Result<Vec<u8>, GraphqlClientError> {
+    async fn send_once(
+        &self,
+        body_bytes: &[u8],
+        may_have_executed: &mut bool,
+    ) -> Result<Vec<u8>, GraphqlClientError> {
         let cx = fcp_async_core::compatibility_cx();
+        // A deadline can drop the transport future after bytes leave the socket.
+        // A later pre-send failure cannot undo an earlier ambiguous attempt
+        // when the caller explicitly selected RetryStrategy::Always.
+        let earlier_attempt = *may_have_executed;
+        *may_have_executed = true;
         let response = self
             .http
             .request(
@@ -1012,9 +1042,20 @@ impl GraphqlClient {
                 self.config.headers.clone(),
                 body_bytes.to_vec(),
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                // URL validation and connection setup precede the POST.
+                let invalid_url = matches!(&error, HttpClientError::InvalidUrl(_));
+                let info = HttpErrorInfo::from(error);
+                *may_have_executed = earlier_attempt || !(invalid_url || info.is_connect);
+                GraphqlClientError::Http(info)
+            })?;
 
         let status = response.status_code();
+        // Preserve definitive client rejections, including a real HTTP 429.
+        // HTTP 408 may arrive after the provider has received a mutation.
+        *may_have_executed =
+            earlier_attempt || !(400..500).contains(&status.as_u16()) || status.as_u16() == 408;
         let retry_after = parse_retry_after(&response.headers);
         let bytes = response.body;
 
@@ -1400,6 +1441,41 @@ mod tests {
         assert!(matches!(error, GraphqlClientError::Http(info) if info.is_timeout));
         assert_eq!(peer.join().unwrap(), 2);
         assert_eq!(client.metrics.snapshot().requests_retried, 1);
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn mutation_timeout_after_dispatch_cannot_authorize_outer_replay() {
+        let (endpoint, peer) = retry_peer(vec![(200, None, Duration::from_millis(500))]);
+        let client = GraphqlClientBuilder::new(endpoint)
+            .with_timeout(Duration::from_millis(200))
+            .build()
+            .unwrap();
+        let error = client
+            .send_with_retry(b"{}".to_vec(), false)
+            .await
+            .unwrap_err();
+        let wire = error.to_fcp_error("provider").to_response();
+        assert!(matches!(
+            error,
+            GraphqlClientError::OutcomeUnknown { status_code: None }
+        ));
+        assert!(!wire.retryable);
+        assert!(wire.retry_after_ms.is_none());
+        assert_eq!(peer.join().unwrap(), 1);
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn mutation_rate_limit_refusal_preserves_provider_retry_guidance() {
+        let (endpoint, peer) = retry_peer(vec![(429, Some("37"), Duration::ZERO)]);
+        let client = GraphqlClientBuilder::new(endpoint).build().unwrap();
+        let error = client
+            .send_with_retry(b"{}".to_vec(), false)
+            .await
+            .unwrap_err();
+        let wire = error.to_fcp_error("provider").to_response();
+        assert!(wire.retryable);
+        assert_eq!(wire.retry_after_ms, Some(37_000));
+        assert_eq!(peer.join().unwrap(), 1);
     }
 
     #[fcp_async_core::runtime::test]

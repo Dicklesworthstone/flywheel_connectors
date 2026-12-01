@@ -249,6 +249,13 @@ pub enum GraphqlClientError {
         retry_after: Option<Duration>,
     },
 
+    /// A write may have reached the provider without a trustworthy result.
+    #[error("GraphQL operation outcome unknown after dispatch; do not automatically retry")]
+    OutcomeUnknown {
+        /// Last observed HTTP response status, when available.
+        status_code: Option<u16>,
+    },
+
     /// JSON parsing error.
     #[error("JSON error: {0}")]
     Json(String),
@@ -320,6 +327,19 @@ impl From<serde_json::Error> for GraphqlClientError {
 }
 
 impl GraphqlClientError {
+    /// Preserve the transport cause while deciding internal retry policy, then
+    /// remove replay authority before returning an ambiguous write to callers.
+    pub(crate) fn with_unknown_outcome(self, unknown: bool) -> Self {
+        if !unknown || matches!(self, Self::OutcomeUnknown { .. }) {
+            return self;
+        }
+        let status_code = match self {
+            Self::HttpStatus { status, .. } => Some(status.as_u16()),
+            _ => None,
+        };
+        Self::OutcomeUnknown { status_code }
+    }
+
     /// Returns `true` if the error is retryable.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
@@ -376,6 +396,13 @@ impl GraphqlClientError {
                     retry_after: *retry_after,
                 }
             }
+            Self::OutcomeUnknown { status_code } => FcpError::External {
+                service: service.into(),
+                message: self.to_string(),
+                status_code: *status_code,
+                retryable: false,
+                retry_after: None,
+            },
             Self::Json(message) => FcpError::MalformedFrame {
                 code: 2004,
                 message: format!("JSON parsing error: {message}"),

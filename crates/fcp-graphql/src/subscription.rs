@@ -187,12 +187,14 @@ impl GraphqlSubscriptionClient {
             "operationName": O::OPERATION_NAME,
             "variables": variables,
         });
+        let replay_safe = O::is_idempotent();
         let connection = Box::pin(establish_subscription(
             &client,
             &self.service_name,
             self.config.init_payload.clone(),
             self.config.ack_timeout,
             &payload,
+            replay_safe,
         ))
         .await
         .map_err(|failure| failure.error)?;
@@ -201,9 +203,6 @@ impl GraphqlSubscriptionClient {
         let service_name = self.service_name.clone();
         let init_payload = self.config.init_payload.clone();
         let ack_timeout = self.config.ack_timeout;
-        // graphql-transport-ws also accepts mutations. A lost result does not
-        // establish that the provider rejected an already-dispatched write.
-        let replay_safe = O::is_idempotent();
         let reconnect_config = reconnect_config_from_ws(client.config());
 
         // br-xnroh: terminal-error slot, set by the producer task on
@@ -229,16 +228,12 @@ impl GraphqlSubscriptionClient {
                     recv = receive_subscription_message(&mut conn) => {
                         let message = match recv {
                             Ok(message) => message,
-                            Err(failure) if !replay_safe && failure.retryable => {
+                            Err(failure) if !replay_safe => {
                                 let _ = deliver_subscription_item(
                                     &tx,
                                     &mut conn,
                                     &producer_terminal,
-                                    Err(GraphqlClientError::Protocol {
-                                        message: format!(
-                                            "{service_name} operation interrupted after dispatch; outcome unknown, automatic replay disabled"
-                                        ),
-                                    }),
+                                    Err(failure.error),
                                 )
                                 .await;
                                 break;
@@ -452,18 +447,20 @@ impl GraphqlSubscriptionClient {
         // to the last item.
         Ok(Box::pin(futures_util::stream::unfold(
             (rx, terminal_error),
-            |(mut receiver, terminal)| async move {
-                if let Some(item) = receiver.recv().await {
-                    return Some((item, (receiver, terminal)));
-                }
-                let pending_terminal = terminal
-                    .lock()
-                    .expect("subscription terminal-error mutex poisoned")
-                    .take();
-                if let Some(err) = pending_terminal {
-                    return Some((Err(err), (receiver, terminal)));
-                }
-                None
+            move |(mut receiver, terminal)| async move {
+                let item = match receiver.recv().await {
+                    Some(item) => item,
+                    None => Err(terminal
+                        .lock()
+                        .expect("subscription terminal-error mutex poisoned")
+                        .take()?),
+                };
+                let item = item.map_err(|error| {
+                    let uncertain =
+                        !replay_safe && !matches!(error, GraphqlClientError::GraphqlErrors { .. });
+                    error.with_unknown_outcome(uncertain)
+                });
+                Some((item, (receiver, terminal)))
             },
         )))
     }
@@ -534,6 +531,7 @@ async fn establish_subscription(
     init_payload: Option<serde_json::Value>,
     ack_timeout: Duration,
     payload: &serde_json::Value,
+    replay_safe: bool,
 ) -> Result<WsConnection, SubscriptionFailure> {
     let mut connection = client.connect().await?;
 
@@ -561,7 +559,15 @@ async fn establish_subscription(
         id: Some(SUBSCRIPTION_ID.to_string()),
         payload: Some(payload.clone()),
     };
-    connection.send_json(&subscribe).await?;
+    if let Err(error) = connection.send_json(&subscribe).await {
+        // Serialization and a locally closed connection precede any frame write.
+        let uncertain = !replay_safe
+            && !matches!(error, StreamError::ParseError(_) | StreamError::InvalidState(_));
+        if uncertain {
+            return Err(GraphqlClientError::OutcomeUnknown { status_code: None }.into());
+        }
+        return Err(error.into());
+    }
 
     Ok(connection)
 }
@@ -712,6 +718,7 @@ async fn reconnect_connection<T>(
                 init_payload.clone(),
                 ack_timeout,
                 payload,
+                true, // only replay-safe operations reach the reconnect loop
             ),
         )
         .await

@@ -1712,13 +1712,64 @@ async fn execute_query_non_idempotent_no_retry() {
         .await
         .expect_err("mutation should not retry");
 
-    ctx.assert_true(
-        matches!(err, GraphqlClientError::HttpStatus { .. }),
-        "expected HTTP status error",
-    );
+    assert!(matches!(
+        err,
+        GraphqlClientError::OutcomeUnknown { status_code: Some(500) }
+    ));
+    assert!(!err.is_retryable());
+    let wire = err.to_fcp_error("provider").to_response();
+    assert!(!wire.retryable);
+    assert_eq!(wire.retry_after_ms, None);
+    assert_eq!(wire.details.as_ref().unwrap()["status_code"], 500);
+    assert!(wire.message.contains("outcome unknown"));
     let attempts = counter.load(Ordering::SeqCst);
     ctx.assert_eq(attempts, 1_usize, "mutation should not retry");
     ctx.finalize("pass", Some(serde_json::json!({ "attempts": attempts })));
+}
+
+#[fcp_async_core::runtime::test]
+async fn mutation_distinguishes_local_validation_from_unusable_success() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("incomplete provider result"))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let client = GraphqlClientBuilder::new(server.uri())
+        .with_validation_mode(SchemaValidationMode::VariablesAndResponse)
+        .build()
+        .expect("client");
+    let request = GraphqlRequest::new(
+        GraphqlQuery::from_static(MutationQuery::QUERY),
+        BadVars { id: 42 },
+    );
+    let local = client
+        .execute_request::<_, ViewerResponse>(
+            request,
+            MutationQuery::variables_schema(),
+            None,
+            false,
+        )
+        .await
+        .expect_err("invalid variable before dispatch");
+    assert!(matches!(local, GraphqlClientError::SchemaValidation { .. }));
+    assert_no_graphql_http_requests(&server).await;
+
+    let single = client
+        .execute::<MutationQuery>(IdVars { id: "u".into() })
+        .await
+        .expect_err("invalid JSON after write");
+    let batch = client
+        .execute_batch::<MutationQuery>(vec![IdVars { id: "v".into() }])
+        .await
+        .expect_err("invalid batch JSON after write");
+    for error in [single, batch] {
+        assert!(matches!(error, GraphqlClientError::OutcomeUnknown { .. }));
+        let wire = error.to_fcp_error("provider").to_response();
+        assert!(!wire.retryable);
+        assert!(wire.retry_after_ms.is_none());
+        assert!(!wire.message.contains("incomplete provider result"));
+    }
 }
 
 #[fcp_async_core::runtime::test]
@@ -2255,7 +2306,10 @@ async fn websocket_mutation_is_dispatched_once_after_ambiguous_disconnect() {
             .expect("terminal result")
             .expect_err("disconnected");
         assert!(!error.is_retryable());
-        assert!(error.to_string().contains("outcome unknown"));
+        assert!(matches!(error, GraphqlClientError::OutcomeUnknown { status_code: None }));
+        let wire = error.to_fcp_error("provider").to_response();
+        assert!(!wire.retryable);
+        assert!(wire.message.contains("outcome unknown"));
         assert!(stream.next().await.is_none());
         server.await.expect("server");
     })
