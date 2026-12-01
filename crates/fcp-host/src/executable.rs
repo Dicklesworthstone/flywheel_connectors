@@ -43,6 +43,12 @@ impl ExecutableDigest {
         Self(Sha256::digest(bytes).into())
     }
 
+    /// Render the SHA-256 fingerprint in canonical lowercase hexadecimal form.
+    #[must_use]
+    pub fn to_hex(self) -> String {
+        hex::encode(self.0)
+    }
+
     /// Verify an already admitted byte buffer without reopening its source.
     ///
     /// # Errors

@@ -14,7 +14,7 @@ pub(super) struct AdmittedNativeExecutable {
     digest: [u8; 32],
     /// Fingerprint of the exact immutable buffer used to create the image.
     /// Source-path metadata and a caller's claimed pin never populate it.
-    executable_digest: ExecutableDigest,
+    pub(super) executable_digest: ExecutableDigest,
     bytes: u64,
 }
 

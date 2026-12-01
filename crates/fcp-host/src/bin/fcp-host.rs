@@ -4200,8 +4200,19 @@ impl SubprocessRegistry {
             .map(|entry| (entry.config.clone(), entry.state_policy))
     }
 
-    async fn advertised_connectors(&self) -> Vec<fcp_mesh::invoke_route::AdvertisedConnector> {
+    async fn advertised_connectors(
+        &self,
+        discovery: Option<&DiscoveryResponse>,
+    ) -> Vec<fcp_mesh::invoke_route::AdvertisedConnector> {
+        let summaries: HashMap<_, _> = discovery
+            .into_iter()
+            .flat_map(|response| &response.connectors)
+            .map(|summary| (summary.id.as_str(), summary))
+            .collect();
         let state = self.state.read().await;
+        if discovery.is_some_and(|response| self.require_generation(response.registry_version).is_err()) {
+            return Vec::new();
+        }
         state
             .connectors
             .values()
@@ -4211,11 +4222,35 @@ impl SubprocessRegistry {
                     ConnectorRuntime::Dormant(_) | ConnectorRuntime::UnavailableNativeProxyOnly(_)
                 )
             })
-            .map(|entry| fcp_mesh::invoke_route::AdvertisedConnector {
-                singleton_writer: entry.state_policy.is_singleton_writer(),
-                summary_json: None,
-                zones: entry.config.allowed_zones.clone(),
-                connector_id: entry.config.id.clone(),
+            .map(|entry| {
+                let digest = entry.admitted_native_executable()
+                    .map(|image| image.executable_digest)
+                    .or_else(|| entry.admitted_wasi_component().map(|image| image.executable_digest));
+                let summary = summaries.get(entry.config.id.as_str()).copied();
+                // A topology-only read must not launch a connector or claim a
+                // health observation. The signed peer route supplies the full
+                // discovery summary collected at this registry generation.
+                let local_summary = (discovery.is_none() && digest.is_some()).then(|| {
+                    let mut summary = entry.connector.static_summary();
+                    summary.health = ConnectorHealth::unavailable("runtime health was not probed");
+                    summary.last_health_check = None;
+                    summary
+                });
+                let summary_json = summary.or(local_summary.as_ref()).and_then(|summary| {
+                    let mut value = serde_json::to_value(summary).ok()?;
+                    if let Some(digest) = digest {
+                        // Covered by the advertisement signature. This is the
+                        // exact retained main image, excluding system libraries.
+                        value["mesh_retained_artifact_v1"] = json!(digest.to_hex());
+                    }
+                    serde_json::to_string(&value).ok()
+                });
+                fcp_mesh::invoke_route::AdvertisedConnector {
+                    singleton_writer: entry.state_policy.is_singleton_writer(),
+                    zones: entry.config.allowed_zones.clone(),
+                    connector_id: entry.config.id.clone(),
+                    summary_json,
+                }
             })
             .collect()
     }
@@ -20417,27 +20452,13 @@ async fn mesh_forward_handler(
 async fn local_mesh_advertised_connectors(
     state: &AppState,
 ) -> Vec<fcp_mesh::invoke_route::AdvertisedConnector> {
-    let summaries: HashMap<String, String> = state
-        .discovery
-        .discover_query(None, None)
-        .await
-        .response
-        .connectors
-        .iter()
-        .filter_map(|summary| {
-            serde_json::to_string(summary)
-                .ok()
-                .map(|json| (summary.id.to_string(), json))
-        })
-        .collect();
-    lifecycle_runtime::advertised_connectors(&state.registry, &state.lifecycle)
-        .await
-        .into_iter()
-        .map(|mut connector| {
-            connector.summary_json = summaries.get(&connector.connector_id).cloned();
-            connector
-        })
-        .collect()
+    let discovery = state.discovery.discover_query(None, None).await.response;
+    lifecycle_runtime::advertised_connectors_with_discovery(
+        &state.registry,
+        &state.lifecycle,
+        Some(&discovery),
+    )
+    .await
 }
 
 /// Peer-facing endpoint: this node's signed connector advertisement.
@@ -23147,6 +23168,23 @@ unit = {unit:?}
             prewarm: Default::default(),
             operation_network_constraints: BTreeMap::new(),
         }
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn advertised_summary_omits_artifact_evidence_without_an_admitted_image() {
+        const CONNECTOR: &str = "fcp.test.unpinned";
+        let state = zone_gate_dispatcher_state(CONNECTOR, vec!["z:work".to_owned()]);
+        let rows = local_mesh_advertised_connectors(&state).await;
+        let [row] = rows.as_slice() else { panic!("expected the available connector"); };
+        let json = row.summary_json.as_deref().unwrap();
+        assert_eq!(serde_json::from_str::<ConnectorSummary>(json).unwrap().id.as_str(), CONNECTOR);
+        assert!(serde_json::from_str::<Value>(json).unwrap().get("mesh_retained_artifact_v1").is_none());
+
+        let mut stale = state.discovery.discover_query(None, None).await.response;
+        stale.registry_version = stale.registry_version.wrapping_sub(1);
+        assert!(lifecycle_runtime::advertised_connectors_with_discovery(
+            &state.registry, &state.lifecycle, Some(&stale)
+        ).await.is_empty());
     }
 
     fn zone_gate_dispatcher_state(
@@ -44238,7 +44276,7 @@ done"#;
                 .unwrap()
                 .singleton_writer
         );
-        assert!(registry.advertised_connectors().await.is_empty());
+        assert!(registry.advertised_connectors(None).await.is_empty());
 
         std::fs::write(&path, state_policy_test_manifest(Some("stateless"), false)).unwrap();
         assert!(
@@ -44312,7 +44350,7 @@ done"#;
                 .unwrap()
                 .singleton_writer
         );
-        assert!(registry.advertised_connectors().await.is_empty());
+        assert!(registry.advertised_connectors(None).await.is_empty());
         let unchanged = registry.apply_configs(vec![config.clone()]).await.unwrap();
         assert_eq!(unchanged.unchanged, vec![config.id.clone()]);
         let version = registry.version();
@@ -44328,7 +44366,7 @@ done"#;
             "{error}"
         );
         assert_eq!(registry.version(), version);
-        assert!(registry.advertised_connectors().await.is_empty());
+        assert!(registry.advertised_connectors(None).await.is_empty());
         std::fs::rename(directory.path().join("retired-manifest.toml"), &path).unwrap();
         let restored = registry
             .apply_configs(vec![config])

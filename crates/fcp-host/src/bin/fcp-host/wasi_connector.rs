@@ -22,6 +22,7 @@ const MAX_COMPONENT_BYTES: u64 = 64 * 1024 * 1024;
 pub(super) struct AdmittedWasiComponent {
     bytes: Arc<Vec<u8>>,
     digest: [u8; 32],
+    pub(super) executable_digest: ExecutableDigest,
     pub(super) compiled: Arc<fcp_sandbox::ValidatedComponent>,
 }
 
@@ -51,7 +52,8 @@ impl AdmittedWasiComponent {
         if bytes.is_empty() || bytes.len() as u64 > MAX_COMPONENT_BYTES {
             return Err(component_source_error(config));
         }
-        Self::verify_bytes(config, &bytes)?;
+        let executable_digest = ExecutableDigest::of_bytes(&bytes);
+        Self::verify_digest(config, executable_digest)?;
         let runner = WasiConnectorRunner::new(WasiConfig::default()).map_err(|error| {
             HostError::RegistryError(format!(
                 "WASI connector '{}' admission could not initialize executable validation: {error}",
@@ -69,25 +71,24 @@ impl AdmittedWasiComponent {
         Ok(Self {
             digest: *blake3::hash(&bytes).as_bytes(),
             bytes: Arc::new(bytes),
+            executable_digest,
             compiled: Arc::new(compiled),
         })
     }
 
     /// Check the exact bytes from which the retained executable was compiled.
     pub(super) fn require_pin(&self, config: &ConnectorConfig) -> HostResult<()> {
-        Self::verify_bytes(config, self.bytes.as_ref())
+        Self::verify_digest(config, self.executable_digest)
     }
 
-    fn verify_bytes(config: &ConnectorConfig, bytes: &[u8]) -> HostResult<()> {
-        if let Some(pin) = config.binary_sha256.as_deref() {
-            ExecutableDigest::parse(pin)
-                .and_then(|digest| digest.verify_bytes(bytes))
-                .map_err(|error| {
-                    HostError::RegistryError(format!(
-                        "WASI connector '{}' pinned component admission failed: {error}",
-                        config.id
-                    ))
-                })?;
+    fn verify_digest(config: &ConnectorConfig, actual: ExecutableDigest) -> HostResult<()> {
+        if let Some(pin) = config.binary_sha256.as_deref()
+            && ExecutableDigest::parse(pin).ok() != Some(actual)
+        {
+            return Err(HostError::RegistryError(format!(
+                "WASI connector '{}' pinned component admission failed: invalid or mismatched binary_sha256",
+                config.id
+            )));
         }
         Ok(())
     }

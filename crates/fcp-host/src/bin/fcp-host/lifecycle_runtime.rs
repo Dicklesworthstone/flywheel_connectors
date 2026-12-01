@@ -138,14 +138,26 @@ pub(super) async fn advertised_connectors(
     registry: &SubprocessRegistry,
     lifecycle: &HostAdminStateStore,
 ) -> Vec<fcp_mesh::invoke_route::AdvertisedConnector> {
+    advertised_connectors_with_discovery(registry, lifecycle, None).await
+}
+
+pub(super) async fn advertised_connectors_with_discovery(
+    registry: &SubprocessRegistry,
+    lifecycle: &HostAdminStateStore,
+    discovery: Option<&DiscoveryResponse>,
+) -> Vec<fcp_mesh::invoke_route::AdvertisedConnector> {
+    let generation = registry.version();
     let mut admitted = Vec::new();
-    for connector in registry.advertised_connectors().await {
+    for connector in registry.advertised_connectors(discovery).await {
         let Ok(connector_id) = connector.connector_id.parse::<ConnectorId>() else {
             continue;
         };
         if let Ok(fence) = lifecycle.connector_execution_fence(&connector_id).await {
             admitted.push((connector, fence));
         }
+    }
+    if registry.require_generation(generation).is_err() {
+        return Vec::new();
     }
     admitted
         .into_iter()
@@ -1411,7 +1423,22 @@ done"#
         let connector_id = ConnectorId::from_static(CONNECTOR);
         let original = native(&state, &connector_id).await;
         let admitted = original.admitted_executable.as_ref().unwrap();
+        let digest = ExecutableDigest::of_bytes(&std::fs::read(&source).unwrap()).to_hex();
         std::fs::write(&source, b"source changed after admission").unwrap();
+
+        for rows in [
+            advertised_connectors(&state.registry, &state.lifecycle).await,
+            local_mesh_advertised_connectors(&state).await,
+        ] {
+            let [row] = rows.as_slice() else { panic!("expected the admitted connector"); };
+            assert_eq!(row.connector_id, CONNECTOR);
+            assert_eq!(row.zones, config.allowed_zones);
+            let json = row.summary_json.as_deref().unwrap();
+            // Legacy discovery decodes the normal summary, while a placement
+            // consumer can inspect the digest signed in the same envelope.
+            assert_eq!(serde_json::from_str::<ConnectorSummary>(json).unwrap().id, connector_id);
+            assert_eq!(serde_json::from_str::<Value>(json).unwrap()["mesh_retained_artifact_v1"], digest);
+        }
 
         transition(&state, &connector_id, &request(LifecycleAction::Restart))
             .await
