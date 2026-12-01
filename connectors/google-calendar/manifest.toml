@@ -5,7 +5,7 @@ min_mesh_version = "2.0.0"
 min_protocol = "fcp2-sym/2.0"
 protocol_features = []
 max_datagram_bytes = 65000
-interface_hash = "blake3-256:fcp.interface.v2:25a6aeb8f20704b4bb5d6bbffa1c81f26b662b11b50316e83e66a0dbfd51032f"
+interface_hash = "blake3-256:fcp.interface.v2:a795bbf0414362d49707abca21838242898e784a2f496e691f90cd6b622eb980"
 
 [connector]
 id = "fcp.google-calendar"
@@ -308,14 +308,30 @@ type = "object"
 type = "string"
 [provides.operations."gcal.list_events".input_schema.properties.time_min]
 type = "string"
+description = "Exclusive lower bound (RFC 3339 with offset) for event end time"
 [provides.operations."gcal.list_events".input_schema.properties.time_max]
 type = "string"
+description = "Exclusive upper bound (RFC 3339 with offset) for event start time"
 [provides.operations."gcal.list_events".input_schema.properties.max_results]
 type = "integer"
-minimum = 0
-maximum = 4294967295
+minimum = 1
+maximum = 2500
 [provides.operations."gcal.list_events".input_schema.properties.page_token]
 type = "string"
+description = "Pagination token; retain the same filters and expansion options"
+[provides.operations."gcal.list_events".input_schema.properties.single_events]
+type = "boolean"
+description = "Expand recurring series into instances; defaults to false"
+[provides.operations."gcal.list_events".input_schema.properties.order_by]
+type = "string"
+enum = ["startTime", "updated"]
+description = "startTime requires single_events true; updated sorts by last modification"
+[provides.operations."gcal.list_events".input_schema.properties.time_zone]
+type = "string"
+description = "IANA timezone for response times; defaults to the calendar timezone"
+[provides.operations."gcal.list_events".input_schema.properties.show_deleted]
+type = "boolean"
+description = "Include cancelled events or instances; defaults to false"
 
 [provides.operations."gcal.list_events".output_schema]
 required = ["events"]
@@ -343,8 +359,8 @@ total_timeout_ms = 60000
 max_response_bytes = 10485760
 
 [provides.operations."gcal.list_events".ai_hints]
-when_to_use = "List upcoming events from a calendar."
-common_mistakes = ["Not setting time_min to filter past events"]
+when_to_use = "List calendar events. Set single_events true and order_by startTime for an agenda including recurring occurrences."
+common_mistakes = ["Not setting time_min to filter past events", "Using order_by startTime without single_events true"]
 examples = ['{"calendar_id": "primary", "time_min": "2026-03-01T00:00:00Z"}']
 related = ["gcal.get_event", "gcal.create_event"]
 

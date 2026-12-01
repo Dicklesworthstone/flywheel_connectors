@@ -98,7 +98,7 @@ use crate::{
         google_auth_redacted_label,
     },
     error::GoogleCalendarError,
-    types::{Attendee, Event, FreeBusyRequest, FreeBusyRequestItem},
+    types::{Attendee, Event, EventListOptions, FreeBusyRequest, FreeBusyRequestItem},
 };
 
 const MANIFEST_TOML: &str = include_str!("../manifest.toml");
@@ -747,10 +747,14 @@ impl GoogleCalendarConnector {
                         "required": ["calendar_id"],
                         "properties": {
                             "calendar_id": { "type": "string", "description": "Calendar ID (use 'primary' for the main calendar)" },
-                            "time_min": { "type": "string", "description": "Lower bound (RFC 3339) for event start time" },
-                            "time_max": { "type": "string", "description": "Upper bound (RFC 3339) for event end time" },
-                            "max_results": { "type": "integer", "description": "Max events to return" },
-                            "page_token": { "type": "string", "description": "Pagination token" }
+                            "time_min": { "type": "string", "description": "Exclusive lower bound (RFC 3339 with offset) for event end time" },
+                            "time_max": { "type": "string", "description": "Exclusive upper bound (RFC 3339 with offset) for event start time" },
+                            "max_results": { "type": "integer", "minimum": 1, "maximum": 2500, "description": "Max events per page (1-2500)" },
+                            "page_token": { "type": "string", "description": "Pagination token; retain the same filters and expansion options" },
+                            "single_events": { "type": "boolean", "description": "Expand recurring series into instances; defaults to false" },
+                            "order_by": { "type": "string", "enum": ["startTime", "updated"], "description": "startTime requires single_events true; updated sorts by last modification" },
+                            "time_zone": { "type": "string", "description": "IANA timezone for response times; defaults to the calendar timezone" },
+                            "show_deleted": { "type": "boolean", "description": "Include cancelled events or instances; defaults to false" }
                         }
                     }),
                     json!({
@@ -767,7 +771,7 @@ impl GoogleCalendarConnector {
                     IdempotencyClass::Strict,
                     AgentHint {
                         when_to_use:
-                            "List or search calendar events. Use time_min/time_max for date ranges."
+                            "List calendar events overlapping a time range. Set single_events true and order_by startTime for an agenda including recurring occurrences."
                                 .into(),
                         common_mistakes: vec![
                             "Not using RFC 3339 format for time_min/time_max".into(),
@@ -1202,16 +1206,10 @@ impl GoogleCalendarConnector {
     async fn invoke_list_events(&self, input: serde_json::Value) -> FcpResult<serde_json::Value> {
         let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
         let calendar_id = require_str(&input, "calendar_id")?;
-        let time_min = input.get("time_min").and_then(|v| v.as_str());
-        let time_max = input.get("time_max").and_then(|v| v.as_str());
-        let max_results = input
-            .get("max_results")
-            .and_then(|v| v.as_u64())
-            .and_then(|v| u32::try_from(v).ok());
-        let page_token = input.get("page_token").and_then(|v| v.as_str());
+        let options = event_list_options(&input)?;
 
         let result = client
-            .list_events(calendar_id, time_min, time_max, max_results, page_token)
+            .list_events_with_options(calendar_id, &options)
             .await
             .map_err(|e: GoogleCalendarError| e.to_fcp_error())?;
 
@@ -1524,6 +1522,95 @@ fn calendar_list_pagination(input: &serde_json::Value) -> FcpResult<(Option<u32>
     Ok((max_results, page_token))
 }
 
+fn event_list_options(input: &serde_json::Value) -> FcpResult<EventListOptions<'_>> {
+    let optional_str = |field: &str| {
+        input
+            .get(field)
+            .map(|value| {
+                value
+                    .as_str()
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| {
+                        event_input_error(format!("Field {field} must be a non-empty string"))
+                    })
+            })
+            .transpose()
+    };
+    let optional_bool = |field: &str| {
+        input
+            .get(field)
+            .map(|value| {
+                value
+                    .as_bool()
+                    .ok_or_else(|| event_input_error(format!("Field {field} must be a boolean")))
+            })
+            .transpose()
+    };
+    let options = EventListOptions {
+        time_min: optional_str("time_min")?,
+        time_max: optional_str("time_max")?,
+        page_token: optional_str("page_token")?,
+        single_events: optional_bool("single_events")?,
+        order_by: optional_str("order_by")?,
+        time_zone: optional_str("time_zone")?,
+        show_deleted: optional_bool("show_deleted")?,
+        max_results: input
+            .get("max_results")
+            .map(|value| {
+                value
+                    .as_u64()
+                    .filter(|value| (1..=2500).contains(value))
+                    .and_then(|value| u32::try_from(value).ok())
+                    .ok_or_else(|| {
+                        event_input_error("Field max_results must be an integer between 1 and 2500")
+                    })
+            })
+            .transpose()?,
+    };
+    match options.order_by {
+        None | Some("updated") => {}
+        Some("startTime") if options.single_events == Some(true) => {}
+        Some("startTime") => {
+            return Err(event_input_error(
+                "order_by startTime requires single_events true",
+            ));
+        }
+        Some(_) => {
+            return Err(event_input_error(
+                "Field order_by must be startTime or updated",
+            ));
+        }
+    }
+    if options
+        .time_zone
+        .is_some_and(|zone| zone.chars().any(|c| c.is_whitespace() || c.is_control()))
+    {
+        return Err(event_input_error(
+            "Field time_zone must be an IANA timezone name",
+        ));
+    }
+    let parse_bound = |field: &str, value: Option<&str>| {
+        value
+            .map(|value| {
+                chrono::DateTime::parse_from_rfc3339(value).map_err(|_| {
+                    event_input_error(format!(
+                        "Field {field} must be an RFC 3339 datetime with an offset"
+                    ))
+                })
+            })
+            .transpose()
+    };
+    let lower = parse_bound("time_min", options.time_min)?;
+    let upper = parse_bound("time_max", options.time_max)?;
+    if let (Some(lower), Some(upper)) = (lower, upper) {
+        // Google ignores milliseconds in list bounds.
+        if upper.timestamp() <= lower.timestamp() {
+            return Err(event_input_error("time_max must be later than time_min"));
+        }
+    }
+    Ok(options)
+}
+
 fn validate_calendar_input(operation: &str, input: &serde_json::Value) -> FcpResult<()> {
     if !input.is_object() {
         return Err(FcpError::InvalidRequest {
@@ -1539,8 +1626,12 @@ fn validate_calendar_input(operation: &str, input: &serde_json::Value) -> FcpRes
             calendar_freebusy_items(input)?;
             return Ok(());
         }
-        "gcal.get_calendar" | "gcal.list_events" | "gcal.sync_events" => {
+        "gcal.get_calendar" | "gcal.sync_events" => {
             calendar_identifier(input, "calendar_id")?;
+        }
+        "gcal.list_events" => {
+            calendar_identifier(input, "calendar_id")?;
+            return event_list_options(input).map(|_| ());
         }
         "gcal.get_event" | "gcal.delete_event" | "gcal.list_event_instances" => {
             calendar_identifier(input, "calendar_id")?;
@@ -1746,6 +1837,9 @@ fn event_time(value: &serde_json::Value, field: &str) -> FcpResult<serde_json::V
             let mut result = json!({ "dateTime": time, "date": null });
             if let Some(zone) = zone {
                 result["timeZone"] = json!(zone);
+            } else if object.contains_key("timeZone") {
+                // Explicit null clears an existing timezone on PATCH; omission preserves it.
+                result["timeZone"] = serde_json::Value::Null;
             }
             Ok(result)
         }
@@ -1874,6 +1968,68 @@ mod tests {
                 "start": { "dateTime": "2026-10-23T10:00:00-04:00", "date": null },
                 "location": "Room 2"
             })
+        );
+    }
+
+    #[test]
+    fn event_list_options_validate_agenda_and_overlap_bounds() {
+        let input = json!({
+            "single_events": true, "order_by": "startTime", "show_deleted": true,
+            "time_min":"2026-03-01T00:00:00-05:00", "time_max":"2026-04-01T00:00:00-04:00",
+            "time_zone":"America/New_York", "max_results":2500, "page_token":"opaque +/="
+        });
+        let options = event_list_options(&input).unwrap();
+        assert_eq!(options.single_events, Some(true));
+        assert_eq!(options.max_results, Some(2500));
+        assert_eq!(options.time_zone, Some("America/New_York"));
+        for input in [
+            json!({}),
+            json!({"single_events":false,"order_by":"updated"}),
+            json!({"time_min":"2026-03-08T01:30:00-05:00","time_max":"2026-03-08T03:00:00-04:00"}),
+        ] {
+            assert!(event_list_options(&input).is_ok(), "{input}");
+        }
+        for input in [
+            json!({"single_events":"true"}),
+            json!({"single_events":null}),
+            json!({"show_deleted":0}),
+            json!({"order_by":"startTime"}),
+            json!({"single_events":false,"order_by":"startTime"}),
+            json!({"single_events":true,"order_by":"start"}),
+            json!({"time_zone":""}),
+            json!({"time_zone":"America/New York"}),
+            json!({"max_results":0}),
+            json!({"max_results":2501}),
+            json!({"max_results":1.5}),
+            json!({"page_token":" "}),
+            json!({"time_min":"2026-03-01"}),
+            json!({"time_min":"2026-03-01T00:00:00"}),
+            json!({"time_max":null}),
+            json!({"time_min":"2026-03-02T00:00:00Z","time_max":"2026-03-01T00:00:00Z"}),
+            json!({"time_min":"2026-03-01T00:00:00.100Z","time_max":"2026-03-01T00:00:00.900Z"}),
+        ] {
+            assert!(event_list_options(&input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn timed_patch_distinguishes_omitted_and_null_timezone() {
+        let omitted =
+            event_update_patch(&json!({"start":{"dateTime":"2026-03-01T09:00:00Z"}})).unwrap();
+        assert!(omitted["start"].get("timeZone").is_none());
+        let clear = event_update_patch(
+            &json!({"start":{"dateTime":"2026-03-01T09:00:00Z","timeZone":null}}),
+        )
+        .unwrap();
+        assert_eq!(
+            clear["start"].get("timeZone"),
+            Some(&serde_json::Value::Null)
+        );
+        assert!(
+            event_update_patch(
+                &json!({"start":{"dateTime":"2026-03-01T09:00:00","timeZone":null}})
+            )
+            .is_err()
         );
     }
 

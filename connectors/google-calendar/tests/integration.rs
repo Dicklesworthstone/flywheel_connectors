@@ -655,6 +655,124 @@ async fn client_list_events() {
         .await
         .unwrap();
     assert_eq!(result.items.len(), 2);
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests[0].url.query(), None);
+}
+
+#[fcp_async_core::runtime::test]
+async fn invoke_lists_recurring_agenda_pages_and_retains_occurrence_identity() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/calendars/primary/events"))
+        .and(query_param("singleEvents", "true"))
+        .and(query_param("orderBy", "startTime"))
+        .and(query_param("showDeleted", "true"))
+        .and(query_param("timeZone", "America/New_York"))
+        .and(query_param("timeMin", "2026-03-01T00:00:00-05:00"))
+        .and(query_param("timeMax", "2026-04-01T00:00:00-04:00"))
+        .and(query_param("maxResults", "1"))
+        .respond_with(|request: &Request| {
+            let next_page = request.url.query_pairs().any(|(key, value)|
+                key == "pageToken" && value == "agenda +/=&?");
+            ResponseTemplate::new(200).set_body_json(if next_page {
+                json!({"items":[{
+                    "id":"series_20260309", "status":"cancelled", "recurringEventId":"series",
+                    "originalStartTime":{"date":"2026-03-09"}
+                }]})
+            } else {
+                json!({"items":[{
+                    "id":"series_20260302T140000Z", "status":"confirmed", "recurringEventId":"series",
+                    "originalStartTime":{"dateTime":"2026-03-02T09:00:00-05:00","timeZone":"America/New_York"},
+                    "start":{"dateTime":"2026-03-02T11:00:00-05:00","timeZone":"America/New_York"}
+                }], "nextPageToken":"agenda +/=&?", "summary":"Agenda"})
+            })
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+    let mut connector = GoogleCalendarConnector::new();
+    let key = Ed25519SigningKey::generate();
+    setup_configure(&mut connector, &server.uri()).await;
+    let instance = setup_handshake(&mut connector, &key, &["gcal.list_events"]).await;
+    let mut input = json!({
+        "calendar_id":"primary", "single_events":true, "order_by":"startTime",
+        "show_deleted":true, "time_zone":"America/New_York", "max_results":1,
+        "time_min":"2026-03-01T00:00:00-05:00", "time_max":"2026-04-01T00:00:00-04:00"
+    });
+    let token = generate_valid_token(&key, &instance, "gcal.list_events");
+    let first = connector
+        .handle_invoke(native_request(
+            "gcal.list_events",
+            input.clone(),
+            token.clone(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(first["events"][0]["recurringEventId"], "series");
+    assert_eq!(
+        first["events"][0]["originalStartTime"]["dateTime"],
+        "2026-03-02T09:00:00-05:00"
+    );
+    assert_eq!(
+        first["events"][0]["start"]["dateTime"],
+        "2026-03-02T11:00:00-05:00"
+    );
+    input["page_token"] = first["next_page_token"].clone();
+    let last = connector
+        .handle_invoke(native_request("gcal.list_events", input, token))
+        .await
+        .unwrap();
+    assert_eq!(last["events"][0]["status"], "cancelled");
+    assert_eq!(last["events"][0]["recurringEventId"], "series");
+    assert_eq!(last["events"][0]["originalStartTime"]["date"], "2026-03-09");
+    assert!(last["events"][0]["start"].is_null());
+    assert!(last["events"][0]["end"].is_null());
+    assert!(last["next_page_token"].is_null());
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        !requests[0]
+            .url
+            .query_pairs()
+            .any(|(key, _)| key == "pageToken")
+    );
+    assert!(
+        requests[1]
+            .url
+            .query_pairs()
+            .any(|(key, value)| key == "pageToken" && value == "agenda +/=&?")
+    );
+}
+
+#[fcp_async_core::runtime::test]
+async fn invalid_agenda_options_fail_simulation_and_invoke_before_egress() {
+    let server = MockServer::start().await;
+    let mut connector = GoogleCalendarConnector::new();
+    let key = Ed25519SigningKey::generate();
+    setup_configure(&mut connector, &server.uri()).await;
+    let instance = setup_handshake(&mut connector, &key, &["gcal.list_events"]).await;
+    let token = generate_valid_token(&key, &instance, "gcal.list_events");
+    for mut input in [
+        json!({"single_events":"true"}),
+        json!({"order_by":"startTime"}),
+        json!({"single_events":false,"order_by":"startTime"}),
+        json!({"order_by":"start"}),
+        json!({"time_zone":" "}),
+        json!({"show_deleted":"false"}),
+        json!({"max_results":2501}),
+        json!({"time_min":"2026-03-01T00:00:00Z","time_max":"2026-03-01T00:00:00Z"}),
+    ] {
+        input["calendar_id"] = json!("primary");
+        let request = native_request("gcal.list_events", input, token.clone());
+        let mut simulation = request.clone();
+        simulation["type"] = json!("simulate");
+        let preview = connector.handle_simulate(simulation).await.unwrap();
+        assert_eq!(preview["would_succeed"], false);
+        assert!(matches!(
+            connector.handle_invoke(request).await,
+            Err(FcpError::InvalidRequest { .. })
+        ));
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
 }
 
 #[fcp_async_core::runtime::test]
@@ -2239,7 +2357,10 @@ async fn invoke_sync_events_incremental_through_connector() {
     Mock::given(method("GET"))
         .and(path("/calendars/primary/events"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "items": [{ "id": "evt002", "status": "cancelled" }],
+            "items": [{
+                "id": "evt002", "status": "cancelled", "recurringEventId": "series",
+                "originalStartTime": { "dateTime": "2026-03-02T09:00:00-05:00", "timeZone": "America/New_York" }
+            }],
             "nextSyncToken": "sync-token-def"
         })))
         .mount(&server)
@@ -2268,6 +2389,13 @@ async fn invoke_sync_events_incremental_through_connector() {
 
     assert_eq!(result["events"].as_array().unwrap().len(), 1);
     assert_eq!(result["next_sync_token"], "sync-token-def");
+    assert_eq!(result["events"][0]["recurringEventId"], "series");
+    assert_eq!(
+        result["events"][0]["originalStartTime"]["dateTime"],
+        "2026-03-02T09:00:00-05:00"
+    );
+    assert!(result["events"][0]["start"].is_null());
+    assert!(result["events"][0]["end"].is_null());
 }
 
 #[fcp_async_core::runtime::test]

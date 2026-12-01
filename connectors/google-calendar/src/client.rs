@@ -20,7 +20,10 @@ use tracing::{debug, instrument};
 
 use crate::{
     error::{GCalResult, GoogleCalendarError},
-    types::{CalendarListResponse, Event, EventsListResponse, FreeBusyRequest, FreeBusyResponse},
+    types::{
+        CalendarListResponse, Event, EventListOptions, EventsListResponse, FreeBusyRequest,
+        FreeBusyResponse,
+    },
 };
 
 /// Default Google Calendar API base URL.
@@ -193,7 +196,7 @@ impl GoogleCalendarClient {
         self.get(&url).await
     }
 
-    /// List events in a calendar.
+    /// List events in a calendar using the provider's default expansion and ordering.
     #[instrument(skip(self))]
     pub async fn list_events(
         &self,
@@ -203,25 +206,33 @@ impl GoogleCalendarClient {
         max_results: Option<u32>,
         page_token: Option<&str>,
     ) -> GCalResult<EventsListResponse> {
+        self.list_events_with_options(
+            calendar_id,
+            &EventListOptions {
+                time_min,
+                time_max,
+                max_results,
+                page_token,
+                ..EventListOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// List a page of events, optionally expanding recurring series into occurrences.
+    ///
+    /// `order_by: Some("startTime")` requires `single_events: Some(true)`.
+    /// Repeat the same filters and expansion options on subsequent pages.
+    #[instrument(skip(self, options))]
+    pub async fn list_events_with_options(
+        &self,
+        calendar_id: &str,
+        options: &EventListOptions<'_>,
+    ) -> GCalResult<EventsListResponse> {
         let encoded_cal =
             percent_encoding::utf8_percent_encode(calendar_id, percent_encoding::NON_ALPHANUMERIC);
         let base = format!("{}/calendars/{encoded_cal}/events", self.base_url);
-
-        let mut params = Vec::new();
-        if let Some(t_min) = time_min {
-            params.push(("timeMin", t_min.to_string()));
-        }
-        if let Some(t_max) = time_max {
-            params.push(("timeMax", t_max.to_string()));
-        }
-        if let Some(max) = max_results {
-            params.push(("maxResults", max.to_string()));
-        }
-        if let Some(token) = page_token {
-            params.push(("pageToken", token.to_string()));
-        }
-
-        self.get_with_params(&base, &params).await
+        self.get_with_params(&base, &options.query_params()).await
     }
 
     /// Sync events using an incremental sync token.

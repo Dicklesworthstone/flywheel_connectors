@@ -153,11 +153,23 @@ Event creation and updates accept the existing RFC 3339 strings and Google event
 
 Timed objects accept `dateTime` and an optional IANA `timeZone`. For example, a weekly 9 a.m. event can use `{"dateTime": "2026-03-02T09:00:00", "timeZone": "America/New_York"}` for its start. The named timezone lets Google expand the series across daylight-saving transitions. Creating a recurring timed event requires a timezone on both boundaries. A standalone datetime string requires an explicit offset.
 
-Pass a `recurrence` array containing RFC 5545 `RRULE`, `EXRULE`, `RDATE` or `EXDATE` lines, such as `["RRULE:FREQ=WEEKLY;COUNT=3"]`. Google validates the recurrence rule and timezone and expands the series. Updates can replace those rules or clear them with `[]`. Omitted fields preserve existing values. Converting a time boundary explicitly clears its incompatible date or datetime field to respect Google's recursive PATCH semantics.
+Pass a `recurrence` array containing RFC 5545 `RRULE`, `EXRULE`, `RDATE` or `EXDATE` lines, such as `["RRULE:FREQ=WEEKLY;COUNT=3"]`. Google validates the recurrence rule and timezone and expands the series. Updates can replace those rules or clear them with `[]`. Omitted fields preserve existing values. Converting a time boundary explicitly clears its incompatible date or datetime field to respect Google's recursive PATCH semantics. For timed objects, omitting `timeZone` preserves the existing timezone; explicitly supplying `timeZone: null` clears it and requires an offset in `dateTime`.
 
 The connector validates real dates, input types, matching date/datetime pairs, and ordering when both endpoints can be compared directly. Google validates intervals involving different local timezone representations and the existing endpoint of a one-sided update.
 
 The provider contracts are documented in [Events](https://developers.google.com/workspace/calendar/api/v3/reference/events) and [Calendar patch semantics](https://developers.google.com/workspace/calendar/api/guides/performance#patch).
+
+## Recurring Agendas And Event Pagination
+
+To list an agenda containing recurring occurrences, call `gcal.list_events` with `single_events: true` and `order_by: "startTime"`. Without expansion, Google returns recurring series and one-off events. The existing default is preserved. `order_by: "updated"` sorts by last modification and works with either expansion setting. `time_zone` selects the IANA timezone used in returned times, and `show_deleted: true` includes cancelled events or instances.
+
+`time_min` excludes events ending at or before that instant, and `time_max` excludes events starting at or after it. Both require RFC 3339 offsets. These bounds select events that overlap the interval, including events that start before it. The connector rejects reversed bounds, unsupported ordering, and `order_by: "startTime"` without expansion in both invoke and simulate.
+
+Each invocation reads one page. `max_results` accepts 1 through 2500; omission retains Google's default of 250. Continue with the opaque `next_page_token` as `page_token`, retaining the time bounds, expansion, ordering, and other options. An empty page can still have a continuation token.
+
+Event reads, lists, instance lists, and synchronization retain `recurringEventId` and `originalStartTime`. The original start identifies a particular occurrence even if it has moved. Cancelled instance responses can omit current start/end; use their series and original start to remove the correct occurrence from a local agenda. Incremental synchronization remains a separate `gcal.sync_events` workflow and does not accept agenda ordering or time-range filters.
+
+The provider contract is documented in [Events: list](https://developers.google.com/workspace/calendar/api/v3/reference/events/list).
 
 ## Calendar List Pagination
 

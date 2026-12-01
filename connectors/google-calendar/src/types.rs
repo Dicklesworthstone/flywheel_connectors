@@ -47,6 +47,12 @@ pub struct Event {
     pub hangout_link: Option<String>,
     #[serde(default)]
     pub recurrence: Vec<String>,
+    /// Series that owns this instance, including cancelled exceptions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recurring_event_id: Option<String>,
+    /// Original occurrence slot, which remains stable when an instance is moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_start_time: Option<EventDateTime>,
 }
 
 /// Date/time for an event (either date-time or all-day date).
@@ -97,6 +103,55 @@ pub struct CalendarListResponse {
     pub items: Vec<CalendarEntry>,
     #[serde(default)]
     pub next_page_token: Option<String>,
+}
+
+/// Optional filters for a single page of calendar events.
+///
+/// Omitting all fields retains Google's default unexpanded, stable ordering.
+/// Keep these fields unchanged when following `nextPageToken`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EventListOptions<'a> {
+    pub time_min: Option<&'a str>,
+    pub time_max: Option<&'a str>,
+    pub max_results: Option<u32>,
+    pub page_token: Option<&'a str>,
+    /// Expand recurring series into occurrences.
+    pub single_events: Option<bool>,
+    /// `startTime` (requires `single_events: Some(true)`) or `updated`.
+    pub order_by: Option<&'a str>,
+    /// IANA timezone used for returned dates and times.
+    pub time_zone: Option<&'a str>,
+    /// Include cancelled events or occurrences.
+    pub show_deleted: Option<bool>,
+}
+
+impl EventListOptions<'_> {
+    pub(crate) fn query_params(&self) -> Vec<(&'static str, String)> {
+        let mut params = Vec::new();
+        for (name, value) in [
+            ("timeMin", self.time_min),
+            ("timeMax", self.time_max),
+            ("pageToken", self.page_token),
+            ("orderBy", self.order_by),
+            ("timeZone", self.time_zone),
+        ] {
+            if let Some(value) = value {
+                params.push((name, value.to_owned()));
+            }
+        }
+        if let Some(max_results) = self.max_results {
+            params.push(("maxResults", max_results.to_string()));
+        }
+        for (name, value) in [
+            ("singleEvents", self.single_events),
+            ("showDeleted", self.show_deleted),
+        ] {
+            if let Some(value) = value {
+                params.push((name, value.to_string()));
+            }
+        }
+        params
+    }
 }
 
 /// Response from the events list endpoint.
@@ -154,6 +209,80 @@ pub struct FreeBusyResponse {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn recurring_occurrence_identity_survives_movement_and_cancellation() {
+        for payload in [
+            serde_json::json!({
+                "id":"series_20260302T140000Z", "status":"confirmed",
+                "recurringEventId":"series",
+                "originalStartTime":{"dateTime":"2026-03-02T09:00:00-05:00","timeZone":"America/New_York"},
+                "start":{"dateTime":"2026-03-02T11:00:00-05:00","timeZone":"America/New_York"}
+            }),
+            serde_json::json!({
+                "id":"series_20260303", "status":"cancelled",
+                "recurringEventId":"series", "originalStartTime":{"date":"2026-03-03"}
+            }),
+        ] {
+            let event: super::Event = serde_json::from_value(payload.clone()).unwrap();
+            assert_eq!(event.recurring_event_id.as_deref(), Some("series"));
+            let encoded = serde_json::to_value(&event).unwrap();
+            assert_eq!(encoded["recurringEventId"], payload["recurringEventId"]);
+            for field in ["date", "dateTime", "timeZone"] {
+                assert_eq!(
+                    encoded["originalStartTime"][field],
+                    payload["originalStartTime"][field]
+                );
+            }
+            if event.status.as_deref() == Some("cancelled") {
+                assert!(event.start.is_none());
+                assert!(event.end.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn non_recurring_event_payload_omits_new_identity_fields() {
+        let event: super::Event =
+            serde_json::from_value(serde_json::json!({"summary":"Meeting"})).unwrap();
+        let value = serde_json::to_value(event).unwrap();
+        // Preserve existing creation payloads and their stored idempotency fingerprints.
+        assert!(value.get("recurringEventId").is_none());
+        assert!(value.get("originalStartTime").is_none());
+    }
+
+    #[test]
+    fn list_options_preserve_provider_defaults_and_explicit_false() {
+        assert!(super::EventListOptions::default().query_params().is_empty());
+        let options = super::EventListOptions {
+            time_min: Some("2026-03-01T00:00:00Z"),
+            time_max: Some("2026-04-01T00:00:00Z"),
+            max_results: Some(2500),
+            page_token: Some("opaque +/=&?"),
+            single_events: Some(true),
+            order_by: Some("startTime"),
+            time_zone: Some("America/New_York"),
+            show_deleted: Some(false),
+        };
+        let params: std::collections::BTreeMap<_, _> = options.query_params().into_iter().collect();
+        assert_eq!(params.len(), 8);
+        assert_eq!(params["timeMin"], "2026-03-01T00:00:00Z");
+        assert_eq!(params["timeMax"], "2026-04-01T00:00:00Z");
+        assert_eq!(params["maxResults"], "2500");
+        assert_eq!(params["pageToken"], "opaque +/=&?");
+        assert_eq!(params["singleEvents"], "true");
+        assert_eq!(params["orderBy"], "startTime");
+        assert_eq!(params["timeZone"], "America/New_York");
+        assert_eq!(params["showDeleted"], "false");
+        assert_eq!(
+            super::EventListOptions {
+                single_events: Some(false),
+                ..Default::default()
+            }
+            .query_params(),
+            vec![("singleEvents", "false".to_owned())]
+        );
+    }
 
     // ═══════════════════════════════════════════════════════════════════════
     // CalendarEntry tests
@@ -373,6 +502,8 @@ mod tests {
             html_link: None,
             hangout_link: None,
             recurrence: vec![],
+            recurring_event_id: None,
+            original_start_time: None,
         };
         let serialized = serde_json::to_value(&original).unwrap();
         let deserialized: Event = serde_json::from_value(serialized).unwrap();
@@ -399,6 +530,8 @@ mod tests {
             html_link: None,
             hangout_link: None,
             recurrence: vec!["RRULE:FREQ=DAILY".into()],
+            recurring_event_id: None,
+            original_start_time: None,
         };
         let cloned = event.clone();
         assert_eq!(cloned.id, event.id);
@@ -422,6 +555,8 @@ mod tests {
             html_link: None,
             hangout_link: None,
             recurrence: vec![],
+            recurring_event_id: None,
+            original_start_time: None,
         };
         let dbg = format!("{event:?}");
         assert!(dbg.contains("Event"), "got: {dbg}");
@@ -444,6 +579,8 @@ mod tests {
             html_link: Some("https://example.com".into()),
             hangout_link: Some("https://meet.google.com/abc".into()),
             recurrence: vec![],
+            recurring_event_id: None,
+            original_start_time: None,
         };
         let json_str = serde_json::to_string(&event).unwrap();
         assert!(
@@ -1225,6 +1362,8 @@ mod tests {
             html_link: None,
             hangout_link: None,
             recurrence: vec![],
+            recurring_event_id: None,
+            original_start_time: None,
         };
         let _cloned = evt.clone();
         assert_eq!(evt.id.as_deref(), Some("e-orig"));
@@ -1614,6 +1753,8 @@ mod tests {
             html_link: Some("https://calendar.google.com/event?eid=abc".into()),
             hangout_link: Some("https://meet.google.com/abc-defg-hij".into()),
             recurrence: vec!["RRULE:FREQ=WEEKLY;COUNT=4".into()],
+            recurring_event_id: None,
+            original_start_time: None,
         };
 
         let json = serde_json::to_value(&event).unwrap();
