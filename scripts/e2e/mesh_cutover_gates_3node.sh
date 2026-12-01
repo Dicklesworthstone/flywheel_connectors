@@ -15,6 +15,7 @@ RUN_ID="${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
 OUT_ROOT="${OUT_ROOT:-}"
 HOSTS_CSV="${FCP_CUTOVER_GATE_HOSTS:-}"
 DRY_RUN=false
+PLACEMENT_ARGS=()
 
 usage() {
   cat <<'EOF'
@@ -27,6 +28,8 @@ four stable cutover gates green and all hosts agree on the same gate data_hash.
 Options:
   --hosts <csv>       Comma-separated fcp-host endpoints. Requires at least 3.
                       Env fallback: FCP_CUTOVER_GATE_HOSTS.
+  --live-placement      Query owner-protected placement on each selected host using
+                        FCP_HOST_ADMIN_BEARER_TOKEN.
   --run-id <id>       Stable run id. Env fallback: RUN_ID.
   --out-root <path>   Evidence root. Env fallback: OUT_ROOT.
   --dry-run           Write a planned bundle without contacting hosts.
@@ -101,6 +104,10 @@ while [[ $# -gt 0 ]]; do
     --out-root)
       OUT_ROOT="${2:-}"
       shift 2
+      ;;
+    --live-placement)
+      PLACEMENT_ARGS=(--live-placement)
+      shift
       ;;
     --dry-run)
       DRY_RUN=true
@@ -186,7 +193,7 @@ for index in "${!HOSTS[@]}"; do
   output_path="${OUT_ROOT}/hosts/host_${ordinal}.json"
   host_start_ms="$(now_ms)"
 
-  if ! run_fwc --json --host "${host}" mesh cutover-gates > "${output_path}"; then
+  if ! run_fwc --json --host "${host}" mesh cutover-gates "${PLACEMENT_ARGS[@]}" > "${output_path}"; then
     failures=$((failures + 1))
     elapsed=$(( $(now_ms) - host_start_ms ))
     details="$(jq -n \
@@ -301,15 +308,16 @@ jq -n \
     }
   }' > "${MANIFEST_JSON}"
 
-cat > "${REPLAY_SH}" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-
+{
+  printf '%s\n' '#!/usr/bin/env bash' 'set -euo pipefail'
+  declare -p PLACEMENT_ARGS
+  cat <<'EOF'
 : "${FCP_CUTOVER_GATE_HOSTS:?set comma-separated live fcp-host endpoints}"
 bash scripts/e2e/mesh_cutover_gates_3node.sh \
   --hosts "${FCP_CUTOVER_GATE_HOSTS}" \
-  --out-root "${OUT_ROOT:-artifacts/mesh-cutover-gates/3node/replay}"
+  --out-root "${OUT_ROOT:-artifacts/mesh-cutover-gates/3node/replay}" "${PLACEMENT_ARGS[@]}"
 EOF
+} > "${REPLAY_SH}"
 chmod +x "${REPLAY_SH}"
 
 if [[ "${status}" != "pass" ]]; then

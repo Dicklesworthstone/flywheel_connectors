@@ -25,7 +25,7 @@ one missed gossip interval before a gate turns non-green.
 
 ## Host Config Shape
 
-When fcp-host grows live cutover-gate telemetry, use this TOML shape:
+The CLI accepts the following TOML shape through `--config`.
 
 ```toml
 [mesh.cutover_gates]
@@ -70,7 +70,23 @@ fwc mesh cutover-gates --min-connectors 5 --replica-count 3 --json
 fwc mesh explain-availability github --host "$FCP_HOST" --json
 ```
 
-When `--host` is provided, the command performs a redaction-safe host-admin
+### Live executable placement
+
+To count retained connector images across the mesh, use an owner credential and a selected host.
+
+```bash
+fwc --json --host https://node-a.example.net mesh cutover-gates \
+  --admin-token-file /run/secrets/fcp-host-owner \
+  --zone z:work --min-connectors 3 --replica-count 2
+```
+
+With `FCP_HOST_ADMIN_BEARER_TOKEN` in the environment, select the same read with `--live-placement`. The CLI sends the credential only to the protected `GET /rpc/admin/mesh/cutover-gates` route. HTTPS, literal loopback HTTP, and Unix sockets are supported. The public route continues to serve its inexpensive compatibility snapshot.
+
+Each eligible Linux native executable or WASI component contributes the SHA-256 digest of its retained bytes. The selected host compares its local observations with peer advertisements signed within the previous 60 seconds under current mesh membership. It counts a connector once when the same image is present on enough distinct signing identities in a common zone. At least two holders are required even when the requested replica threshold is one. A scoped query counts the selected zone. An unscoped query still requires the holders of each image to share a zone.
+
+The report gives the number of qualifying connectors and the largest matching holder count. Green requires the requested connector count and at least three observed nodes. A complete observation below target is red. An incomplete observation below target is skipped, for example when a peer is unreachable or its advertised connector lacks a retained-image digest. Executable placement is independent of lifecycle-state durability, audit checkpoints, and policy distribution. Each has its own gate.
+
+When `--host` is provided without live placement, the command performs a redaction-safe host-admin
 probe and reports it under `live_telemetry`. The probe first confirms the host
 catalog is reachable, then reads `GET /rpc/mesh/cutover-gates` for direct
 per-gate live telemetry. A reachable catalog does not make any gate green by

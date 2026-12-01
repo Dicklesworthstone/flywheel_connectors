@@ -214,6 +214,7 @@ mod manifest_cmd;
 mod mcp_resources;
 #[allow(dead_code)] // Mesh targeting and availability command family.
 mod mesh_cmd;
+mod mesh_cutover_placement;
 #[allow(dead_code)] // Mesh context, targeting, placement, and rollout.
 mod mesh_targeting;
 mod native_events;
@@ -1067,6 +1068,15 @@ struct MeshAvailabilityArgs {
 
 #[derive(Args, Debug, Serialize)]
 struct MeshCutoverGatesArgs {
+    /// Read current placement evidence using the selected host's owner-protected route.
+    #[arg(long)]
+    live_placement: bool,
+
+    /// Use live placement and read the owner bearer from this file (default FCP_HOST_ADMIN_BEARER_TOKEN).
+    #[arg(long, value_name = "PATH")]
+    #[serde(skip_serializing)]
+    admin_token_file: Option<PathBuf>,
+
     /// Optional fcp-host TOML config containing [mesh.cutover_gates].
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
@@ -12510,8 +12520,18 @@ fn parse_direct_cutover_gate_snapshot(
     Ok(gates)
 }
 
-fn cutover_gate_live_telemetry(explicit_host: Option<&str>) -> CutoverGateLiveTelemetry {
-    let Some(host) = explicit_host.map(str::trim).filter(|host| !host.is_empty()) else {
+fn cutover_gate_live_telemetry(
+    explicit_host: Option<&str>,
+    placement_client: Option<HostAdminClient>,
+    targets: &mesh_cmd::MeshCutoverGateArgs,
+    zone: Option<&str>,
+) -> CutoverGateLiveTelemetry {
+    let protected = placement_client.is_some();
+    let (endpoint_hash, client) = if let Some(client) = placement_client {
+        (sha256_prefixed(client.endpoint.as_bytes()), Ok(client))
+    } else if let Some(host) = explicit_host.map(str::trim).filter(|host| !host.is_empty()) {
+        (sha256_prefixed(host.as_bytes()), HostAdminClient::new(host))
+    } else {
         return CutoverGateLiveTelemetry {
             summary: json!({
                 "source": "none",
@@ -12531,8 +12551,7 @@ fn cutover_gate_live_telemetry(explicit_host: Option<&str>) -> CutoverGateLiveTe
         };
     };
 
-    let endpoint_hash = sha256_prefixed(host.as_bytes());
-    let client = match HostAdminClient::new(host) {
+    let client = match client {
         Ok(client) => client,
         Err(error) => {
             return CutoverGateLiveTelemetry {
@@ -12556,9 +12575,21 @@ fn cutover_gate_live_telemetry(explicit_host: Option<&str>) -> CutoverGateLiveTe
         }
     };
 
-    match client.catalog(None) {
-        Ok((catalog, _response)) => match client.cutover_gates_snapshot() {
-            Ok(snapshot) => match parse_direct_cutover_gate_snapshot(&snapshot) {
+    // Owner credentials are confined to the protected endpoint. The live
+    // placement snapshot is self-contained and does not need discovery.
+    let probe = if protected {
+        Ok((None, mesh_cutover_placement::read(&client, targets, zone)))
+    } else {
+        client.catalog(None).map(|(catalog, _)| {
+            (Some(catalog.connectors.len()), client.cutover_gates_snapshot())
+        })
+    };
+    match probe {
+        Ok((catalog_count, snapshot)) => match snapshot {
+            Ok(snapshot) => match parse_direct_cutover_gate_snapshot(&snapshot).and_then(|gates| {
+                mesh_cutover_placement::validate_snapshot(&snapshot, &gates, protected, zone, targets)?;
+                Ok(gates)
+            }) {
                 Ok(gates) => CutoverGateLiveTelemetry {
                     summary: json!({
                         "source": "host-admin-api",
@@ -12566,7 +12597,7 @@ fn cutover_gate_live_telemetry(explicit_host: Option<&str>) -> CutoverGateLiveTe
                         "reason_code": "direct-cutover-telemetry-available",
                         "direct_gate_telemetry_available": true,
                         "endpoint_hash": endpoint_hash,
-                        "catalog_connector_count": catalog.connectors.len(),
+                        "catalog_connector_count": catalog_count,
                         "missing_routes": [],
                         "message": "The host admin API exposed direct live cutover-gate telemetry.",
                     }),
@@ -12579,7 +12610,7 @@ fn cutover_gate_live_telemetry(explicit_host: Option<&str>) -> CutoverGateLiveTe
                         "reason_code": "direct-cutover-telemetry-invalid",
                         "direct_gate_telemetry_available": false,
                         "endpoint_hash": endpoint_hash,
-                        "catalog_connector_count": catalog.connectors.len(),
+                        "catalog_connector_count": catalog_count,
                         "missing_routes": ["valid-cutover-gate-snapshot"],
                         "error_hash": sha256_prefixed(error.as_bytes()),
                         "message": "The host admin API is reachable, but its direct cutover-gate telemetry snapshot is malformed; gates remain skipped.",
@@ -12587,6 +12618,29 @@ fn cutover_gate_live_telemetry(explicit_host: Option<&str>) -> CutoverGateLiveTe
                     direct_gates: None,
                 },
             },
+            Err(error) if protected => {
+                let status = error.downcast_ref::<reqwest::Error>()
+                    .and_then(reqwest::Error::status)
+                    .map(|status| status.as_u16());
+                CutoverGateLiveTelemetry {
+                    summary: json!({
+                        "source": "host-admin-api",
+                        "state": if status.is_some() { "reachable" } else { "unavailable" },
+                        "reason_code": if matches!(status, Some(401 | 403)) {
+                            "admin-credential-rejected"
+                        } else {
+                            "protected-cutover-telemetry-unavailable"
+                        },
+                        "http_status": status,
+                        "direct_gate_telemetry_available": false,
+                        "endpoint_hash": endpoint_hash,
+                        "catalog_connector_count": Value::Null,
+                        "missing_routes": ["/rpc/admin/mesh/cutover-gates"],
+                        "message": "Could not read the owner-protected placement snapshot. Check the selected host and owner credential.",
+                    }),
+                    direct_gates: None,
+                }
+            }
             Err(error) => CutoverGateLiveTelemetry {
                 summary: json!({
                     "source": "host-admin-api",
@@ -12594,7 +12648,7 @@ fn cutover_gate_live_telemetry(explicit_host: Option<&str>) -> CutoverGateLiveTe
                     "reason_code": "direct-cutover-telemetry-unavailable",
                     "direct_gate_telemetry_available": false,
                     "endpoint_hash": endpoint_hash,
-                    "catalog_connector_count": catalog.connectors.len(),
+                    "catalog_connector_count": catalog_count,
                     "missing_routes": [
                         "connector-state-root-replication",
                         "audit-chain-quorum",
@@ -12663,7 +12717,16 @@ fn mesh_cutover_gates_dispatch(
         Err(dispatch) => return Ok(dispatch),
     };
     let started_at = std::time::Instant::now();
-    let live_telemetry = cutover_gate_live_telemetry(explicit_host);
+    let placement_client = match mesh_cutover_placement::prepare(args, explicit_host, &gate_args) {
+        Ok(client) => client,
+        Err(outcome) => return Ok(outcome),
+    };
+    let live_telemetry = cutover_gate_live_telemetry(
+        explicit_host,
+        placement_client,
+        &gate_args,
+        args.zone.as_deref(),
+    );
     let CutoverGateLiveTelemetry {
         summary: live_telemetry,
         direct_gates,
@@ -41276,6 +41339,80 @@ mod tests {
             4
         );
         assert_eq!(payload["red_gate_ids"].as_array().map(Vec::len), Some(0));
+    }
+
+    #[test]
+    fn cutover_live_placement_uses_only_the_owner_route_and_resolved_thresholds() {
+        use fcp_testkit::{HttpFixtureResponse, HttpFixtureRoute, HttpFixtureServer};
+
+        let server = HttpFixtureServer::start().unwrap();
+        let route = "/rpc/admin/mesh/cutover-gates";
+        let owner = connector_state_test_owner();
+        let mut snapshot = mock_direct_green_cutover_gate_snapshot();
+        snapshot["zone"] = json!("z:work");
+        let gate = snapshot["gates"].as_array_mut().unwrap().iter_mut()
+            .find(|gate| gate["gate_id"] == "mesh-inventory-placement").unwrap();
+        gate["measured_value"]["zone"] = json!("z:work");
+        gate["target"]["connectors_meeting_predicate"] = json!(2);
+        gate["target"]["placement.replica_count"] = json!(4);
+        gate["target"]["node_count_gte"] = json!(3);
+        gate["measured_value"]["placement.replica_count"] = json!(4);
+        server.mount(HttpFixtureRoute::get(route)
+            .with_query("min_connectors", "2")
+            .with_query("replica_count", "4")
+            .require_bearer("test-owner-credential")
+            .require_header("x-fcp-zone", "z:owner")
+            .respond_with(HttpFixtureResponse::json(snapshot)));
+        let (exit, result) = execute_json(&[
+            "fwc", "--json", "--host", &server.base_url(), "mesh", "cutover-gates",
+            "--min-connectors", "2", "--replica-count", "4", "--zone", "z:work",
+            "--admin-token-file", owner.path().to_str().unwrap(),
+        ]);
+        assert_eq!(exit, CliExitCode::Success.into(), "{result}");
+        let inventory = result["gates"].as_array().unwrap().iter()
+            .find(|gate| gate["gate_id"] == "mesh-inventory-placement").unwrap();
+        assert_eq!(inventory["status"], "green");
+        assert_eq!(inventory["measured_value"]["zone"], "z:work");
+        assert!(!result.to_string().contains("test-owner-credential"));
+        server.assert_request_count(1);
+        assert!(server.recorded_requests()[0].target.contains("zone=z%3Awork"));
+    }
+
+    #[test]
+    fn cutover_live_placement_refuses_missing_credentials_and_insecure_remote_http() {
+        let owner = connector_state_test_owner();
+        let (exit, result) = execute_json(&[
+            "fwc", "--json", "--host", "http://127.0.0.1:9", "mesh", "cutover-gates",
+            "--live-placement", "--admin-token-file", "/missing/fwc-owner-token",
+        ]);
+        assert_eq!(exit, CliExitCode::PolicyDenied.into());
+        assert_eq!(result["error"]["type"], "invalid-admin-credential");
+        let (exit, result) = execute_json(&[
+            "fwc", "--json", "--host", "http://example.invalid", "mesh", "cutover-gates",
+            "--admin-token-file", owner.path().to_str().unwrap(),
+        ]);
+        assert_eq!(exit, CliExitCode::Validation.into());
+        assert_eq!(result["error"]["type"], "invalid-host-endpoint");
+        assert!(!result.to_string().contains("test-owner-credential"));
+    }
+
+    #[test]
+    fn cutover_live_placement_never_redirects_owner_credentials() {
+        use fcp_testkit::{HttpFixtureResponse, HttpFixtureRoute, HttpFixtureServer};
+
+        let source = HttpFixtureServer::start().unwrap();
+        let destination = HttpFixtureServer::start().unwrap();
+        let owner = connector_state_test_owner();
+        source.mount(HttpFixtureRoute::get("/rpc/admin/mesh/cutover-gates")
+            .require_bearer("test-owner-credential")
+            .respond_with(HttpFixtureResponse::redirect(307, &destination.base_url())));
+        let (_, result) = execute_json(&[
+            "fwc", "--json", "--host", &source.base_url(), "mesh", "cutover-gates",
+            "--live-placement", "--admin-token-file", owner.path().to_str().unwrap(),
+        ]);
+        assert_eq!(result["overall_status"], "skip");
+        source.assert_request_count(1);
+        destination.assert_request_count(0);
     }
 
     #[test]

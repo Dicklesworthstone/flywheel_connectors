@@ -705,7 +705,7 @@ impl MeshCutoverGate {
                 let replicas = number("placement.replica_count")?;
                 flag("placement.has_mesh_replica")?
                     && count >= target("connectors_meeting_predicate")?
-                    && replicas >= target("placement.replica_count")?
+                    && replicas >= target("placement.replica_count")?.max(2)
             }
             "mesh-lifecycle-state-replication" => {
                 same_filter("replica_count")?;
@@ -2223,6 +2223,16 @@ mod tests {
         let stricter = MeshCutoverGateArgs { replica_count: 3, ..Default::default() };
         let evaluated = evaluate_direct_cutover_gates(&stricter, green_host_snapshot());
         assert!(evaluated[..2].iter().all(|gate| gate.status == CutoverGateStatus::Skip));
+    }
+
+    #[test]
+    fn placement_requires_distinct_holders_even_when_the_selected_minimum_is_one() {
+        let args = MeshCutoverGateArgs { replica_count: 1, ..Default::default() };
+        let mut snapshot = green_host_snapshot();
+        snapshot[0].target["placement.replica_count"] = json!(1);
+        snapshot[0].measured_value["placement.replica_count"] = json!(1);
+        let gates = evaluate_direct_cutover_gates(&args, snapshot);
+        assert_eq!(gates[0].status, CutoverGateStatus::Red);
     }
 
     #[test]
