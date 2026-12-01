@@ -112,7 +112,7 @@ use fcp_kernel::{
     ApprovalMode, ConnectorHealth, ConnectorId, HandshakeRequest, HandshakeResponse,
     HealthSnapshot, HealthState, Introspection, InvokeRequest, InvokeResponse,
     InvokeRouteProvenance, InvokeStatus, LifecycleError, LifecycleManager, LifecycleState,
-    LifecycleStatus, LimitType, OperationId, RateLimitDeclarations, RateLimitEnforcement,
+    LifecycleStatus, OperationId, RateLimitDeclarations, RateLimitEnforcement,
     RateLimitPool, RateLimitScope, RateLimitUnit, RequestId, ResponseMetadata, SelfCheckReport,
     SimulateRequest, SimulateResponse,
 };
@@ -146,7 +146,7 @@ use fcp_provider_auth::{
     OAuthRefreshTokenTransport, OAuthTokens, TokenRefreshActor, TokenRefreshDecision,
     TokenRefreshOutcome, TokenRefreshPolicy,
 };
-use fcp_ratelimit::{BackpressureThresholds, RateLimiter, TokenBucket, TokenBucketRegistry};
+use fcp_ratelimit::{RateLimiter, TokenBucket, TokenBucketRegistry};
 use fcp_sandbox::{
     CredentialInjector, DefaultTlsVerifier, EgressError, EgressGuard, EgressHttpRequest,
     EgressTcpConnectRequest, HttpHeader, NoOpCredentialInjector, TlsVerifier, WasiConfig,
@@ -3847,12 +3847,16 @@ impl HostRateLimitBucketKey {
 const MAX_HOST_RATE_LIMIT_BUCKETS: usize = 16_384;
 
 struct HostRateLimiterStore {
+    // Every subset of a connector's pools shares a commit lock. Fixed stripes
+    // avoid an unbounded per-connector lock registry.
+    reservations: [StdMutex<()>; 64],
     buckets: TokenBucketRegistry<HostRateLimitBucketKey>,
 }
 
 impl Default for HostRateLimiterStore {
     fn default() -> Self {
         Self {
+            reservations: std::array::from_fn(|_| StdMutex::new(())),
             buckets: TokenBucketRegistry::new(MAX_HOST_RATE_LIMIT_BUCKETS),
         }
     }
@@ -3896,13 +3900,6 @@ fn rate_limiter_config_from_pool(
         config = config.with_burst(capacity);
     }
     Ok(config)
-}
-
-fn limit_type_for_unit(unit: RateLimitUnit) -> LimitType {
-    match unit {
-        RateLimitUnit::Requests => LimitType::Rpm,
-        RateLimitUnit::Tokens | RateLimitUnit::Bytes | RateLimitUnit::Custom => LimitType::Quota,
-    }
 }
 
 fn rate_limit_scope_label(scope: RateLimitScope) -> &'static str {
@@ -5090,7 +5087,7 @@ impl SubprocessRegistry {
         )))
     }
 
-    async fn enforce_invoke_rate_limits(
+    fn enforce_invoke_rate_limits(
         &self,
         request: &InvokeRequest,
         introspection: &IntrospectionResponse,
@@ -5098,169 +5095,48 @@ impl SubprocessRegistry {
         principal: &str,
         mode: RateLimitMode,
     ) -> HostResult<()> {
-        let operation = introspection
+        if let Some(declarations) = declarations
+            && let Some(ids) = declarations.tool_pool_map.get(request.operation.as_str())
+        {
+            // The admitted catalog is ordered by pool ID for bounded lookup.
+            let pools = ids
+                .iter()
+                .map(|id| {
+                    declarations
+                        .limits
+                        .binary_search_by(|pool| pool.id.cmp(id))
+                        .map(|index| &declarations.limits[index])
+                        .map_err(|_| {
+                            HostError::PreflightFailed(format!(
+                                "operation `{}` maps to unknown rate limit pool `{id}`",
+                                request.operation
+                            ))
+                        })
+                })
+                .collect::<HostResult<Vec<_>>>()?;
+            return self.rate_limiters.enforce(request, principal, &pools, mode);
+        }
+        if let Some(limit) = introspection
             .introspection
             .operations
             .iter()
-            .find(|operation| operation.id == request.operation);
-        let mut enforced_declared_pool = false;
-
-        if let Some(declarations) = declarations
-            && let Some(pool_ids) = declarations.tool_pool_map.get(request.operation.as_str())
+            .find(|op| op.id == request.operation)
+            .and_then(|op| op.rate_limit.as_ref())
         {
-            for pool_id in pool_ids {
-                let pool = declarations
-                    .limits
-                    .iter()
-                    .find(|pool| pool.id == *pool_id)
-                    .ok_or_else(|| {
-                        HostError::PreflightFailed(format!(
-                            "rate limit declarations for connector `{}` map operation `{}` to unknown pool `{pool_id}`",
-                            request.connector_id,
-                            request.operation.as_str()
-                        ))
-                    })?;
-                self.enforce_declared_rate_limit_pool(request, principal, pool, mode)
-                    .await?;
-                enforced_declared_pool = true;
-            }
-        }
-
-        if !enforced_declared_pool
-            && let Some(rate_limit) = operation.and_then(|operation| operation.rate_limit.as_ref())
-        {
-            self.enforce_inline_operation_rate_limit(request, principal, rate_limit, mode)
-                .await?;
-        }
-
-        Ok(())
-    }
-
-    async fn enforce_declared_rate_limit_pool(
-        &self,
-        request: &InvokeRequest,
-        principal: &str,
-        pool: &RateLimitPool,
-        mode: RateLimitMode,
-    ) -> HostResult<()> {
-        if matches!(pool.enforcement, RateLimitEnforcement::Advisory) {
-            return Ok(());
-        }
-        if pool.config.unit != RateLimitUnit::Requests {
-            // Invoke admission has no trusted provider-byte or token measurement.
-            if pool.enforcement == RateLimitEnforcement::Hard {
-                return Err(HostError::PreflightFailed(format!(
-                    "host cannot measure {:?} required by hard rate limit pool `{}`",
-                    pool.config.unit, pool.id
-                )));
-            }
-            tracing::warn!(pool_id = %pool.id, unit = ?pool.config.unit, "soft quota has no host meter");
-            return Ok(());
-        }
-        pool.validate().map_err(|error| {
-            HostError::PreflightFailed(format!(
-                "invalid rate limit pool `{}` for connector `{}`: {error}",
-                pool.id, request.connector_id
-            ))
-        })?;
-        self.enforce_rate_limit_pool(request, principal, pool, mode)
-            .await
-    }
-
-    async fn enforce_inline_operation_rate_limit(
-        &self,
-        request: &InvokeRequest,
-        principal: &str,
-        rate_limit: &fcp_core::RateLimit,
-        mode: RateLimitMode,
-    ) -> HostResult<()> {
-        rate_limit.validate().map_err(|error| {
-            HostError::PreflightFailed(format!(
-                "invalid rate limit for connector `{}` operation `{}`: {error}",
-                request.connector_id,
-                request.operation.as_str()
-            ))
-        })?;
-        let pool = admitted_rate_limits::inline_pool(
-            request.connector_id.as_str(),
-            request.operation.as_str(),
-            rate_limit,
-        );
-        self.enforce_rate_limit_pool(request, principal, &pool, mode)
-            .await
-    }
-
-    async fn enforce_rate_limit_pool(
-        &self,
-        request: &InvokeRequest,
-        principal: &str,
-        pool: &RateLimitPool,
-        mode: RateLimitMode,
-    ) -> HostResult<()> {
-        let key = HostRateLimitBucketKey::new(request, principal, pool);
-        let bucket = self.rate_limiters.bucket_for(key, pool)?;
-        let retry_after_ms = match mode {
-            RateLimitMode::Inspect => {
-                // state() performs the same synchronized refill as acquisition,
-                // but leaves all permits available for the later atomic invoke.
-                let snapshot = bucket.state();
-                if snapshot.remaining > 0 {
-                    return Ok(());
-                }
-                u64::try_from(snapshot.reset_after.as_millis())
-                    .unwrap_or(u64::MAX)
-                    .max(u64::from(!snapshot.reset_after.is_zero()))
-            }
-            RateLimitMode::Consume => {
-                let context = fcp_ratelimit::ThrottleContext {
-                    zone_id: request.zone_id.clone(),
-                    connector_id: Some(request.connector_id.clone()),
-                    operation_id: Some(request.operation.clone()),
-                    limit_type: limit_type_for_unit(pool.config.unit),
-                };
-                let outcome = fcp_ratelimit::enforce(
-                    bucket.as_ref(),
-                    1,
-                    &context,
-                    BackpressureThresholds::standard(),
-                )
-                .await;
-                if outcome.allowed {
-                    return Ok(());
-                }
-                outcome
-                    .backpressure
-                    .retry_after_ms
-                    .or_else(|| {
-                        outcome
-                            .violation
-                            .as_ref()
-                            .map(|violation| violation.retry_after_ms)
-                    })
-                    .unwrap_or(0)
-            }
-        };
-        if matches!(pool.enforcement, RateLimitEnforcement::Soft) {
-            tracing::warn!(
-                event = "invoke_rate_limit_soft_exceeded",
-                connector_id = %request.connector_id,
-                operation = %request.operation,
-                zone_id = %request.zone_id,
-                pool_id = %pool.id,
-                retry_after_ms,
-                mode = ?mode,
-                "soft host invoke rate limit exceeded; allowing request"
+            limit.validate().map_err(|error| {
+                HostError::PreflightFailed(format!(
+                    "invalid rate limit for connector `{}` operation `{}`: {error}",
+                    request.connector_id, request.operation
+                ))
+            })?;
+            let pool = admitted_rate_limits::inline_pool(
+                request.connector_id.as_str(),
+                request.operation.as_str(),
+                limit,
             );
-            return Ok(());
+            return self.rate_limiters.enforce(request, principal, &[&pool], mode);
         }
-
-        Err(HostError::PreflightFailed(format!(
-            "rate limit pool `{}` exceeded for connector `{}` operation `{}` in zone `{}`; retry after {retry_after_ms} ms",
-            pool.id,
-            request.connector_id,
-            request.operation.as_str(),
-            request.zone_id.as_str()
-        )))
+        Ok(())
     }
 
     async fn simulate(
@@ -9905,8 +9781,7 @@ async fn verify_live_request_for_target(
                 .and_then(|snapshot| snapshot.manifest_constraints.rate_limits.as_deref()),
             principal,
             rate_limit_mode,
-        )
-        .await?;
+        )?;
 
     // Membership may have changed while persisted policy or quota was awaited.
     enforce_live_holder_proof(state, request, verified_claims)?;
@@ -22147,24 +22022,21 @@ deny_ptrace = true
         pool.scope = RateLimitScope::Global;
         let mut request = operation_network_request("op.a");
         registry
-            .enforce_declared_rate_limit_pool(&request, "alice", &pool, RateLimitMode::Consume)
-            .await
+            .rate_limiters.enforce(&request, "alice", &[&pool], RateLimitMode::Consume)
             .unwrap();
 
         request.zone_id = ZoneId::private();
         request.operation = OperationId::from_static("op.b");
         for mode in [RateLimitMode::Inspect, RateLimitMode::Consume] {
             let error = registry
-                .enforce_declared_rate_limit_pool(&request, "bob", &pool, mode)
-                .await
+                .rate_limiters.enforce(&request, "bob", &[&pool], mode)
                 .expect_err("another zone must observe the spent global token");
             assert!(matches!(error, HostError::PreflightFailed(_)));
         }
 
         request.connector_id = ConnectorId::from_static("fcp.test:other:1.0.0");
         registry
-            .enforce_declared_rate_limit_pool(&request, "bob", &pool, RateLimitMode::Consume)
-            .await
+            .rate_limiters.enforce(&request, "bob", &[&pool], RateLimitMode::Consume)
             .expect("a pool name is local to its declaring connector");
         assert_eq!(registry.rate_limiters.buckets.len(), 2);
     }
@@ -22176,33 +22048,89 @@ deny_ptrace = true
             .unwrap();
         registry.rate_limiters = Arc::new(HostRateLimiterStore {
             buckets: TokenBucketRegistry::new(1),
+            ..HostRateLimiterStore::default()
         });
         let request = operation_network_request("op.a");
         let mut pool = host_rate_limit_test_pool();
         registry
-            .enforce_rate_limit_pool(&request, "alice", &pool, RateLimitMode::Consume)
-            .await
+            .rate_limiters.enforce(&request, "alice", &[&pool], RateLimitMode::Consume)
             .unwrap();
         for mode in [RateLimitMode::Inspect, RateLimitMode::Consume] {
             let error = registry
-                .enforce_rate_limit_pool(&request, "bob", &pool, mode)
-                .await
+                .rate_limiters.enforce(&request, "bob", &[&pool], mode)
                 .expect_err("new identity must not evict spent quota");
             assert!(matches!(error, HostError::Unavailable(_)));
             let error = registry
-                .enforce_rate_limit_pool(&request, "alice", &pool, mode)
-                .await
+                .rate_limiters.enforce(&request, "alice", &[&pool], mode)
                 .expect_err("the original principal remains rate limited");
             assert!(matches!(error, HostError::PreflightFailed(_)));
         }
         pool.enforcement = RateLimitEnforcement::Soft;
         assert!(matches!(
             registry
-                .enforce_rate_limit_pool(&request, "bob", &pool, RateLimitMode::Consume)
-                .await,
+                .rate_limiters.enforce(&request, "bob", &[&pool], RateLimitMode::Consume),
             Err(HostError::Unavailable(_))
         ));
         assert_eq!(registry.rate_limiters.buckets.len(), 1);
+    }
+
+    #[test]
+    fn denied_multi_pool_reservation_preserves_the_other_operations_quota() {
+        let store = HostRateLimiterStore::default();
+        let request = operation_network_request("op.a");
+        let first = host_rate_limit_test_pool();
+        let mut exhausted = first.clone();
+        exhausted.id = "exhausted".into();
+
+        store.enforce(&request, "alice", &[&exhausted], RateLimitMode::Consume).unwrap();
+        for mode in [RateLimitMode::Inspect, RateLimitMode::Consume] {
+            let error = store.enforce(&request, "alice", &[&first, &exhausted], mode).unwrap_err();
+            assert!(error.to_string().contains("exhausted"));
+        }
+        store.enforce(&request, "alice", &[&first], RateLimitMode::Consume)
+            .expect("a refused compound reservation cannot debit an earlier pool");
+    }
+
+    #[test]
+    fn overlapping_requests_charge_only_the_compound_reservation_that_succeeds() {
+        let store = HostRateLimiterStore::default();
+        let request = operation_network_request("op.a");
+        let shared = host_rate_limit_test_pool();
+        let mut left = shared.clone();
+        left.id = "left".into();
+        let mut right = shared.clone();
+        right.id = "right".into();
+        let start = std::sync::Barrier::new(2);
+        let reserve = |independent: &RateLimitPool| {
+            start.wait();
+            store.enforce(&request, "alice", &[independent, &shared], RateLimitMode::Consume)
+        };
+        let (left_result, right_result) = std::thread::scope(|scope| {
+            let left_thread = scope.spawn(|| reserve(&left));
+            let right_result = reserve(&right);
+            (left_thread.join().unwrap(), right_result)
+        });
+        assert_ne!(left_result.is_ok(), right_result.is_ok());
+        let unspent = if left_result.is_err() { &left } else { &right };
+        store.enforce(&request, "alice", &[unspent], RateLimitMode::Consume)
+            .expect("losing contender retains its independent quota");
+    }
+
+    #[test]
+    fn rate_limit_capacity_failure_cannot_debit_a_prepared_bucket() {
+        let store = HostRateLimiterStore {
+            buckets: TokenBucketRegistry::new(1),
+            ..HostRateLimiterStore::default()
+        };
+        let request = operation_network_request("op.a");
+        let first = host_rate_limit_test_pool();
+        let mut second = first.clone();
+        second.id = "second".into();
+        assert!(matches!(
+            store.enforce(&request, "alice", &[&first, &second], RateLimitMode::Consume),
+            Err(HostError::Unavailable(_))
+        ));
+        store.enforce(&request, "alice", &[&first], RateLimitMode::Consume).unwrap();
     }
 
     #[test]

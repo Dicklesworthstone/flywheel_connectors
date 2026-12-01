@@ -311,7 +311,8 @@ impl TokenBucket {
     }
 
     /// Try to consume `amount` tokens atomically.
-    fn try_consume(&self, amount: u32) -> bool {
+    #[must_use]
+    pub fn try_consume(&self, amount: u32) -> bool {
         if amount == 0 {
             return true;
         }

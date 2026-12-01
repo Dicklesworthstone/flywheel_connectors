@@ -140,3 +140,80 @@ pub(super) fn apply_config(
     manifest.rate_limits = catalog.finish();
     Ok(())
 }
+
+impl HostRateLimiterStore {
+    /// Stage every bucket before inspecting or spending quota. One connector
+    /// can have overlapping global and credential pools across operations.
+    /// Admission holds their common lock only for synchronous token accounting.
+    pub(super) fn enforce(
+        &self,
+        request: &InvokeRequest,
+        principal: &str,
+        pools: &[&RateLimitPool],
+        mode: RateLimitMode,
+    ) -> HostResult<()> {
+        let mut reservations = Vec::with_capacity(pools.len());
+        for &pool in pools {
+            if pool.enforcement == RateLimitEnforcement::Advisory {
+                continue;
+            }
+            if pool.config.unit != RateLimitUnit::Requests {
+                if pool.enforcement == RateLimitEnforcement::Hard {
+                    return Err(HostError::PreflightFailed(format!(
+                        "host cannot measure {:?} required by hard rate limit pool `{}`",
+                        pool.config.unit, pool.id
+                    )));
+                }
+                tracing::warn!(pool_id = %pool.id, unit = ?pool.config.unit, "soft quota has no host meter");
+                continue;
+            }
+            pool.validate().map_err(|error| {
+                HostError::PreflightFailed(format!("invalid rate limit pool `{}`: {error}", pool.id))
+            })?;
+            let key = HostRateLimitBucketKey::new(request, principal, pool);
+            reservations.push((pool, self.bucket_for(key, pool)?));
+        }
+        if reservations.is_empty() {
+            return Ok(());
+        }
+        let connector = blake3::hash(request.connector_id.as_str().as_bytes());
+        let stripe = usize::from(connector.as_bytes()[0]) % self.reservations.len();
+        let _guard = self.reservations[stripe].lock().map_err(|_| {
+            HostError::Unavailable("host rate limit reservation lock is unavailable".into())
+        })?;
+        for (pool, bucket) in &reservations {
+            let snapshot = bucket.state();
+            if snapshot.remaining != 0 {
+                continue;
+            }
+            let retry_after_ms = u64::try_from(snapshot.reset_after.as_millis())
+                .unwrap_or(u64::MAX)
+                .max(u64::from(!snapshot.reset_after.is_zero()));
+            if pool.enforcement == RateLimitEnforcement::Hard {
+                return Err(HostError::PreflightFailed(format!(
+                    "rate limit pool `{}` exceeded for connector `{}` operation `{}` in zone `{}`; retry after {retry_after_ms} ms",
+                    pool.id, request.connector_id, request.operation, request.zone_id
+                )));
+            }
+            tracing::warn!(
+                event = "invoke_rate_limit_soft_exceeded",
+                connector_id = %request.connector_id,
+                operation = %request.operation,
+                zone_id = %request.zone_id,
+                pool_id = %pool.id,
+                retry_after_ms,
+                mode = ?mode,
+                "soft host invoke rate limit exceeded; allowing request"
+            );
+        }
+        if matches!(mode, RateLimitMode::Consume) {
+            for (pool, bucket) in &reservations {
+                // Admission deduplicates pool IDs. The lock excludes every other
+                // spender for this connector, and refills can only add tokens.
+                let consumed = bucket.try_consume(1);
+                debug_assert!(consumed || pool.enforcement == RateLimitEnforcement::Soft);
+            }
+        }
+        Ok(())
+    }
+}
