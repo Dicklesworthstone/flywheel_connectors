@@ -6702,7 +6702,25 @@ impl HostAdminClient {
     }
 
     fn introspect(&self, connector_id: &str) -> Result<HostIntrospectionResponse> {
-        self.get_json(&format!("/rpc/introspect/{connector_id}"))
+        let response: HostIntrospectionResponse =
+            self.get_json(&format!("/rpc/introspect/{connector_id}"))?;
+        anyhow::ensure!(
+            response.connector.id.as_str() == connector_id,
+            "host returned introspection for a different connector"
+        );
+        Ok(response)
+    }
+
+    fn introspect_discovered(
+        &self,
+        connector: &HostConnectorRecord,
+    ) -> Result<HostIntrospectionResponse> {
+        let (response, _) = self.introspect_with_provenance(connector.summary.id.as_str())?;
+        anyhow::ensure!(
+            response.connector.version == connector.summary.version,
+            "connector version changed since discovery"
+        );
+        Ok(response)
     }
 
     fn connector_with_provenance(
@@ -29284,8 +29302,7 @@ fn resolve_host_operation_from_catalog(
         }
     };
     let introspection = client
-        .introspect_with_provenance(connector.summary.id.as_str())
-        .map(|(introspection, _)| introspection)
+        .introspect_discovered(&connector)
         .map_err(|error| {
             if error.is::<pipe::budget::DeadlineExpired>() {
                 return workflow_setup_deadline_dispatch(command, "introspection");
@@ -32468,7 +32485,7 @@ fn pipe_dispatch(args: &PipeArgs, explicit_host: Option<&str>) -> Result<Dispatc
         return Ok(pipe_error(
             "source",
             "unsafe-dry-run-source",
-            "A live pipe dry-run requires a safe, idempotent source with no approval requirement. Use an offline dry-run to inspect this plan.",
+            "A live pipe dry-run requires a low-risk, safe, idempotent source with no approval or confirmation requirement. Use an offline dry-run to inspect this plan.",
         ));
     }
     plan["requires_approval"] = json!(host_tool_requires_approval(&target.operation));
@@ -33355,20 +33372,19 @@ fn pipeline_condition_has_known_inputs(condition: &str, context: &Value, dry_run
 
 const fn pipeline_dry_run_can_materialize_output(operation: &HostToolDescriptor) -> bool {
     operation.idempotent
+        && !matches!(operation.idempotency, fcp_core::IdempotencyClass::None)
+        && !operation.requires_confirmation
         && !host_tool_requires_approval(operation)
         && matches!(operation.safety_tier, SafetyTier::Safe)
+        && matches!(operation.risk_level, fcp_core::RiskLevel::Low)
 }
 
 /// A retry policy cannot turn best-effort deduplication or a repeatable-looking
 /// operation name into authority to repeat effects. Require the host's explicit
 /// safety and strict-idempotency contract, including on refreshed metadata.
 const fn pipeline_retry_can_repeat(operation: &HostToolDescriptor) -> bool {
-    operation.idempotent
-        && !operation.requires_confirmation
+    pipeline_dry_run_can_materialize_output(operation)
         && matches!(operation.idempotency, fcp_core::IdempotencyClass::Strict)
-        && matches!(operation.safety_tier, SafetyTier::Safe)
-        && matches!(operation.risk_level, fcp_core::RiskLevel::Low)
-        && !host_tool_requires_approval(operation)
 }
 
 fn pipeline_retry_contract_matches(
@@ -34417,11 +34433,8 @@ fn execute_live_pipeline_plan(
                 let refreshed = client
                     .clone()
                     .with_read_budget(step_budget)
-                    .introspect(invoke_request.connector_id.as_str());
+                    .introspect_discovered(&resolved.connector);
                 let contract_unchanged = refreshed.as_ref().is_ok_and(|response| {
-                    if response.connector.id != invoke_request.connector_id {
-                        return false;
-                    }
                     let mut matching = response
                         .tools
                         .iter()
@@ -59399,6 +59412,64 @@ input = {{ message = "{{{{steps.first.output.message}}}}" }}
     }
 
     #[test]
+    fn live_pipe_preview_requires_consistent_connector_and_safety_evidence() {
+        let token = test_capability_token_arg();
+        for case in [
+            "connector",
+            "version",
+            "risk",
+            "confirmation",
+            "idempotency",
+        ] {
+            let mut routes = pipe_mock_catalog(false);
+            let source = &mut routes[1].1;
+            match case {
+                "connector" => source["connector"]["id"] = json!("fcp.other:enterprise:v1"),
+                "version" => source["connector"]["version"] = json!("99.0.0"),
+                "risk" => source["tools"][0]["risk_level"] = json!("high"),
+                "confirmation" => {
+                    source["tools"][0]["approval_mode"] = json!("none");
+                    source["tools"][0]["requires_confirmation"] = json!(true);
+                }
+                _ => source["tools"][0]["idempotency"] = json!("none"),
+            }
+            let identity_changed = matches!(case, "connector" | "version");
+            if identity_changed {
+                routes.truncate(2);
+            }
+            let expected_reads = routes.len();
+            let (host, server, log) = spawn_mock_host_sequence_with_body_log(routes);
+            let (exit, payload) = execute_json(&[
+                "fwc",
+                "--json",
+                "--host",
+                &host,
+                "pipe",
+                "github.search_issues",
+                "slack.post_message",
+                "--dry-run",
+                "--input",
+                r#"{"query":"open"}"#,
+                "--map",
+                "title -> text",
+                "--source-capability-token",
+                &token,
+                "--capability-token",
+                &token,
+            ]);
+            server.join().unwrap();
+            let (code, reason) = if identity_changed {
+                (CliExitCode::Transport, "host-introspection-failed")
+            } else {
+                (CliExitCode::Validation, "unsafe-dry-run-source")
+            };
+            assert_eq!(exit, code.into(), "{case}: {payload}");
+            assert_eq!(payload["error"]["type"], reason);
+            assert_eq!(log.lock().unwrap().len(), expected_reads);
+        }
+    }
+
+    #[test]
     fn execute_pipe_offline_dry_run_and_mapping_validation_do_not_contact_host() {
         let common = [
             "fwc",
@@ -61735,6 +61806,7 @@ input = {{ query = "{{{{steps.read.output.value}}}}" }}
     fn execute_pipeline_retry_revalidates_metadata_and_authority_before_dispatch() {
         for change in [
             "connector",
+            "version",
             "idempotency",
             "capability",
             "schema",
@@ -61751,6 +61823,7 @@ input = {{ query = "{{{{steps.read.output.value}}}}" }}
             let mut metadata = routes[1].clone();
             match change {
                 "connector" => metadata.1["connector"]["id"] = json!("fcp.other:enterprise:v1"),
+                "version" => metadata.1["connector"]["version"] = json!("99.0.0"),
                 "idempotency" => metadata.1["tools"][0]["idempotency"] = json!("best_effort"),
                 "capability" => metadata.1["tools"][0]["capability"] = json!("github.write"),
                 "schema" => metadata.1["tools"][0]["input_schema"] = json!({"type": "object"}),
