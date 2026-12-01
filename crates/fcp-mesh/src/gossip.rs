@@ -694,6 +694,13 @@ impl IbltPlaceholder {
 
         let iblt: Iblt =
             ciborium::from_reader(bytes).map_err(|_| IbltDecodeError::InvalidEncoding)?;
+        // Deserialization bypasses Iblt::with_cell_count, which requires at
+        // least one cell per hash function (three). An absent byte payload
+        // above is a valid empty inventory; an undersized encoded table is
+        // invalid geometry, not a smaller peer budget.
+        if iblt.cell_count() < crate::iblt::IBLT_HASH_COUNT {
+            return Err(IbltDecodeError::InvalidEncoding);
+        }
         // Enforce the caller-supplied cell-count budget. The budget is
         // expressed in expected-difference units, so compare against
         // the recommended cell count for that budget.
@@ -2716,8 +2723,9 @@ impl MeshGossip {
     /// Reconcile a zone with a peer's IBLT sketch.
     ///
     /// Returns a bounded `ReconcileResponse` identifying objects each side is
-    /// missing. When the IBLT decode is incomplete (peel stalls), the response
-    /// lists the next bounded page of admitted objects instead. Existing
+    /// missing. When the IBLT decode is incomplete (peel stalls), or peers use
+    /// different valid sketch sizes, the response lists the next bounded page
+    /// of admitted objects instead. Existing
     /// request/fetch callers filter local objects and fetch the remainder.
     /// Repeated anti-entropy rounds advance a separate cursor for each peer
     /// and zone, wrapping at the end so failed transfers can be retried.
@@ -2735,7 +2743,16 @@ impl MeshGossip {
     ) -> Option<ReconcileResponse> {
         let state = self.zone_states.get(zone_id)?;
         let decode_start = Instant::now();
-        let result = state.reconcile_with_peer_iblt(peer_iblt, expected_difference)?;
+        let compatible =
+            peer_iblt.cell_count() == Iblt::recommended_cell_count(expected_difference);
+        let result = if compatible {
+            state.reconcile_with_peer_iblt(peer_iblt, expected_difference)?
+        } else {
+            // A constrained peer may send a smaller, valid sketch. Do not
+            // rebuild our whole inventory to its geometry or silently stop
+            // synchronization; reuse the bounded admitted-object fallback.
+            IbltDecodeResult::default()
+        };
         let decode_us = u64::try_from(decode_start.elapsed().as_micros()).unwrap_or(u64::MAX);
         let diff_decoded = result
             .only_left
@@ -2794,7 +2811,7 @@ impl MeshGossip {
             info!(
                 component = "mesh.gossip",
                 otlp = "fcp.mesh.iblt",
-                event = "iblt_partial_decode",
+                event = if compatible { "iblt_partial_decode" } else { "iblt_shape_fallback" },
                 scheme = "masked",
                 zone_id = %zone_id,
                 peer_id = %peer_id.as_str(),
@@ -2808,7 +2825,7 @@ impl MeshGossip {
                 remaining_cells = remaining_nonzero_cells,
                 peer_missing_count = peer_missing.len(),
                 we_missing_count = we_missing.len(),
-                "IBLT peel incomplete; advancing bounded admitted-object page"
+                "IBLT reconciliation needs bounded admitted-object page"
             );
         }
 
@@ -3113,6 +3130,30 @@ mod tests {
         let err = IbltPlaceholder::decode_with_limits(b"not-cbor", 8, MIN_IBLT_BYTES_BUDGET)
             .expect_err("malformed payload should fail");
         assert_eq!(err, IbltDecodeError::InvalidEncoding);
+    }
+
+    #[test]
+    fn iblt_decode_rejects_undersized_cell_tables_but_accepts_empty_inventory() {
+        let minimum = Iblt::with_cell_count(crate::iblt::IBLT_HASH_COUNT).unwrap();
+        for cell_count in 0..crate::iblt::IBLT_HASH_COUNT {
+            // Serde can bypass the constructor's geometry invariant. Exercise
+            // actual encoded zero-, one- and two-cell tables at the boundary.
+            let mut value = serde_json::to_value(&minimum).unwrap();
+            value["cells"].as_array_mut().unwrap().truncate(cell_count);
+            let mut bytes = Vec::new();
+            ciborium::into_writer(&value, &mut bytes).unwrap();
+            let err = IbltPlaceholder::decode_with_limits(&bytes, 1, MIN_IBLT_BYTES_BUDGET)
+                .expect_err("table below the constructor minimum is invalid");
+            assert_eq!(err, IbltDecodeError::InvalidEncoding);
+        }
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&minimum, &mut bytes).unwrap();
+        let decoded = IbltPlaceholder::decode_with_limits(&bytes, 1, MIN_IBLT_BYTES_BUDGET)
+            .expect("the exact constructor minimum remains valid");
+        assert_eq!(decoded.entry_count(), crate::iblt::IBLT_HASH_COUNT);
+        let empty = IbltPlaceholder::decode_with_limits(&[], 1, MIN_IBLT_BYTES_BUDGET)
+            .expect("empty inventory shorthand stays valid");
+        assert_eq!(empty.entry_count(), Iblt::recommended_cell_count(1));
     }
 
     #[test]
@@ -5684,30 +5725,40 @@ mod tests {
     }
 
     #[test]
-    fn adversarial_corrupt_iblt_does_not_crash() {
+    fn valid_mismatched_iblt_budgets_fall_back_to_admitted_pages() {
         let zone = test_zone();
-        let mut gossip = MeshGossip::with_defaults(test_node("local"));
-        gossip.announce_object(
-            &zone,
-            &test_object_id("obj-1"),
-            ObjectAdmissionClass::Admitted,
-            1,
+        let peer = test_node("constrained-peer");
+        let mut gossip = MeshGossip::new(
+            test_node("local"),
+            GossipConfig {
+                reconciliation_batch_size: 1000,
+                max_objects_per_request: 3,
+                ..GossipConfig::default()
+            },
         );
-
-        // Craft a corrupt IBLT with wrong cell count
-        let corrupt_iblt = Iblt::with_expected_difference(999);
-        let result = gossip.reconcile_zone_iblt(
-            &zone,
-            &test_node("evil-peer"),
-            &corrupt_iblt,
-            10, // Different expected_difference -> different cell count
-            2,
+        let ids: BTreeSet<_> = (0..17)
+            .map(|i| test_object_id(&format!("different-budget-{i}")))
+            .collect();
+        for id in &ids {
+            gossip.announce_object(&zone, id, ObjectAdmissionClass::Admitted, 1);
+        }
+        let peer_iblt = Iblt::with_expected_difference(1);
+        assert_ne!(
+            peer_iblt.cell_count(),
+            Iblt::recommended_cell_count(gossip.reconciliation_batch_size())
         );
-        // Should return None (cell count mismatch), not crash
-        assert!(
-            result.is_none(),
-            "mismatched IBLT cell count should gracefully return None"
-        );
+        let ordered: Vec<_> = ids.into_iter().collect();
+        for expected in ordered.chunks(3) {
+            let response = gossip
+                .reconcile_zone_iblt(&zone, &peer, &peer_iblt, 1000, 2)
+                .expect("valid peer geometry must still produce a fallback response");
+            assert_eq!(response.peer_missing_objects.as_slice(), expected);
+            assert!(response.we_missing_objects.is_empty());
+        }
+        let wrapped = gossip
+            .reconcile_zone_iblt(&zone, &peer, &peer_iblt, 1000, 3)
+            .unwrap();
+        assert_eq!(wrapped.peer_missing_objects.as_slice(), &ordered[..3]);
     }
 
     #[test]

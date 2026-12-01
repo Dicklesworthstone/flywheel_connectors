@@ -7264,19 +7264,32 @@ mod tests {
 
     #[test]
     fn reconciliation_recovers_large_partition_through_bounded_fetch_rounds() {
+        recover_partition_with_sketch_budgets(1, 1);
+    }
+
+    #[test]
+    fn reconciliation_recovers_peers_with_different_sketch_budgets() {
+        recover_partition_with_sketch_budgets(1, 1000);
+    }
+
+    fn recover_partition_with_sketch_budgets(requester_batch: usize, responder_batch: usize) {
         fcp_async_core::runtime::block_on_sync(async {
             let zone_id = ZoneId::work();
             let mut verifier = fcp_store::KeyedObjectIdVerifier::default();
             verifier.insert(zone_id.clone(), ObjectIdKey::from_bytes([0x99; 32]));
             let mut requester = test_node_with_verifier("requester", verifier.clone());
             let mut responder = test_node_with_verifier("responder", verifier);
-            let config = GossipConfig {
-                reconciliation_batch_size: 1,
+            let requester_config = GossipConfig {
+                reconciliation_batch_size: requester_batch,
                 max_objects_per_request: 7,
                 ..GossipConfig::default()
             };
-            requester.gossip = MeshGossip::new(requester.local_node_ts.clone(), config.clone());
-            responder.gossip = MeshGossip::new(responder.local_node_ts.clone(), config);
+            let responder_config = GossipConfig {
+                reconciliation_batch_size: responder_batch,
+                ..requester_config.clone()
+            };
+            requester.gossip = MeshGossip::new(requester.local_node_ts.clone(), requester_config);
+            responder.gossip = MeshGossip::new(responder.local_node_ts.clone(), responder_config);
             enroll_fetch_peer(&mut requester, "responder", &zone_id);
             enroll_fetch_peer(&mut responder, "requester", &zone_id);
 
@@ -7313,6 +7326,37 @@ mod tests {
                 ObjectAdmissionClass::Quarantined,
                 50_000,
             );
+
+            if requester_batch < responder_batch {
+                // Accepting a valid smaller geometry must not relax the
+                // constrained receiver's own byte/cell admission budget.
+                let summary = responder
+                    .gossip
+                    .create_summary(&zone_id, EpochId::new("epoch-1"))
+                    .unwrap();
+                assert!(summary.iblt.len() > requester.gossip.max_iblt_bytes());
+                let oversized = ReconcileRequest {
+                    from: responder.local_node_ts.clone(),
+                    zone_id: zone_id.clone(),
+                    iblt: summary.iblt,
+                    object_filter_digest: summary.object_filter_digest,
+                    symbol_filter_digest: summary.symbol_filter_digest,
+                    timestamp: 50,
+                };
+                assert!(matches!(
+                    requester.handle_reconcile_request(oversized.clone(), 50),
+                    Err(MeshNodeError::GossipDecode(_))
+                ));
+                let wire =
+                    serde_json::to_vec(&GossipMessage::ReconcileRequest(oversized)).unwrap();
+                assert!(matches!(
+                    requester.dispatch_gossip_payload(&wire, 50),
+                    Err(
+                        MeshNodeError::GossipDecode(_)
+                            | MeshNodeError::GossipPayloadTooLarge { .. }
+                    )
+                ));
+            }
 
             let mut dropped_transfer = false;
             let mut converged = false;
@@ -7361,7 +7405,7 @@ mod tests {
                         Err(MeshNodeError::UnauthorizedZone { .. })
                     ));
                     let mut malformed = request;
-                    malformed.iblt.clear();
+                    malformed.iblt = b"not-cbor".to_vec();
                     let wire =
                         serde_json::to_vec(&GossipMessage::ReconcileRequest(malformed)).unwrap();
                     assert!(matches!(
