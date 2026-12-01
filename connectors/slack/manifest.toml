@@ -5,7 +5,7 @@ min_mesh_version = "2.0.0"
 min_protocol = "fcp2-sym/2.0"
 protocol_features = ["streaming"]
 max_datagram_bytes = 65000
-interface_hash = "blake3-256:fcp.interface.v2:51e8630632bd9eca3ef9c8098ecf5be11f7ef49ce1a64d31a3288ffb70134587"
+interface_hash = "blake3-256:fcp.interface.v2:2879a888a9a0cc1e8e2d5bde0b6d0e5cdcd6ad3131c1ba5a8eb76bc341daa5ab"
 
 [connector]
 id = "fcp.slack"
@@ -235,12 +235,24 @@ type = "object"
 type = "string"
 [provides.operations."slack.get_channel_history".input_schema.properties.limit]
 type = "integer"
+minimum = 1
+maximum = 4294967295
+[provides.operations."slack.get_channel_history".input_schema.properties.cursor]
+type = "string"
+minLength = 1
+description = "Opaque next_cursor from the previous page"
 
 [provides.operations."slack.get_channel_history".output_schema]
 required = ["messages"]
 type = "object"
 [provides.operations."slack.get_channel_history".output_schema.properties.messages]
 type = "array"
+[provides.operations."slack.get_channel_history".output_schema.properties.next_cursor]
+type = "string"
+description = "Pass as cursor to retrieve the next page; absent at the end"
+[provides.operations."slack.get_channel_history".output_schema.properties.has_more]
+type = "boolean"
+description = "Slack's has_more flag for this history page"
 
 [provides.operations."slack.get_channel_history".network_constraints]
 host_allow = ["slack.com", "*.slack.com"]
@@ -327,12 +339,23 @@ required = []
 type = "object"
 [provides.operations."slack.list_channels".input_schema.properties.types]
 type = "string"
+[provides.operations."slack.list_channels".input_schema.properties.limit]
+type = "integer"
+minimum = 1
+maximum = 4294967295
+[provides.operations."slack.list_channels".input_schema.properties.cursor]
+type = "string"
+minLength = 1
+description = "Opaque next_cursor from the previous page"
 
 [provides.operations."slack.list_channels".output_schema]
 required = ["channels"]
 type = "object"
 [provides.operations."slack.list_channels".output_schema.properties.channels]
 type = "array"
+[provides.operations."slack.list_channels".output_schema.properties.next_cursor]
+type = "string"
+description = "Pass as cursor to retrieve the next page; absent at the end"
 
 [provides.operations."slack.list_channels".network_constraints]
 host_allow = ["slack.com", "*.slack.com"]

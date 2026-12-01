@@ -352,7 +352,24 @@ impl SlackClient {
         channel: &str,
         limit: Option<u32>,
     ) -> SlackResult<Vec<Message>> {
+        Ok(self
+            .get_channel_history_page(channel, limit, None)
+            .await?
+            .messages)
+    }
+
+    /// Fetch one history page, preserving Slack's opaque continuation cursor.
+    #[instrument(skip(self, cursor))]
+    pub async fn get_channel_history_page(
+        &self,
+        channel: &str,
+        limit: Option<u32>,
+        cursor: Option<&str>,
+    ) -> SlackResult<HistoryData> {
         let mut params = vec![("channel", channel.to_string())];
+        if let Some(cursor) = cursor {
+            params.push(("cursor", cursor.to_owned()));
+        }
         if let Some(limit) = limit {
             params.push(("limit", limit.to_string()));
         }
@@ -361,7 +378,7 @@ impl SlackClient {
             .get_with_params("conversations.history", &params)
             .await?;
         Self::check_response(&resp)?;
-        Ok(Self::expect_data(resp.data, "conversations.history")?.messages)
+        Self::expect_data(resp.data, "conversations.history")
     }
 
     /// Search messages across the workspace.
@@ -382,7 +399,24 @@ impl SlackClient {
         &self,
         types: Option<&str>,
     ) -> SlackResult<Vec<crate::types::Channel>> {
+        Ok(self.list_channels_page(types, None, None).await?.channels)
+    }
+
+    /// Fetch one channel page, including pages with an empty filtered result.
+    #[instrument(skip(self, cursor))]
+    pub async fn list_channels_page(
+        &self,
+        types: Option<&str>,
+        limit: Option<u32>,
+        cursor: Option<&str>,
+    ) -> SlackResult<ChannelListData> {
         let mut params: Vec<(&str, String)> = vec![];
+        if let Some(limit) = limit {
+            params.push(("limit", limit.to_string()));
+        }
+        if let Some(cursor) = cursor {
+            params.push(("cursor", cursor.to_owned()));
+        }
         if let Some(types) = types {
             params.push(("types", types.to_string()));
         }
@@ -390,7 +424,7 @@ impl SlackClient {
         let resp: SlackApiResponse<ChannelListData> =
             self.get_with_params("conversations.list", &params).await?;
         Self::check_response(&resp)?;
-        Ok(Self::expect_data(resp.data, "conversations.list")?.channels)
+        Self::expect_data(resp.data, "conversations.list")
     }
 
     /// Set the topic for a channel.

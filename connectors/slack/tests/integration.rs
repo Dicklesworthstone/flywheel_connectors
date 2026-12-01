@@ -1759,6 +1759,63 @@ async fn search_messages_happy_path() {
 }
 
 #[fcp_async_core::runtime::test]
+async fn conversation_reads_round_trip_opaque_cursors_even_after_empty_pages() {
+    let _ctx = AsyncTestContext::for_scenario("slack.conversations.pagination");
+    const CURSOR: &str = "next+/=&%";
+    for (operation, path, field, selector, value) in [
+        ("slack.list_channels", "/conversations.list", "channels", "types", "private_channel"),
+        ("slack.get_channel_history", "/conversations.history", "messages", "channel", "C01234567"),
+    ] {
+        let server = StructuredFakeHttpServer::spawn(2, move |index, request| {
+            let (route, query) = request.path.split_once('?').unwrap();
+            assert_eq!(route, path);
+            let params: HashMap<String, String> = form_urlencoded::parse(query.as_bytes())
+                .into_owned()
+                .collect();
+            assert_eq!(params[selector], value);
+            assert_eq!(params["limit"], "7");
+            let mut body = json!({"ok": true, "has_more": index == 0});
+            if index == 0 {
+                assert!(!params.contains_key("cursor"));
+                body[field] = json!([]);
+                body["response_metadata"] = json!({"next_cursor": CURSOR});
+            } else {
+                assert_eq!(params["cursor"], CURSOR);
+                body[field] = if field == "channels" {
+                    json!([slack_channel("C01234567", "example")])
+                } else {
+                    json!([slack_message("older", "1234567890.222222")])
+                };
+                body["response_metadata"] = json!({"next_cursor": ""});
+            }
+            StructuredHttpResponse::json(200, &body)
+        });
+        let mut connector = SlackConnector::new();
+        setup_configure(&mut connector, server.url()).await;
+        let key = setup_handshake(&mut connector, &["slack.read"]).await;
+        let mut input = json!({"limit": 7});
+        input[selector] = json!(value);
+        for page_number in 0..2 {
+            let result = connector.handle_invoke(invoke_request!({
+                "operation": operation,
+                "input": input,
+                "capability_token": generate_valid_token(&key, operation)
+            })).await.unwrap();
+            assert_eq!(result[field].as_array().unwrap().len(), page_number);
+            if field == "messages" {
+                assert_eq!(result["has_more"], page_number == 0);
+            }
+            if page_number == 0 {
+                assert_eq!(result["next_cursor"], CURSOR);
+                input["cursor"] = result["next_cursor"].clone();
+            } else {
+                assert!(result.get("next_cursor").is_none());
+            }
+        }
+    }
+}
+
+#[fcp_async_core::runtime::test]
 async fn list_channels_happy_path() {
     let _ctx = AsyncTestContext::for_scenario("slack.list_channels.happy_path");
     let fake_server = StructuredFakeHttpServer::spawn(1, |_idx, request| {

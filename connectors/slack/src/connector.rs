@@ -869,12 +869,17 @@ impl SlackConnector {
                         "required": ["channel"],
                         "properties": {
                             "channel": { "type": "string", "description": "Channel ID" },
-                            "limit": { "type": "integer", "description": "Max messages to return" }
+                            "limit": { "type": "integer", "minimum": 1, "maximum": u32::MAX, "description": "Requested page size" },
+                            "cursor": { "type": "string", "minLength": 1, "description": "Opaque next_cursor from the previous page" }
                         }
                     }),
                     json!({
                         "type": "object",
-                        "properties": { "messages": { "type": "array", "items": { "type": "object" } } }
+                        "properties": {
+                            "messages": { "type": "array", "items": { "type": "object" } },
+                            "next_cursor": { "type": "string" },
+                            "has_more": { "type": "boolean" }
+                        }
                     }),
                     "slack.read",
                     RiskLevel::Low,
@@ -926,12 +931,17 @@ impl SlackConnector {
                     json!({
                         "type": "object",
                         "properties": {
-                            "types": { "type": "string", "description": "Comma-separated channel types (public_channel, private_channel, mpim, im)" }
+                            "types": { "type": "string", "description": "Comma-separated channel types (public_channel, private_channel, mpim, im)" },
+                            "limit": { "type": "integer", "minimum": 1, "maximum": u32::MAX, "description": "Requested page size" },
+                            "cursor": { "type": "string", "minLength": 1, "description": "Opaque next_cursor from the previous page" }
                         }
                     }),
                     json!({
                         "type": "object",
-                        "properties": { "channels": { "type": "array", "items": { "type": "object" } } }
+                        "properties": {
+                            "channels": { "type": "array", "items": { "type": "object" } },
+                            "next_cursor": { "type": "string" }
+                        }
                     }),
                     "slack.read",
                     RiskLevel::Low,
@@ -2239,17 +2249,16 @@ impl SlackConnector {
     ) -> FcpResult<serde_json::Value> {
         let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
         let channel = require_str(&input, "channel")?;
-        let limit = input
-            .get("limit")
-            .and_then(|v| v.as_u64())
-            .and_then(|v| u32::try_from(v).ok());
-
-        let messages = client
-            .get_channel_history(channel, limit)
+        let (limit, cursor) = page_parameters(&input)?;
+        let page = client
+            .get_channel_history_page(channel, limit, cursor)
             .await
             .map_err(|e: SlackError| e.to_fcp_error())?;
 
-        Ok(json!({ "messages": messages }))
+        Ok(with_next_cursor(
+            json!({ "messages": page.messages, "has_more": page.has_more }),
+            page.response_metadata,
+        ))
     }
 
     async fn invoke_search_messages(
@@ -2275,12 +2284,16 @@ impl SlackConnector {
         let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
         let types = input.get("types").and_then(|v| v.as_str());
 
-        let channels = client
-            .list_channels(types)
+        let (limit, cursor) = page_parameters(&input)?;
+        let page = client
+            .list_channels_page(types, limit, cursor)
             .await
             .map_err(|e: SlackError| e.to_fcp_error())?;
 
-        Ok(json!({ "channels": channels }))
+        Ok(with_next_cursor(
+            json!({ "channels": page.channels }),
+            page.response_metadata,
+        ))
     }
 
     async fn invoke_get_user_info(&self, input: serde_json::Value) -> FcpResult<serde_json::Value> {
@@ -3818,11 +3831,13 @@ fn validate_simulate_input(operation: &str, input: &serde_json::Value) -> FcpRes
                 });
             }
         }
-        "slack.get_channel_history" | "slack.set_channel_topic" => {
+        "slack.get_channel_history" => {
             require_str(input, "channel")?;
-            if operation == "slack.set_channel_topic" {
-                require_str(input, "topic")?;
-            }
+            page_parameters(input)?;
+        }
+        "slack.set_channel_topic" => {
+            require_str(input, "channel")?;
+            require_str(input, "topic")?;
         }
         "slack.search_messages" => {
             require_str(input, "query")?;
@@ -3850,7 +3865,9 @@ fn validate_simulate_input(operation: &str, input: &serde_json::Value) -> FcpRes
             require_str(input, "timestamp")?;
             require_str(input, "name")?;
         }
-        "slack.list_channels" => {}
+        "slack.list_channels" => {
+            page_parameters(input)?;
+        }
         _ => {
             return Err(FcpError::OperationNotGranted {
                 operation: operation.into(),
@@ -3947,6 +3964,42 @@ fn resource_uris_for_operation(
     }
 
     Ok(resource_uris)
+}
+
+fn page_parameters(input: &Value) -> FcpResult<(Option<u32>, Option<&str>)> {
+    let limit = input
+        .get("limit")
+        .map(|value| {
+            value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .ok_or_else(|| FcpError::InvalidRequest {
+                    code: 1003,
+                    message: "limit must be a positive 32-bit integer".into(),
+                })
+        })
+        .transpose()?;
+    let cursor = input
+        .get("cursor")
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| FcpError::InvalidRequest {
+                    code: 1003,
+                    message: "cursor must be a non-empty string".into(),
+                })
+        })
+        .transpose()?;
+    Ok((limit, cursor))
+}
+
+fn with_next_cursor(mut result: Value, metadata: Option<crate::types::ResponseMetadata>) -> Value {
+    if let Some(cursor) = metadata.and_then(|m| m.next_cursor).filter(|s| !s.is_empty()) {
+        result["next_cursor"] = Value::String(cursor);
+    }
+    result
 }
 
 fn require_str<'a>(input: &'a serde_json::Value, field: &str) -> FcpResult<&'a str> {
@@ -5266,6 +5319,19 @@ mod tests {
         }
         let input = json!({"resolved_content": "é".repeat(limit / 2 + 1)});
         assert!(upload_content_bytes(&input).is_err());
+    }
+
+    #[test]
+    fn conversation_pagination_is_validated_before_network_access() {
+        for operation in ["slack.get_channel_history", "slack.list_channels"] {
+            for bad in [json!(0), json!(-1), json!(4_294_967_296_u64), json!("2"), json!(0.5)] {
+                assert!(validate_simulate_input(operation, &json!({"channel":"C1", "limit":bad})).is_err());
+            }
+            for bad in [json!(""), json!(17), Value::Null] {
+                assert!(validate_simulate_input(operation, &json!({"channel":"C1", "cursor":bad})).is_err());
+            }
+            assert!(validate_simulate_input(operation, &json!({"channel":"C1"})).is_ok());
+        }
     }
 
     #[test]
