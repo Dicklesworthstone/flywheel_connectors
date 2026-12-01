@@ -863,6 +863,7 @@ fn state_transfer_error(error: ConnectorStateStoreError) -> HostError {
         | ConnectorStateStoreError::ContentIdMismatch { .. }
         | ConnectorStateStoreError::EmptyStateCbor
         | ConnectorStateStoreError::InvalidStateCbor(_)
+        | ConnectorStateStoreError::InvalidCrdtState { .. }
         | ConnectorStateStoreError::SnapshotStateMismatch { .. }
         | ConnectorStateStoreError::InvalidReplica { .. } => "state validation failed",
     };
@@ -1738,6 +1739,9 @@ mod tests {
                 },
             ),
             ConnectorStateStoreError::InvalidStateSignature(marker.clone()),
+            ConnectorStateStoreError::InvalidCrdtState {
+                reason: marker.clone(),
+            },
             ConnectorStateStoreError::InvalidReplica {
                 reason: marker.clone(),
             },
