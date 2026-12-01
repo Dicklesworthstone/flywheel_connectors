@@ -3,6 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+source "${SCRIPT_DIR}/mesh_cutover_proof.sh"
 SCHEMA_VERSION="mesh-cutover-gates-3node-harness/v1"
 
 RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -10,6 +11,8 @@ OUT_ROOT="${OUT_ROOT:-}"
 HOSTS_RAW="${FCP_CUTOVER_GATE_HOSTS:-}"
 FWC_CMD="${FWC_CMD:-fwc}"
 DRY_RUN=false
+LIVE_PLACEMENT=false
+PLACEMENT_ARGS=()
 
 usage() {
   cat <<'EOF'
@@ -23,6 +26,7 @@ Options:
   --fwc-cmd <command>    fwc command to run. Defaults to FWC_CMD or "fwc".
   --run-id <id>          Stable run identifier. Defaults to UTC timestamp.
   --out-root <path>      Artifact root. Defaults to artifacts/e2e/mesh_cutover_gates_3node/<run-id>.
+  --live-placement       Require reports from distinct owner-authenticated mesh members.
   --dry-run              Emit a structured skip artifact without probing hosts.
   -h, --help             Show this help.
 EOF
@@ -154,7 +158,7 @@ write_replay() {
 set -euo pipefail
 cd "${REPO_ROOT}"
 FCP_CUTOVER_GATE_HOSTS='${HOSTS_RAW}' FWC_CMD='${FWC_CMD}' \\
-  bash scripts/e2e/cutover_gates_3node.sh --run-id '${RUN_ID}' --out-root '${OUT_ROOT}'
+  bash scripts/e2e/cutover_gates_3node.sh --run-id '${RUN_ID}' --out-root '${OUT_ROOT}' ${PLACEMENT_ARGS[*]}
 EOF
   chmod +x "${REPLAY_SH}"
 }
@@ -176,6 +180,11 @@ while [[ $# -gt 0 ]]; do
     --out-root)
       OUT_ROOT="${2:?--out-root requires a value}"
       shift 2
+      ;;
+    --live-placement)
+      LIVE_PLACEMENT=true
+      PLACEMENT_ARGS=(--live-placement)
+      shift
       ;;
     --dry-run)
       DRY_RUN=true
@@ -224,10 +233,10 @@ if [[ ${#HOSTS[@]} -eq 0 ]]; then
   exit 0
 fi
 
-if [[ ${#HOSTS[@]} -ne 3 ]]; then
-  record_step "host_configuration" "failed" "exactly three host endpoints are required" 0 0 "" ""
-  write_summary "failed" "exactly three host endpoints are required"
-  echo "Expected exactly three host endpoints, got ${#HOSTS[@]}. Summary: ${SUMMARY_JSON}" >&2
+if [[ ${#HOSTS[@]} -ne 3 ]] || ! cutover_distinct_endpoints "${HOSTS[@]}"; then
+  record_step "host_configuration" "failed" "exactly three distinct host endpoints are required" 0 0 "" ""
+  write_summary "failed" "exactly three distinct host endpoints are required"
+  echo "Expected exactly three distinct host endpoints, got ${#HOSTS[@]}. Summary: ${SUMMARY_JSON}" >&2
   exit 2
 fi
 
@@ -248,7 +257,7 @@ for idx in "${!HOSTS[@]}"; do
 
   start_ms="$(now_ms)"
   set +e
-  "${FWC_CMD_ARR[@]}" --json --host "${host}" mesh cutover-gates > "${payload_path}" 2> "${stderr_path}"
+  "${FWC_CMD_ARR[@]}" --json --host "${host}" mesh cutover-gates "${PLACEMENT_ARGS[@]}" > "${payload_path}" 2> "${stderr_path}"
   rc=$?
   set -e
   end_ms="$(now_ms)"
@@ -272,56 +281,22 @@ for idx in "${!HOSTS[@]}"; do
     continue
   fi
 
-  if jq -e '
-      .schema_version == "1.2.0"
-      and .subcommand == "cutover-gates"
-      and .overall_status == "green"
-      and .gate_count == 4
-      and ((.gates // []) | length == 4)
-      and ((.gates // []) | all(.status == "green"))
-      and (.live_telemetry.reason_code == "direct-cutover-telemetry-available")
-    ' "${payload_path}" >/dev/null; then
+  report="$(cutover_report "${payload_path}" "${LIVE_PLACEMENT}")"
+  reason="$(jq -r '.reason // empty' <<<"${report}")"
+  if [[ -z "${reason}" ]]; then
+    verdict="passed"
     record_step "probe_host" "passed" "" "${elapsed_ms}" "${host_number}" "${host_hash}" "${payload_path}"
-    jq -c \
-      --arg host_hash "${host_hash}" \
-      --arg payload_path "${payload_path}" \
-      --arg status "passed" \
-      --arg reason "" \
-      --argjson host_index "${host_number}" \
-      '{
-        host_index: $host_index,
-        host_hash: $host_hash,
-        status: $status,
-        reason: null,
-        payload_path: $payload_path,
-        schema_version,
-        data_hash,
-        overall_status,
-        gate_statuses: [.gates[] | {gate_id, status}]
-      }' "${payload_path}" > "${verdict_path}"
   else
-    record_step "probe_host" "failed" "host cutover-gates payload was not green for all four gates" "${elapsed_ms}" "${host_number}" "${host_hash}" "${payload_path}"
-    jq -c \
-      --arg host_hash "${host_hash}" \
-      --arg payload_path "${payload_path}" \
-      --arg status "failed" \
-      --arg reason "host cutover-gates payload was not green for all four gates" \
-      --argjson host_index "${host_number}" \
-      '{
-        host_index: $host_index,
-        host_hash: $host_hash,
-        status: $status,
-        reason: $reason,
-        payload_path: $payload_path,
-        schema_version: (.schema_version // null),
-        data_hash: (.data_hash // null),
-        overall_status: (.overall_status // null),
-        live_telemetry: (.live_telemetry // null),
-        gate_statuses: [(.gates // [])[] | {gate_id, status}]
-      }' "${payload_path}" > "${verdict_path}"
+    verdict="failed"
+    record_step "probe_host" "failed" "${reason}" "${elapsed_ms}" "${host_number}" "${host_hash}" "${payload_path}"
     overall="failed"
     overall_reason="one or more hosts did not report all four cutover gates green"
   fi
+  jq -c --arg host_hash "${host_hash}" --arg payload "${payload_path}" \
+    --arg status "${verdict}" --argjson host_index "${host_number}" \
+    'del(.gate_count, .green_count, .direct_gate_telemetry_available) +
+     {host_index: $host_index, host_hash: $host_hash, status: $status, payload_path: $payload}' \
+    <<<"${report}" > "${verdict_path}"
 
   HOST_VERDICTS+=("${verdict_path}")
 done
@@ -335,6 +310,13 @@ if [[ "${overall}" == "passed" ]]; then
     overall="failed"
     overall_reason="green host payloads reported divergent data_hash values"
   fi
+fi
+
+if [[ "${overall}" == "passed" && "${LIVE_PLACEMENT}" == "true" ]] &&
+    ! cutover_distinct_observers "${HOST_VERDICTS[@]}"; then
+  overall="failed"
+  overall_reason="protected reports must come from distinct mesh members"
+  record_step "reporting_member_consensus" "failed" "${overall_reason}" 0 0 "" ""
 fi
 
 write_summary "${overall}" "${overall_reason}" "${HOST_VERDICTS[@]}"

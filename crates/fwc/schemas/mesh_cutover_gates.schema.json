@@ -25,7 +25,7 @@
     "status": { "const": "ok" },
     "command": { "const": "mesh" },
     "subcommand": { "const": "cutover-gates" },
-    "schema_version": { "const": "1.2.0" },
+    "schema_version": { "const": "1.3.0" },
     "data_hash": {
       "type": "string",
       "pattern": "^sha256:[0-9a-f]{64}$"
@@ -137,6 +137,20 @@
         "reason_code": { "$ref": "#/$defs/non_empty_string" },
         "direct_gate_telemetry_available": { "type": "boolean" },
         "endpoint_hash": { "$ref": "#/$defs/nullable_sha256" },
+        "reporting_member": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["node_id", "public_key_hex"],
+          "properties": {
+            "node_id": { "$ref": "#/$defs/non_empty_string" },
+            "public_key_hex": {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        },
+        "http_status": { "type": ["integer", "null"], "minimum": 100, "maximum": 999 },
         "catalog_connector_count": { "$ref": "#/$defs/nullable_non_negative_integer" },
         "missing_routes": {
           "type": "array",

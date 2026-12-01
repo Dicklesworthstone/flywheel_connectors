@@ -71,6 +71,22 @@ pub(super) fn read(
     client.read_json(request, "GET", ROUTE)
 }
 
+// Reporting identity belongs to the responding host. Keep it outside the
+// measured gate values so independent reports can have the same data hash.
+pub(super) fn reporting_member(snapshot: &Value) -> Option<Value> {
+    let member = snapshot.get("reporting_member")?;
+    let id = member.get("node_id")?.as_str()?;
+    let key = member.get("public_key_hex")?.as_str()?;
+    if id.is_empty()
+        || id.trim() != id
+        || key.len() != 64
+        || !key.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return None;
+    }
+    Some(json!({ "node_id": id, "public_key_hex": key }))
+}
+
 pub(super) fn validate_snapshot(
     snapshot: &Value,
     gates: &[MeshCutoverGate],
@@ -116,6 +132,21 @@ pub(super) fn validate_snapshot(
 mod tests {
     use super::*;
     use crate::mesh_cmd::{evaluate_direct_cutover_gates, mesh_cutover_gates};
+
+    #[test]
+    fn absent_or_malformed_observer_cannot_supply_reporting_identity() {
+        let key = "ab".repeat(32);
+        for observer in [
+            Value::Null,
+            json!({ "node_id": " ", "public_key_hex": key }),
+            json!({ "node_id": "a", "public_key_hex": "ab" }),
+            json!({ "node_id": "a", "public_key_hex": key.to_uppercase() }),
+        ] {
+            assert!(reporting_member(&json!({ "reporting_member": observer })).is_none());
+        }
+        let observer = json!({ "node_id": "a", "public_key_hex": key });
+        assert_eq!(reporting_member(&json!({ "reporting_member": observer })), Some(observer));
+    }
 
     #[test]
     fn protected_scope_requires_matching_snapshot_and_measurement() {

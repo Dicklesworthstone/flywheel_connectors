@@ -98,6 +98,12 @@ or malformed direct route remains skipped with
 `reason_code = "direct-cutover-telemetry-unavailable"` or
 `reason_code = "direct-cutover-telemetry-invalid"`.
 
+CLI report schema 1.3.0 adds `live_telemetry.reporting_member`. When available, its
+`node_id` and 64-character lowercase `public_key_hex` identify the member reporting
+the observations. Consumers should handle an absent or null identity. A failed
+protected probe can include a numeric `live_telemetry.http_status` when the host
+returned an HTTP response.
+
 The JSON schema lives at
 `crates/fwc/schemas/mesh_cutover_gates.schema.json`. Schema changes follow
 semantic versioning: removing or renaming a field is a major version bump;

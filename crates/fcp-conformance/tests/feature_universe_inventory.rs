@@ -2840,7 +2840,7 @@ fn mesh_cutover_gates_json_reports_literal_schema() {
     let (second_exit, second) = execute_json(&["fwc", "--json", "mesh", "cutover-gates"]);
     assert_eq!(first_exit, std::process::ExitCode::SUCCESS);
     assert_eq!(second_exit, std::process::ExitCode::SUCCESS);
-    assert_eq!(first["schema_version"], "1.2.0");
+    assert_eq!(first["schema_version"], "1.3.0");
     assert_eq!(first["data_hash"], second["data_hash"]);
 }
 "#,
@@ -2869,7 +2869,7 @@ fn mesh_cutover_gates_json_reports_literal_schema() {
                     "mesh".to_owned(),
                     "cutover-gates".to_owned(),
                 ],
-                schema_version: "1.2.0".to_owned(),
+                schema_version: "1.3.0".to_owned(),
             },
             FwcJsonSchemaVersionContract {
                 test_name: "mesh_cutover_gates_json_reports_literal_schema".to_owned(),
@@ -2880,7 +2880,7 @@ fn mesh_cutover_gates_json_reports_literal_schema() {
                     "mesh".to_owned(),
                     "cutover-gates".to_owned(),
                 ],
-                schema_version: "1.2.0".to_owned(),
+                schema_version: "1.3.0".to_owned(),
             },
         ]
     );

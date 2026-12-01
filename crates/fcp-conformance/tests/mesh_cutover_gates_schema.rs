@@ -116,7 +116,7 @@ fn mesh_cutover_gates_schema_validates_skip_payload() {
     let payload = valid_cutover_gates_payload();
 
     assert_valid(&payload);
-    assert_eq!(payload["schema_version"], "1.2.0");
+    assert_eq!(payload["schema_version"], "1.3.0");
     assert_eq!(
         payload["data_hash"],
         "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -137,6 +137,10 @@ fn mesh_cutover_gates_schema_validates_direct_green_payload() {
         "direct_gate_telemetry_available": true,
         "endpoint_hash": "sha256:abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd",
         "catalog_connector_count": 3,
+        "reporting_member": {
+            "node_id": "node-a",
+            "public_key_hex": "ab".repeat(32)
+        },
         "missing_routes": [],
         "message": "The host admin API exposed direct live cutover-gate telemetry."
     });
@@ -164,6 +168,31 @@ fn mesh_cutover_gates_schema_validates_direct_green_payload() {
         payload["live_telemetry"]["direct_gate_telemetry_available"],
         true
     );
+}
+
+#[test]
+fn mesh_cutover_gates_schema_checks_member_identity_and_protected_errors() {
+    let mut payload = valid_cutover_gates_payload();
+    payload["live_telemetry"]["reporting_member"] = Value::Null;
+    for status in [Value::Null, json!(403)] {
+        payload["live_telemetry"]["http_status"] = status;
+        assert_valid(&payload);
+    }
+    payload["live_telemetry"]["http_status"] = json!("403");
+    assert_invalid(&payload, "HTTP status must be numeric or null");
+    payload["live_telemetry"]["http_status"] = Value::Null;
+    for member in [
+        json!({ "node_id": "", "public_key_hex": "ab".repeat(32) }),
+        json!({ "node_id": "node-a" }),
+        json!({ "node_id": "node-a", "public_key_hex": "ab".repeat(31) }),
+        json!({ "node_id": "node-a", "public_key_hex": "AB".repeat(32) }),
+    ] {
+        payload["live_telemetry"]["reporting_member"] = member;
+        assert_invalid(
+            &payload,
+            "reporting member must carry a node ID and canonical public key",
+        );
+    }
 }
 
 #[test]

@@ -8,6 +8,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+source "${SCRIPT_DIR}/mesh_cutover_proof.sh"
 SCRIPT_NAME="mesh_cutover_gates_3node"
 SCHEMA_VERSION="fcp-mesh-cutover-gates-3node/v1"
 
@@ -15,6 +16,7 @@ RUN_ID="${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
 OUT_ROOT="${OUT_ROOT:-}"
 HOSTS_CSV="${FCP_CUTOVER_GATE_HOSTS:-}"
 DRY_RUN=false
+LIVE_PLACEMENT=false
 PLACEMENT_ARGS=()
 
 usage() {
@@ -106,6 +108,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --live-placement)
+      LIVE_PLACEMENT=true
       PLACEMENT_ARGS=(--live-placement)
       shift
       ;;
@@ -181,6 +184,12 @@ if [[ "${#HOSTS[@]}" -lt 3 ]]; then
   exit 2
 fi
 
+if ! cutover_distinct_endpoints "${HOSTS[@]}"; then
+  record_log "preflight" "fail" 0 '{"reason":"duplicate-host-endpoints"}'
+  echo "Every supplied host endpoint must be distinct." >&2
+  exit 2
+fi
+
 start_ms="$(now_ms)"
 host_summaries=()
 expected_data_hash=""
@@ -205,65 +214,37 @@ for index in "${!HOSTS[@]}"; do
     continue
   fi
 
-  schema_version="$(jq -r '.schema_version // ""' "${output_path}")"
-  overall_status="$(jq -r '.overall_status // ""' "${output_path}")"
-  gate_count="$(jq -r '.gate_count // 0' "${output_path}")"
-  data_hash="$(jq -r '.data_hash // ""' "${output_path}")"
-  green_count="$(jq '[.gates[]? | select(.status == "green")] | length' "${output_path}")"
-  direct_available="$(jq -r '.live_telemetry.direct_gate_telemetry_available // false' "${output_path}")"
+  report="$(cutover_report "${output_path}" "${LIVE_PLACEMENT}")"
+  reason="$(jq -r '.reason // empty' <<<"${report}")"
+  data_hash="$(jq -r '.data_hash // empty' <<<"${report}")"
+  if [[ -z "${reason}" ]]; then
+    if [[ -z "${expected_data_hash}" ]]; then
+      expected_data_hash="${data_hash}"
+    elif [[ "${data_hash}" != "${expected_data_hash}" ]]; then
+      reason="data-hash-mismatch"
+    fi
+  fi
 
   host_status="pass"
-  reason=""
-  if [[ "${schema_version}" != "1.2.0" ]]; then
+  if [[ -n "${reason}" ]]; then
     host_status="fail"
-    reason="unexpected-schema-version"
-  elif [[ "${overall_status}" != "green" ]]; then
-    host_status="fail"
-    reason="overall-not-green"
-  elif [[ "${gate_count}" != "4" || "${green_count}" != "4" ]]; then
-    host_status="fail"
-    reason="not-all-gates-green"
-  elif [[ "${direct_available}" != "true" ]]; then
-    host_status="fail"
-    reason="direct-telemetry-unavailable"
-  elif [[ -n "${expected_data_hash}" && "${data_hash}" != "${expected_data_hash}" ]]; then
-    host_status="fail"
-    reason="data-hash-mismatch"
-  fi
-
-  if [[ -z "${expected_data_hash}" ]]; then
-    expected_data_hash="${data_hash}"
-  fi
-
-  if [[ "${host_status}" != "pass" ]]; then
     failures=$((failures + 1))
   fi
 
   elapsed=$(( $(now_ms) - host_start_ms ))
-  details="$(jq -n \
-    --arg host_hash "${host_hash}" \
-    --arg output_path "${output_path}" \
-    --arg schema_version "${schema_version}" \
-    --arg overall_status "${overall_status}" \
-    --arg data_hash "${data_hash}" \
+  details="$(jq -c --arg host_hash "${host_hash}" --arg output "${output_path}" \
     --arg reason "${reason}" \
-    --argjson gate_count "${gate_count}" \
-    --argjson green_count "${green_count}" \
-    --argjson direct_gate_telemetry_available "${direct_available}" \
-    '{
-      host_hash: $host_hash,
-      output_path: $output_path,
-      schema_version: $schema_version,
-      overall_status: $overall_status,
-      gate_count: $gate_count,
-      green_count: $green_count,
-      direct_gate_telemetry_available: $direct_gate_telemetry_available,
-      data_hash: $data_hash,
-      reason: (if ($reason | length) > 0 then $reason else null end)
-    }')"
+    'del(.gate_statuses, .live_telemetry) + {host_hash: $host_hash, output_path: $output,
+      reason: (if $reason == "" then null else $reason end)}' <<<"${report}")"
   record_log "probe-host-${ordinal}" "${host_status}" "${elapsed}" "${details}"
   host_summaries+=("${details}")
 done
+
+if [[ "${failures}" -eq 0 && "${LIVE_PLACEMENT}" == "true" ]] &&
+    ! printf '%s\n' "${host_summaries[@]}" | cutover_distinct_observers; then
+  record_log "reporting-members" "fail" 0 '{"reason":"duplicate-reporting-member"}'
+  failures=$((failures + 1))
+fi
 
 total_elapsed_ms=$(( $(now_ms) - start_ms ))
 if [[ "${failures}" -eq 0 ]]; then

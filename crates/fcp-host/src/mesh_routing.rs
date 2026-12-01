@@ -889,6 +889,11 @@ impl MeshRouter {
         self.directory.local_node()
     }
 
+    /// Public key used by this member to sign its inventory advertisements.
+    pub fn local_inventory_verifying_key(&self) -> [u8; 32] {
+        self.signing_key.verifying_key().to_bytes()
+    }
+
     /// Current routing snapshot, or an empty peer view while signed membership
     /// is unavailable. Existing snapshots never mutate or extend authority.
     /// Admission and forwarding independently check current membership, so

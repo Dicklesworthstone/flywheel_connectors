@@ -47,7 +47,14 @@ pub(super) async fn handler(
         None
     };
     let catalog_count = state.registry.configured_connector_count().await;
-    Ok(Json(snapshot(&query, observation.as_ref(), catalog_count)))
+    let mut payload = snapshot(&query, observation.as_ref(), catalog_count);
+    if let Some(router) = state.mesh.as_ref() {
+        payload["reporting_member"] = json!({
+            "node_id": router.local_node().as_str(),
+            "public_key_hex": hex::encode(router.local_inventory_verifying_key()),
+        });
+    }
+    Ok(Json(payload))
 }
 
 fn snapshot(

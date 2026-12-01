@@ -12597,6 +12597,11 @@ fn cutover_gate_live_telemetry(
                         "reason_code": "direct-cutover-telemetry-available",
                         "direct_gate_telemetry_available": true,
                         "endpoint_hash": endpoint_hash,
+                        "reporting_member": if protected {
+                            mesh_cutover_placement::reporting_member(&snapshot)
+                        } else {
+                            None
+                        },
                         "catalog_connector_count": catalog_count,
                         "missing_routes": [],
                         "message": "The host admin API exposed direct live cutover-gate telemetry.",
@@ -41232,7 +41237,7 @@ mod tests {
 
         assert_eq!(first_exit, std::process::ExitCode::SUCCESS);
         assert_eq!(second_exit, std::process::ExitCode::SUCCESS);
-        assert_eq!(first["schema_version"], "1.2.0");
+        assert_eq!(first["schema_version"], "1.3.0");
         assert_eq!(first["live_telemetry"]["state"], "not-requested");
         assert!(first["data_hash"].as_str().unwrap().starts_with("sha256:"));
         assert_eq!(first["data_hash"], second["data_hash"]);
@@ -41250,7 +41255,7 @@ mod tests {
         ]);
 
         assert_eq!(exit_code, std::process::ExitCode::SUCCESS);
-        assert_eq!(payload["schema_version"], "1.2.0");
+        assert_eq!(payload["schema_version"], "1.3.0");
         assert_eq!(payload["overall_status"], "skip");
         assert_eq!(payload["live_telemetry"]["state"], "unavailable");
         assert_eq!(
@@ -41284,7 +41289,7 @@ mod tests {
 
         server.join().expect("mock host should complete");
         assert_eq!(exit_code, std::process::ExitCode::SUCCESS);
-        assert_eq!(payload["schema_version"], "1.2.0");
+        assert_eq!(payload["schema_version"], "1.3.0");
         assert_eq!(payload["overall_status"], "skip");
         assert_eq!(payload["live_telemetry"]["state"], "reachable");
         assert_eq!(
@@ -41319,7 +41324,7 @@ mod tests {
 
         server.join().expect("mock host should complete");
         assert_eq!(exit_code, std::process::ExitCode::SUCCESS);
-        assert_eq!(payload["schema_version"], "1.2.0");
+        assert_eq!(payload["schema_version"], "1.3.0");
         assert_eq!(payload["overall_status"], "green");
         assert_eq!(
             payload["live_telemetry"]["reason_code"],
@@ -41349,6 +41354,8 @@ mod tests {
         let route = "/rpc/admin/mesh/cutover-gates";
         let owner = connector_state_test_owner();
         let mut snapshot = mock_direct_green_cutover_gate_snapshot();
+        let observer = json!({ "node_id": "member-a", "public_key_hex": "ab".repeat(32) });
+        snapshot["reporting_member"] = observer.clone();
         snapshot["zone"] = json!("z:work");
         let gate = snapshot["gates"].as_array_mut().unwrap().iter_mut()
             .find(|gate| gate["gate_id"] == "mesh-inventory-placement").unwrap();
@@ -41373,6 +41380,8 @@ mod tests {
             .find(|gate| gate["gate_id"] == "mesh-inventory-placement").unwrap();
         assert_eq!(inventory["status"], "green");
         assert_eq!(inventory["measured_value"]["zone"], "z:work");
+        assert_eq!(result["live_telemetry"]["reporting_member"], observer);
+        assert!(inventory["measured_value"]["live_telemetry"].get("reporting_member").is_none());
         assert!(!result.to_string().contains("test-owner-credential"));
         server.assert_request_count(1);
         assert!(server.recorded_requests()[0].target.contains("zone=z%3Awork"));
@@ -41436,7 +41445,7 @@ mod tests {
             .join()
             .map_err(|_| "mock host should complete".to_owned())?;
         assert_eq!(exit_code, std::process::ExitCode::SUCCESS);
-        assert_eq!(payload["schema_version"], "1.2.0");
+        assert_eq!(payload["schema_version"], "1.3.0");
         assert_eq!(payload["overall_status"], "skip");
         assert_eq!(
             payload["live_telemetry"]["reason_code"],
@@ -41482,7 +41491,7 @@ mod tests {
             .join()
             .map_err(|_| "mock host should complete".to_owned())?;
         assert_eq!(exit_code, std::process::ExitCode::SUCCESS);
-        assert_eq!(payload["schema_version"], "1.2.0");
+        assert_eq!(payload["schema_version"], "1.3.0");
         assert_eq!(payload["overall_status"], "skip");
         assert_eq!(
             payload["live_telemetry"]["reason_code"],
@@ -41531,7 +41540,7 @@ max_state_replication_staleness_secs = 120
         ]);
 
         assert_eq!(exit_code, std::process::ExitCode::SUCCESS);
-        assert_eq!(payload["schema_version"], "1.2.0");
+        assert_eq!(payload["schema_version"], "1.3.0");
         assert_eq!(payload["targets"]["min_connectors"], 5);
         assert_eq!(payload["targets"]["replica_count"], 4);
         assert_eq!(payload["targets"]["state_staleness_seconds"], 120);

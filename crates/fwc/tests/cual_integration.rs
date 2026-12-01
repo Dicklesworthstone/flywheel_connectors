@@ -4424,7 +4424,7 @@ fn e2e_mesh_cutover_gates_reports_skip_schema_for_missing_telemetry() {
     let payload = run_json_ok(&["--json", "mesh", "cutover-gates"]);
     assert_eq!(payload["command"], "mesh");
     assert_eq!(payload["subcommand"], "cutover-gates");
-    assert_eq!(payload["schema_version"], "1.2.0");
+    assert_eq!(payload["schema_version"], "1.3.0");
     assert!(
         payload["data_hash"]
             .as_str()
@@ -4499,8 +4499,8 @@ fn e2e_mesh_cutover_gates_concurrent_snapshot_hash_is_stable() {
 
     assert_eq!(first["status"], "ok");
     assert_eq!(second["status"], "ok");
-    assert_eq!(first["schema_version"], "1.2.0");
-    assert_eq!(second["schema_version"], "1.2.0");
+    assert_eq!(first["schema_version"], "1.3.0");
+    assert_eq!(second["schema_version"], "1.3.0");
     assert_eq!(first["gate_count"], second["gate_count"]);
     assert_eq!(
         first["data_hash"], second["data_hash"],
@@ -4522,7 +4522,7 @@ fn e2e_mesh_cutover_gates_network_failure_skips_with_logged_reason() {
         exit_code, 0,
         "unreachable host should produce skipped gates rather than fail open or abort"
     );
-    assert_eq!(payload["schema_version"], "1.2.0");
+    assert_eq!(payload["schema_version"], "1.3.0");
     assert_eq!(payload["overall_status"], "skip");
     assert_eq!(payload["live_telemetry"]["state"], "unavailable");
     assert_eq!(
@@ -4562,7 +4562,7 @@ fn e2e_mesh_cutover_gates_three_node_direct_telemetry_turns_green() {
         .join()
         .expect("three-node cutover-gate mock host should complete");
 
-    assert_eq!(payload["schema_version"], "1.2.0");
+    assert_eq!(payload["schema_version"], "1.3.0");
     assert_eq!(payload["overall_status"], "green");
     assert_eq!(payload["red_gate_ids"].as_array().map(Vec::len), Some(0));
     assert_eq!(
@@ -4613,8 +4613,8 @@ fn e2e_mesh_cutover_gates_restart_recovery_preserves_snapshot_hash() {
         .join()
         .expect("post-restart mock host should complete");
 
-    assert_eq!(before["schema_version"], "1.2.0");
-    assert_eq!(after["schema_version"], "1.2.0");
+    assert_eq!(before["schema_version"], "1.3.0");
+    assert_eq!(after["schema_version"], "1.3.0");
     assert_eq!(before["live_telemetry"]["state"], "reachable");
     assert_eq!(after["live_telemetry"]["state"], "reachable");
     assert_eq!(
