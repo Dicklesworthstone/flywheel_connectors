@@ -85,6 +85,7 @@ mod directory;
 mod discovery;
 mod inbound;
 mod inventory;
+mod artifact_placement;
 
 use inbound::InboundReplayWorker;
 
@@ -101,6 +102,7 @@ pub use directory::{
     MESH_DIRECTORY_ID_ENV, MESH_DIRECTORY_OWNER_KEYS_ENV, MESH_DIRECTORY_STATE_ENV,
 };
 use discovery::PeerDiscovery;
+pub use artifact_placement::MeshArtifactPlacement;
 pub use inventory::{
     MESH_INVENTORY_ROUTE, MESH_INVENTORY_SCHEMA_VERSION, MeshInventoryConnector,
     MeshInventoryMembershipStatus, MeshInventoryNode, MeshInventoryResponse, MeshInventoryStatus,

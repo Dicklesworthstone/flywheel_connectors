@@ -190,6 +190,9 @@ mod invoke_jobs;
 mod lifecycle_inventory;
 #[path = "fcp-host/lifecycle_readiness.rs"]
 mod lifecycle_readiness;
+#[path = "fcp-host/cutover_placement.rs"]
+mod cutover_placement;
+
 #[path = "fcp-host/lifecycle_runtime.rs"]
 mod lifecycle_runtime;
 #[path = "fcp-host/live_authority.rs"]
@@ -4178,6 +4181,10 @@ impl SubprocessRegistry {
             .expect("runtime observation owner cache lock")
             .insert(connector_id.clone(), owner);
         Ok(status)
+    }
+
+    async fn configured_connector_count(&self) -> usize {
+        self.state.read().await.connectors.len()
     }
 
     async fn inventory(&self) -> Vec<ConnectorConfig> {
@@ -11252,6 +11259,7 @@ async fn async_main(telemetry_config: TelemetryConfig) -> HostResult<()> {
             post(simulate_receipt_query_handler),
         )
         .route("/rpc/admin/events", post(event_query_handler))
+        .route(cutover_placement::ROUTE, get(cutover_placement::handler))
         .merge(admin_event_page_routes())
         .merge(event_follow::routes())
         .route(
@@ -14336,7 +14344,7 @@ async fn mesh_cutover_gates_handler(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let started_at = Instant::now();
-    let catalog_connector_count = state.registry.list().await.len();
+    let catalog_connector_count = state.registry.configured_connector_count().await;
     let payload = host_mesh_cutover_gates_payload(catalog_connector_count);
     tracing::debug!(
         event = "mesh_cutover_gates_response",
@@ -47100,6 +47108,7 @@ while IFS= read -r request; do exit 2; done
 
     fn mesh_inventory_test_app(state: Arc<AppState>) -> axum::Router {
         axum::Router::new()
+            .route(cutover_placement::ROUTE, get(cutover_placement::handler))
             .route(
                 fcp_host::mesh_routing::MESH_INVENTORY_ROUTE,
                 get(mesh_inventory_handler),
@@ -51285,6 +51294,50 @@ while IFS= read -r request; do exit 2; done
         );
         assert_eq!(inventory.nodes[0].node_id, None);
         assert!(inventory.nodes[0].connectors.is_empty());
+        Ok(())
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn live_cutover_route_requires_owner_authority_and_preserves_requested_zone()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let app = mesh_inventory_test_app(cancel_route_test_state());
+        let owner = [
+            ("authorization", "Bearer topsecret"),
+            ("x-fcp-zone", "z:owner"),
+        ];
+        for headers in [
+            &[][..],
+            &[("authorization", "Bearer invalid"), ("x-fcp-zone", "z:owner")][..],
+            &[("authorization", "Bearer topsecret"), ("x-fcp-zone", "z:work")][..],
+        ] {
+            let response = send_json_request(app.clone(), axum::http::Method::GET,
+                cutover_placement::ROUTE, json!({}), headers).await?;
+            assert!(!response.status().is_success());
+        }
+        for query in ["min_connectors=0", "replica_count=0", "replica_count=abc"] {
+            let url = format!("{}?{query}", cutover_placement::ROUTE);
+            let response = send_json_request(app.clone(), axum::http::Method::GET,
+                &url, json!({}), &owner).await?;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        for zone in [None, Some("z:work")] {
+            let url = zone.map_or_else(|| cutover_placement::ROUTE.to_string(), |zone| {
+                format!("{}?zone={zone}&min_connectors=1&replica_count=3", cutover_placement::ROUTE)
+            });
+            let response = send_json_request(app.clone(), axum::http::Method::GET,
+                &url, json!({}), &owner).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let payload = response_body_json(response).await?;
+            assert_eq!(payload["schema_version"], HOST_MESH_CUTOVER_GATES_SCHEMA_VERSION);
+            assert_eq!(payload["overall_status"], "skip");
+            let gate = &payload["gates"][0];
+            assert_eq!(gate["status"], "skip");
+            assert_eq!(payload["zone"], json!(zone));
+            assert_eq!(gate["measured_value"]["zone"], json!(zone));
+            assert_eq!(gate["target"]["placement.replica_count"], if zone.is_some() { 3 } else { 2 });
+            assert_eq!(gate["target"]["connectors_meeting_predicate"], if zone.is_some() { 1 } else { 3 });
+            assert_eq!(gate["measured_value"]["telemetry_state"], "unavailable");
+        }
         Ok(())
     }
 
