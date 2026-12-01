@@ -161,6 +161,38 @@ fn local_publication_keeps_the_reservation_until_storage_succeeds() {
 }
 
 #[test]
+fn local_publication_checks_the_ledger_before_commit_and_keeps_a_committed_success() {
+    for poison_before in [true, false] {
+        let (session, _, request) = fixture(Some(1), Some(LIMIT));
+        let witness = session.admit_bounded(&request, &[], LIMIT).unwrap();
+        let poison = || {
+            let entries = Arc::clone(&ledger(&session).entries);
+            let thread = std::thread::spawn(move || {
+                let _guard = entries.lock().unwrap();
+                panic!("test poison");
+            });
+            assert!(thread.join().is_err());
+        };
+        if poison_before {
+            poison();
+        }
+        let mut published = false;
+        let result = witness.publish_local_response_before_deadline(
+            &response(&request), Instant::now() + std::time::Duration::from_secs(5), || {
+                published = true;
+                poison();
+                Ok(())
+            },
+        );
+        assert_eq!(published, !poison_before);
+        assert_eq!(result.is_ok(), published);
+        assert!(session.admit_bounded(&request, &[], LIMIT).is_err());
+        let entries = ledger(&session).entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(entries.values().map(|a| a.bytes).sum::<u64>(), LIMIT);
+    }
+}
+
+#[test]
 fn oversized_and_expired_responses_never_publish_local_effects() {
     for expired in [false, true] {
         let (session, _, request) = fixture(Some(1), Some(LIMIT));

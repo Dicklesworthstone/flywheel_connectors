@@ -196,6 +196,11 @@ impl StandaloneInvocation {
         let actual = json_bytes_before_deadline(response, completion.limit, deadline)
             .map_err(|()| response_completion_error(deadline))?;
         if let Some(publish) = publish {
+            // Validate the accounting state while the effects can still be
+            // discarded. The lock is dropped before entering storage.
+            if let Some(reservation) = &completion.reservation {
+                reservation.check_refund(actual)?;
+            }
             require_response_deadline(deadline)?;
             publish()?;
             // Admission fully funded the response. A failed refund can only
@@ -339,19 +344,25 @@ impl UsageLedger {
 }
 
 impl Reservation {
-    fn settle(self, actual: u64, deadline: Option<Instant>) -> FcpResult<()> {
-        let unused = self.bytes.checked_sub(actual).ok_or_else(output_unknown)?;
-        let mut entries = self.entries.lock().map_err(|_| output_unknown())?;
-        let account = entries.get_mut(&self.key).ok_or_else(output_unknown)?;
+    fn remaining_after_refund(&self, account: &Account, actual: u64) -> FcpResult<u64> {
         if account.grant != self.grant {
             return Err(output_unknown());
         }
-        // Each reservation was fully charged at admission. Removing only its
-        // own unused portion cannot free another concurrent invocation's bytes.
-        let next_bytes = account
-            .bytes
-            .checked_sub(unused)
-            .ok_or_else(output_unknown)?;
+        // Subtract only this reservation's unused bytes from the current account.
+        let unused = self.bytes.checked_sub(actual).ok_or_else(output_unknown)?;
+        account.bytes.checked_sub(unused).ok_or_else(output_unknown)
+    }
+
+    fn check_refund(&self, actual: u64) -> FcpResult<()> {
+        let entries = self.entries.lock().map_err(|_| output_unknown())?;
+        let account = entries.get(&self.key).ok_or_else(output_unknown)?;
+        self.remaining_after_refund(account, actual).map(|_| ())
+    }
+
+    fn settle(self, actual: u64, deadline: Option<Instant>) -> FcpResult<()> {
+        let mut entries = self.entries.lock().map_err(|_| output_unknown())?;
+        let account = entries.get_mut(&self.key).ok_or_else(output_unknown)?;
+        let next_bytes = self.remaining_after_refund(account, actual)?;
         // Mutex wait time is part of the invocation budget. Check only after
         // validating the pending subtraction, at the release commit itself.
         require_response_deadline(deadline)?;
