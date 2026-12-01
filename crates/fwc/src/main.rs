@@ -6579,6 +6579,66 @@ impl HostAdminClient {
         ))
     }
 
+    // A fully qualified FCP identity can be verified by the point read itself.
+    // Slugs, prefixes and absent IDs still use the host's normal alias catalog.
+    fn exact_connector_read<T>(
+        &self,
+        selector: &str,
+        read: impl FnOnce(&Self, &str) -> Result<(T, HostReadProvenance)>,
+    ) -> Result<Option<(T, HostReadProvenance)>> {
+        let Some(identity) = selector.strip_prefix("fcp.") else {
+            return Ok(None);
+        };
+        let mut parts = identity.split(':');
+        if !(0..3).all(|_| parts.next().is_some_and(|part| !part.is_empty()))
+            || parts.next().is_some()
+            || selector.parse::<ConnectorId>().is_err()
+        {
+            return Ok(None);
+        }
+        match read(self, selector) {
+            Ok(response) => Ok(Some(response)),
+            Err(error)
+                if error.downcast_ref::<reqwest::Error>().and_then(reqwest::Error::status)
+                    == Some(reqwest::StatusCode::NOT_FOUND) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn inventory_catalog_for(
+        &self,
+        selector: &str,
+    ) -> Result<(HostConnectorCatalog, HostReadProvenance, Option<HostConnectorInventoryResponse>)> {
+        if let Some((response, provenance)) =
+            self.exact_connector_read(selector, Self::connector_with_provenance)?
+        {
+            return Ok((
+                HostConnectorCatalog::single(&response.connector),
+                provenance,
+                Some(response),
+            ));
+        }
+        let (catalog, _, provenance) = self.catalog_with_provenance(None)?;
+        Ok((catalog, provenance, None))
+    }
+
+    fn introspection_catalog_for(
+        &self,
+        selector: Option<&str>,
+    ) -> Result<(HostConnectorCatalog, Option<HostIntrospectionResponse>)> {
+        if let Some(id) = selector
+            && let Some((response, _)) =
+                self.exact_connector_read(id, Self::introspect_with_provenance)?
+        {
+            return Ok((HostConnectorCatalog::single(&response.connector), Some(response)));
+        }
+        let (catalog, _) = self.catalog(None)?;
+        Ok((catalog, None))
+    }
+
     fn cutover_gates_snapshot(&self) -> Result<Value> {
         self.get_json("/rpc/mesh/cutover-gates")
     }
@@ -7441,8 +7501,19 @@ impl HostAdminClient {
             .and_then(|response| {
                 let mut provenance = HostReadProvenance::from_headers(response.headers())?;
                 provenance.path = path.to_owned();
-                self.decode_client_response(response, method, path)
-                    .map(|value| (value, provenance))
+                let status_error = response.error_for_status_ref().err();
+                let value = self.decode_client_response(response, method, path).map_err(|error| {
+                    // Preserve the diagnostic and distinguish an absent resource
+                    // from a timeout, invalid envelope or policy denial.
+                    if let Some(status) = status_error
+                        && error.downcast_ref::<reqwest::Error>().is_none()
+                    {
+                        anyhow::Error::new(status.without_url()).context(error)
+                    } else {
+                        error
+                    }
+                })?;
+                Ok((value, provenance))
             })
             .map_err(|error| {
                 if error.chain().any(|cause| {
@@ -7602,18 +7673,30 @@ impl HostAdminClient {
     }
 }
 
+impl HostConnectorRecord {
+    fn from_summary(summary: fcp_host::ConnectorSummary) -> Self {
+        Self {
+            slug: host_connector_slug(&summary),
+            aliases: host_connector_aliases(&summary),
+            summary,
+            zone_inventory: None,
+        }
+    }
+}
+
 impl HostConnectorCatalog {
+    fn single(summary: &fcp_host::ConnectorSummary) -> Self {
+        Self {
+            connectors: vec![HostConnectorRecord::from_summary(summary.clone())],
+        }
+    }
+
     fn from_response(response: &HostDiscoveryResponse) -> Self {
         let connectors = response
             .connectors
             .iter()
             .cloned()
-            .map(|summary| HostConnectorRecord {
-                slug: host_connector_slug(&summary),
-                aliases: host_connector_aliases(&summary),
-                summary,
-                zone_inventory: None,
-            })
+            .map(HostConnectorRecord::from_summary)
             .collect();
         Self { connectors }
     }
@@ -9756,7 +9839,8 @@ fn list_dispatch_host(args: &ListArgs, host: &str) -> Result<DispatchOutcome> {
 
 fn show_dispatch_host(args: &ShowArgs, host: &str) -> Result<DispatchOutcome> {
     let client = HostAdminClient::new(host)?;
-    let (catalog, _, catalog_provenance) = client.catalog_with_provenance(None)?;
+    let (catalog, catalog_provenance, ready_inventory) =
+        client.inventory_catalog_for(&args.connector)?;
     let connector = match catalog.resolve_connector(&args.connector) {
         Ok(connector) => connector,
         Err(error) => {
@@ -9770,8 +9854,10 @@ fn show_dispatch_host(args: &ShowArgs, host: &str) -> Result<DispatchOutcome> {
             );
         }
     };
-    let (inventory, inventory_provenance) =
-        client.connector_with_provenance(connector.summary.id.as_str())?;
+    let (inventory, inventory_provenance) = match ready_inventory {
+        Some(inventory) => (inventory, catalog_provenance),
+        None => client.connector_with_provenance(connector.summary.id.as_str())?,
+    };
     let (introspection, introspection_provenance) =
         client.introspect_with_provenance(connector.summary.id.as_str())?;
     let evidence = vec![inventory_provenance, introspection_provenance];
@@ -9824,7 +9910,8 @@ fn show_dispatch_host(args: &ShowArgs, host: &str) -> Result<DispatchOutcome> {
 
 fn ops_dispatch_host(args: &OpsArgs, host: &str) -> Result<DispatchOutcome> {
     let client = HostAdminClient::new(host)?;
-    let (catalog, _) = client.catalog(None)?;
+    let (catalog, ready_introspection) =
+        client.introspection_catalog_for(Some(&args.connector))?;
     let connector = match catalog.resolve_connector(&args.connector) {
         Ok(connector) => connector,
         Err(error) => {
@@ -9833,7 +9920,10 @@ fn ops_dispatch_host(args: &OpsArgs, host: &str) -> Result<DispatchOutcome> {
             return Ok(outcome);
         }
     };
-    let introspection = client.introspect(connector.summary.id.as_str())?;
+    let introspection = match ready_introspection {
+        Some(response) => response,
+        None => client.introspect(connector.summary.id.as_str())?,
+    };
     let operations = introspection
         .tools
         .iter()
@@ -9882,7 +9972,8 @@ fn ops_dispatch_host(args: &OpsArgs, host: &str) -> Result<DispatchOutcome> {
 #[allow(clippy::too_many_lines)]
 fn schema_dispatch_host(args: &SchemaArgs, host: &str) -> Result<DispatchOutcome> {
     let client = HostAdminClient::new(host)?;
-    let (catalog, _, catalog_provenance) = client.catalog_with_provenance(None)?;
+    let (catalog, catalog_provenance, ready_inventory) =
+        client.inventory_catalog_for(&args.connector)?;
     let connector = match catalog.resolve_connector(&args.connector) {
         Ok(connector) => connector,
         Err(error) => {
@@ -9896,8 +9987,10 @@ fn schema_dispatch_host(args: &SchemaArgs, host: &str) -> Result<DispatchOutcome
             );
         }
     };
-    let (inventory, inventory_provenance) =
-        client.connector_with_provenance(connector.summary.id.as_str())?;
+    let (inventory, inventory_provenance) = match ready_inventory {
+        Some(inventory) => (inventory, catalog_provenance),
+        None => client.connector_with_provenance(connector.summary.id.as_str())?,
+    };
     let (introspection, introspection_provenance) =
         client.introspect_with_provenance(connector.summary.id.as_str())?;
     let evidence = vec![inventory_provenance, introspection_provenance];
@@ -10065,7 +10158,8 @@ fn schema_dispatch_host(args: &SchemaArgs, host: &str) -> Result<DispatchOutcome
 #[allow(clippy::too_many_lines)]
 fn examples_dispatch_host(args: &ExampleArgs, host: &str) -> Result<DispatchOutcome> {
     let client = HostAdminClient::new(host)?;
-    let (catalog, _) = client.catalog(None)?;
+    let (catalog, ready_introspection) =
+        client.introspection_catalog_for(Some(&args.connector))?;
     let connector = match catalog.resolve_connector(&args.connector) {
         Ok(connector) => connector,
         Err(error) => {
@@ -10074,7 +10168,10 @@ fn examples_dispatch_host(args: &ExampleArgs, host: &str) -> Result<DispatchOutc
             return Ok(outcome);
         }
     };
-    let introspection = client.introspect(connector.summary.id.as_str())?;
+    let introspection = match ready_introspection {
+        Some(response) => response,
+        None => client.introspect(connector.summary.id.as_str())?,
+    };
     let metadata_gaps = host_metadata_gaps(&introspection);
 
     if let Some(operation_selector) = args.operation.as_deref() {
@@ -26790,7 +26887,8 @@ fn preflight_dispatch_host(
     };
 
     let client = HostAdminClient::new(&host.endpoint)?;
-    let (catalog, _) = client.catalog(None)?;
+    let (catalog, ready_introspection) =
+        client.introspection_catalog_for(Some(&args.connector))?;
     let connector = match catalog.resolve_connector(&args.connector) {
         Ok(connector) => connector,
         Err(error) => {
@@ -26801,7 +26899,10 @@ fn preflight_dispatch_host(
             ));
         }
     };
-    let introspection = client.introspect(connector.summary.id.as_str())?;
+    let introspection = match ready_introspection {
+        Some(response) => response,
+        None => client.introspect(connector.summary.id.as_str())?,
+    };
     let operation = match resolve_host_tool(&introspection.tools, &args.operation) {
         Ok(operation) => operation,
         Err(error) => {
@@ -27253,7 +27354,10 @@ fn invoke_dispatch_host_controlled(
         // MCP shutdown must be able to drain preparation as well as invocation.
         client.read_timeout = client.read_timeout.min(DEFAULT_HOST_READ_TIMEOUT);
     }
-    let (catalog, _) = match client.catalog(None) {
+    // Specialized runners retain their own binding and cancellation checkpoints.
+    let direct_selector = (guard.is_none() && control.is_none() && task.is_none())
+        .then_some(args.connector.as_str());
+    let (catalog, ready_introspection) = match client.introspection_catalog_for(direct_selector) {
         Ok(catalog) => catalog,
         Err(_) if deadline_expired() => {
             return Ok(invoke_setup_deadline_dispatch(command, "discovery", None));
@@ -27280,7 +27384,9 @@ fn invoke_dispatch_host_controlled(
             "MCP runtime connector identity no longer matches live inventory"
         );
     }
-    let introspection = if control.is_some() {
+    let introspection = if let Some(response) = ready_introspection {
+        Ok(response)
+    } else if control.is_some() {
         client
             .introspect_with_provenance(connector.summary.id.as_str())
             .map(|(introspection, _)| introspection)
@@ -42124,6 +42230,14 @@ max_state_replication_staleness_secs = 120
     }
 
     fn spawn_mock_host_sequence(routes: Vec<(String, Value)>) -> (String, thread::JoinHandle<()>) {
+        spawn_mock_host_status_sequence(
+            routes.into_iter().map(|(path, body)| (path, body, 200)).collect(),
+        )
+    }
+
+    fn spawn_mock_host_status_sequence(
+        routes: Vec<(String, Value, u16)>,
+    ) -> (String, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("mock host should bind");
         listener
             .set_nonblocking(true)
@@ -42135,10 +42249,11 @@ max_state_replication_staleness_secs = 120
         let expected_requests = routes.len();
         let responses = routes
             .into_iter()
-            .map(|(key, value)| {
+            .map(|(key, value, status)| {
                 (
                     key,
                     serde_json::to_string(&value).expect("mock response should serialize"),
+                    status,
                 )
             })
             .collect::<Vec<_>>();
@@ -42201,7 +42316,7 @@ max_state_replication_staleness_secs = 120
                 let method = parts.next().expect("request method should exist");
                 let path = parts.next().expect("request path should exist");
                 let key = format!("{method} {path}");
-                let Some((expected_key, body)) = responses.get(served) else {
+                let Some((expected_key, body, status)) = responses.get(served) else {
                     panic!("missing expected mock response for request {}", served + 1);
                 };
                 assert_eq!(
@@ -42214,7 +42329,7 @@ max_state_replication_staleness_secs = 120
 
                 write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {status} Test\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 )
@@ -46185,6 +46300,63 @@ deny_ptrace = true
         server
             .join()
             .expect("malformed inventory must stop before introspection");
+    }
+
+    #[test]
+    fn qualified_connector_commands_read_only_the_selected_connector() {
+        let id = "fcp.github:enterprise:v1";
+        let token = test_capability_token_arg();
+        for command in ["show", "schema", "ops", "examples", "preflight", "invoke"] {
+            let mut routes = Vec::new();
+            if matches!(command, "show" | "schema") {
+                routes.push((format!("GET /rpc/connectors/{id}"), mock_inventory_response_json()));
+            }
+            routes.push((format!("GET /rpc/introspect/{id}"), mock_introspection_response_json()));
+            if matches!(command, "preflight" | "invoke") {
+                routes.push(("POST /rpc/preflight".to_owned(), mock_preflight_response_json(true)));
+            }
+            if command == "invoke" {
+                routes.push(("POST /rpc/invoke".to_owned(), mock_invoke_response_json(json!({"created": true}))));
+            }
+            let (host, server) = spawn_mock_host_sequence(routes);
+            let mut args = vec!["fwc", "--json", "--host", host.as_str(), command, id];
+            if matches!(command, "preflight" | "invoke") {
+                args.extend([
+                    "issues.create", "--input",
+                    r#"{"owner":"octocat","repo":"hello-world","title":"Bug report"}"#,
+                    "--capability-token", token.as_str(),
+                ]);
+            }
+            let (exit, payload) = execute_json(&args);
+            server.join().unwrap();
+            assert_eq!(exit, CliExitCode::Success.into(), "{command}: {payload}");
+            assert_eq!(payload["command"], command);
+        }
+    }
+
+    #[test]
+    fn qualified_connector_falls_back_only_for_an_absent_identity() {
+        let id = "fcp.github:enterprise:v1";
+        let get = format!("GET /rpc/introspect/{id}");
+        // A point-route miss on an older host can still be resolved by its
+        // catalog. Preserve the original selector and the host's suggestions.
+        let (host, server) = spawn_mock_host_status_sequence(vec![
+            (get.clone(), json!({}), 404),
+            ("POST /rpc/discover".to_owned(), mock_discovery_response_json(), 200),
+            (get.clone(), mock_introspection_response_json(), 200),
+        ]);
+        let (exit, _) = execute_json(&["fwc", "--json", "--host", &host, "ops", id]);
+        server.join().unwrap();
+        assert_eq!(exit, CliExitCode::Success.into());
+
+        let mut wrong_connector = mock_introspection_response_json();
+        wrong_connector["connector"]["id"] = json!("fcp.gitlab:enterprise:v1");
+        for (status, body) in [(403, json!({})), (503, json!({})), (200, wrong_connector)] {
+            let (host, server) = spawn_mock_host_status_sequence(vec![(get.clone(), body, status)]);
+            let client = super::HostAdminClient::new(&host).unwrap();
+            assert!(client.introspection_catalog_for(Some(id)).is_err());
+            server.join().unwrap();
+        }
     }
 
     #[test]
