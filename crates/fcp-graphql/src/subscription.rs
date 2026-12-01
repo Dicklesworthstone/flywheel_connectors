@@ -201,6 +201,9 @@ impl GraphqlSubscriptionClient {
         let service_name = self.service_name.clone();
         let init_payload = self.config.init_payload.clone();
         let ack_timeout = self.config.ack_timeout;
+        // graphql-transport-ws also accepts mutations. A lost result does not
+        // establish that the provider rejected an already-dispatched write.
+        let replay_safe = O::is_idempotent();
         let reconnect_config = reconnect_config_from_ws(client.config());
 
         // br-xnroh: terminal-error slot, set by the producer task on
@@ -226,6 +229,20 @@ impl GraphqlSubscriptionClient {
                     recv = receive_subscription_message(&mut conn) => {
                         let message = match recv {
                             Ok(message) => message,
+                            Err(failure) if !replay_safe && failure.retryable => {
+                                let _ = deliver_subscription_item(
+                                    &tx,
+                                    &mut conn,
+                                    &producer_terminal,
+                                    Err(GraphqlClientError::Protocol {
+                                        message: format!(
+                                            "{service_name} operation interrupted after dispatch; outcome unknown, automatic replay disabled"
+                                        ),
+                                    }),
+                                )
+                                .await;
+                                break;
+                            }
                             Err(failure) => {
                                 match Box::pin(reconnect_connection(
                                     &client,

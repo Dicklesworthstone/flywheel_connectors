@@ -340,10 +340,8 @@ const fn skip_comment(bytes: &[u8], mut index: usize) -> usize {
 /// argument value of `"""a\"""b"""` was enough to disable all of them.
 fn skip_block_string(bytes: &[u8], mut index: usize) -> usize {
     while index < bytes.len() {
-        if bytes[index] == b'\\' {
-            // Consume the backslash and whatever it escapes so an escaped
-            // `"""` cannot be mistaken for the closing delimiter.
-            index += 2;
+        if bytes.get(index..index + 4) == Some(br#"\""""#) {
+            index += 4;
             continue;
         }
         if bytes.get(index..index + 3) == Some(b"\"\"\"") {
@@ -376,6 +374,52 @@ const fn is_name_start(byte: u8) -> bool {
 
 const fn is_name_continue(byte: u8) -> bool {
     is_name_start(byte) || byte.is_ascii_digit()
+}
+
+/// Infer replay safety from the selected definition. Names inside fields,
+/// fragments, directives and variable defaults are not operations.
+fn selected_operation_is_replay_safe(document: &str, operation_name: &str) -> bool {
+    let mut tokens = tokenize_query(document).into_iter().peekable();
+    let mut selected = None;
+    let mut definition_start = true;
+    let mut braces = 0_usize;
+    let mut parens = 0_usize;
+    while let Some(token) = tokens.next() {
+        if definition_start {
+            let safe = match token {
+                GraphqlToken::Name("query" | "subscription") | GraphqlToken::LBrace => Some(true),
+                GraphqlToken::Name("mutation") => Some(false),
+                GraphqlToken::Name("fragment") => None,
+                _ => return false,
+            };
+            let name = match (token, tokens.peek()) {
+                (GraphqlToken::Name(_), Some(GraphqlToken::Name(name))) => *name,
+                _ => "",
+            };
+            if safe.is_some() && name == operation_name {
+                if selected.is_some() {
+                    return false;
+                }
+                selected = safe;
+            }
+            definition_start = false;
+        }
+        match token {
+            GraphqlToken::LParen => parens += 1,
+            GraphqlToken::RParen if parens > 0 => parens -= 1,
+            GraphqlToken::RParen => return false,
+            GraphqlToken::LBrace if parens == 0 => braces += 1,
+            GraphqlToken::RBrace if parens == 0 => {
+                let Some(depth) = braces.checked_sub(1) else {
+                    return false;
+                };
+                braces = depth;
+                definition_start = braces == 0;
+            }
+            _ => {}
+        }
+    }
+    definition_start && selected == Some(true)
 }
 
 /// GraphQL query wrapper.
@@ -431,9 +475,11 @@ pub trait GraphqlOperation {
         None
     }
 
-    /// Whether this operation is safe to retry on transport errors.
+    /// Whether an identical dispatch may be coalesced or replayed. Queries and
+    /// subscriptions default to replay-safe. A mutation must explicitly opt in
+    /// when its provider contract guarantees idempotency.
     fn is_idempotent() -> bool {
-        true
+        selected_operation_is_replay_safe(Self::QUERY, Self::OPERATION_NAME)
     }
 }
 
@@ -1355,10 +1401,6 @@ mod tests {
         const QUERY: &'static str = "mutation CreateUser { createUser { id } }";
         const OPERATION_NAME: &'static str = "CreateUser";
 
-        fn is_idempotent() -> bool {
-            false
-        }
-
         fn variables_schema() -> Option<&'static str> {
             Some(r#"{"type":"object"}"#)
         }
@@ -1371,6 +1413,29 @@ mod tests {
     #[test]
     fn mutation_op_not_idempotent() {
         assert!(!MutationOp::is_idempotent());
+    }
+
+    #[test]
+    fn replay_safety_follows_the_selected_top_level_definition() {
+        let document = r#"
+            fragment Fields on Item { mutation query }
+            query Read($input: Input = {text: """literal \\""" text"""}) {
+                item(input: $input) { ...Fields }
+            }
+            # query Write { misleading }
+            mutation Write { create { id } }
+            subscription Watch { updates { id } }
+        "#;
+        assert!(selected_operation_is_replay_safe(document, "Read"));
+        assert!(selected_operation_is_replay_safe(document, "Watch"));
+        assert!(!selected_operation_is_replay_safe(document, "Write"));
+        assert!(!selected_operation_is_replay_safe(document, "Fields"));
+        assert!(!selected_operation_is_replay_safe(document, "Missing"));
+        assert!(!selected_operation_is_replay_safe(
+            "query Read { a } mutation Read { b }",
+            "Read"
+        ));
+        assert!(selected_operation_is_replay_safe("{ viewer }", ""));
     }
 
     #[test]

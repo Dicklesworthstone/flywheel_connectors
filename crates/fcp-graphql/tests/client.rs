@@ -136,10 +136,6 @@ impl GraphqlOperation for MutationQuery {
     fn response_schema() -> Option<&'static str> {
         ViewerQuery::response_schema()
     }
-
-    fn is_idempotent() -> bool {
-        false
-    }
 }
 
 struct ViewerSchemaQuery;
@@ -2230,6 +2226,41 @@ async fn subscription_delivered_events_replenish_reconnect_budget() {
     })
     .await
     .expect("usable sessions remain reconnectable");
+}
+
+#[fcp_async_core::runtime::test]
+async fn websocket_mutation_is_dispatched_once_after_ambiguous_disconnect() {
+    fcp_async_core::time::timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = task::spawn(async move {
+            let mut first = accept_subscription_session(&listener).await;
+            close_test_websocket(&mut first).await;
+            assert!(
+                fcp_async_core::time::timeout(Duration::from_millis(250), listener.accept())
+                    .await
+                    .is_err(),
+                "mutation must never be resubscribed after dispatch"
+            );
+        });
+        let client =
+            reconnecting_subscription_client(format!("ws://{addr}"), 4, Duration::from_millis(20));
+        let mut stream = client
+            .subscribe::<MutationQuery>(IdVars { id: "u".into() })
+            .await
+            .expect("first dispatch");
+        let error = stream
+            .next()
+            .await
+            .expect("terminal result")
+            .expect_err("disconnected");
+        assert!(!error.is_retryable());
+        assert!(error.to_string().contains("outcome unknown"));
+        assert!(stream.next().await.is_none());
+        server.await.expect("server");
+    })
+    .await
+    .expect("mutation disconnect should be terminal");
 }
 
 #[fcp_async_core::runtime::test]
