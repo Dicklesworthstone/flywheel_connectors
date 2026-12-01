@@ -21,6 +21,8 @@ use fcp_kernel::{
 use fcp_prelude::{ApprovalToken, CapabilityId, CapabilityToken, RiskLevel, SafetyTier, ZoneId};
 use serde::{Deserialize, Serialize};
 
+mod selected;
+
 use crate::{HostError, HostResult};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1163,17 +1165,12 @@ where
         connector_id: &ConnectorId,
         validator: Option<CacheValidator>,
     ) -> HostResult<ConnectorInventoryResponse> {
-        let cache_result = self.cache.get_or_refresh(&*self.registry).await;
-        let connector = cache_result
-            .connectors
-            .iter()
-            .find(|summary| &summary.id == connector_id)
-            .cloned()
-            .ok_or_else(|| HostError::ConnectorNotFound(connector_id.to_string()))?;
+        let selected = self.cache.selected_summary(&*self.registry, connector_id).await?;
+        let connector = selected.summary;
         let cache = self.connector_cache_metadata(
             &connector,
-            cache_result.registry_version,
-            cache_result.last_modified,
+            selected.registry_version,
+            selected.last_modified,
         );
 
         if validator
@@ -1182,14 +1179,14 @@ where
         {
             return Ok(ConnectorInventoryResponse::not_modified(
                 connector,
-                cache_result.registry_version,
+                selected.registry_version,
                 cache,
             ));
         }
 
         Ok(ConnectorInventoryResponse {
             connector,
-            registry_version: cache_result.registry_version,
+            registry_version: selected.registry_version,
             allowed_zones: None,
             cache: Some(cache),
             meta: None,
@@ -1220,18 +1217,11 @@ where
         connector_id: &ConnectorId,
         validator: Option<CacheValidator>,
     ) -> HostResult<IntrospectionResponse> {
-        let cache_result = self.cache.get_or_refresh(&*self.registry).await;
-        let summary = cache_result
-            .connectors
-            .iter()
-            .find(|summary| &summary.id == connector_id)
-            .cloned()
-            .ok_or_else(|| HostError::ConnectorNotFound(connector_id.to_string()))?;
-
-        let introspection = self
-            .registry
-            .get_introspection(connector_id)
-            .await
+        let selected = self.cache.selected_summary(&*self.registry, connector_id).await?;
+        let summary = selected.summary;
+        let introspection = self.registry.get_introspection(connector_id).await;
+        selected::require_generation(&*self.registry, selected.registry_version)?;
+        let introspection = introspection
             .ok_or_else(|| HostError::ConnectorNotFound(connector_id.to_string()))?;
 
         let archetype = self
@@ -1241,6 +1231,8 @@ where
             .unwrap_or(ConnectorArchetype::Unknown);
 
         let rate_limits = self.registry.get_rate_limits(connector_id).await;
+
+        selected::require_generation(&*self.registry, selected.registry_version)?;
 
         // Convert operations to tool descriptors
         let tools: Vec<ToolDescriptor> = introspection
@@ -1254,7 +1246,7 @@ where
             archetype,
             rate_limits.as_ref(),
             &tools,
-            cache_result.last_modified,
+            selected.last_modified,
         );
 
         if validator
@@ -1355,6 +1347,7 @@ where
 
 /// Cache for discovery responses.
 pub struct DiscoveryCache {
+    selected: selected::SelectedConnectorCache,
     /// Cached connector summaries.
     cache: RwLock<Option<CachedDiscovery>>,
     /// Serializes cache refreshes so concurrent misses collapse to one load.
@@ -1370,6 +1363,7 @@ pub struct DiscoveryCache {
 }
 
 struct CachedDiscovery {
+    by_id: HashMap<ConnectorId, usize>,
     connectors: Vec<ConnectorSummary>,
     registry_version: u64,
     cached_at: Instant,
@@ -1388,6 +1382,7 @@ impl DiscoveryCache {
     #[must_use]
     pub fn new(ttl: Duration) -> Self {
         Self {
+            selected: selected::SelectedConnectorCache::default(),
             cache: RwLock::new(None),
             refresh_lock: futures_util::lock::Mutex::new(()),
             ttl,
@@ -1471,7 +1466,12 @@ impl DiscoveryCache {
         } else {
             Utc::now()
         };
+        let mut by_id = HashMap::with_capacity(connectors.len());
+        for (index, summary) in connectors.iter().enumerate() {
+            by_id.entry(summary.id.clone()).or_insert(index);
+        }
         *write = Some(CachedDiscovery {
+            by_id,
             connectors: connectors.clone(),
             registry_version: refreshed_version,
             cached_at: Instant::now(),
@@ -1490,6 +1490,7 @@ impl DiscoveryCache {
     pub async fn invalidate(&self) {
         let mut write = self.cache.write().await;
         *write = None;
+        self.selected.clear();
     }
 }
 
@@ -2091,6 +2092,7 @@ mod tests {
         connectors: RwLock<Vec<ConnectorSummary>>,
         list_calls: Arc<AtomicUsize>,
         version: AtomicU64,
+        get_calls: AtomicUsize,
     }
 
     impl MutableRegistry {
@@ -2102,6 +2104,7 @@ mod tests {
             Self {
                 connectors: RwLock::new(connectors),
                 list_calls,
+                get_calls: AtomicUsize::new(0),
                 version: AtomicU64::new(version),
             }
         }
@@ -2129,6 +2132,7 @@ mod tests {
         }
 
         async fn get(&self, id: &ConnectorId) -> Option<ConnectorSummary> {
+            self.get_calls.fetch_add(1, Ordering::SeqCst);
             self.find(id).await
         }
 
@@ -2831,7 +2835,7 @@ mod tests {
     }
 
     #[fcp_async_core::runtime::test]
-    async fn introspection_with_cache_ignores_volatile_get_summary_fields() {
+    async fn introspection_reuses_selected_summary_without_listing_other_connectors() {
         let list_calls = Arc::new(AtomicUsize::new(0));
         let get_calls = Arc::new(AtomicUsize::new(0));
         let summary = make_summary(
@@ -2876,8 +2880,74 @@ mod tests {
             .expect("conditional introspection should succeed");
 
         assert_eq!(second.meta.as_ref().map(|meta| meta.status), Some(304));
-        assert_eq!(list_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(get_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(list_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(get_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn selected_connector_does_not_wait_for_an_unrelated_full_refresh() {
+        let summary = make_summary("independent", "test", "v1", vec![], SafetyTier::Safe, ConnectorHealth::healthy());
+        let lists = Arc::new(AtomicUsize::new(0));
+        let gets = Arc::new(AtomicUsize::new(0));
+        let endpoint = DiscoveryEndpoint::new(
+            Arc::new(VolatileGetRegistry::new(summary.clone(), Arc::clone(&lists), Arc::clone(&gets))),
+            Arc::new(AllowPolicy),
+        );
+        let _busy_listing = endpoint.cache.refresh_lock.lock().await;
+        let mut first = Box::pin(endpoint.connector(&summary.id));
+        assert!(matches!(futures_util::poll!(first.as_mut()), std::task::Poll::Ready(Ok(_))));
+        assert!(endpoint.introspect(&summary.id).await.is_ok());
+        assert_eq!(lists.load(Ordering::SeqCst), 0);
+        assert_eq!(gets.load(Ordering::SeqCst), 1);
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn selected_summary_waiters_share_one_read_and_invalidation_forces_a_new_one() {
+        let summary = make_summary("shared-selection", "test", "v1", vec![], SafetyTier::Safe, ConnectorHealth::healthy());
+        let lists = Arc::new(AtomicUsize::new(0));
+        let registry = Arc::new(MutableRegistry::new(vec![summary.clone()], 1, Arc::clone(&lists)));
+        let endpoint = DiscoveryEndpoint::new(Arc::clone(&registry), Arc::new(AllowPolicy));
+        let held = registry.connectors.write().await;
+        let mut first = Box::pin(endpoint.connector(&summary.id));
+        let mut second = Box::pin(endpoint.connector(&summary.id));
+        assert!(futures_util::poll!(first.as_mut()).is_pending());
+        assert!(futures_util::poll!(second.as_mut()).is_pending());
+        assert_eq!(registry.get_calls.load(Ordering::SeqCst), 1);
+        drop(held);
+        first.await.unwrap();
+        second.await.unwrap();
+        assert_eq!(registry.get_calls.load(Ordering::SeqCst), 1);
+        endpoint.invalidate_cache().await;
+        endpoint.connector(&summary.id).await.unwrap();
+        assert_eq!(registry.get_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(lists.load(Ordering::SeqCst), 0);
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn selected_introspection_refuses_catalogs_that_change_between_component_reads() {
+        let summary = make_summary("replaced", "test", "v1", vec![], SafetyTier::Safe, ConnectorHealth::healthy());
+        let registry = Arc::new(MutableRegistry::new(vec![summary.clone()], 1, Arc::new(AtomicUsize::new(0))));
+        let endpoint = DiscoveryEndpoint::new(Arc::clone(&registry), Arc::new(AllowPolicy));
+        endpoint.connector(&summary.id).await.unwrap();
+        let held = registry.connectors.write().await;
+        let mut read = Box::pin(endpoint.introspect(&summary.id));
+        assert!(futures_util::poll!(read.as_mut()).is_pending());
+        registry.version.store(2, Ordering::SeqCst);
+        drop(held);
+        assert!(matches!(read.await, Err(HostError::Unavailable(_))));
+        assert_eq!(endpoint.connector(&summary.id).await.unwrap().registry_version, 2);
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn selected_reads_reuse_a_complete_inventory_including_absent_ids() {
+        let summary = make_summary("listed", "test", "v1", vec![], SafetyTier::Safe, ConnectorHealth::healthy());
+        let registry = Arc::new(MutableRegistry::new(vec![summary.clone()], 1, Arc::new(AtomicUsize::new(0))));
+        let endpoint = DiscoveryEndpoint::new(Arc::clone(&registry), Arc::new(AllowPolicy));
+        endpoint.discover(None).await;
+        assert!(endpoint.connector(&summary.id).await.is_ok());
+        let missing = ConnectorId::new("missing", "test", "v1").unwrap();
+        assert!(matches!(endpoint.connector(&missing).await, Err(HostError::ConnectorNotFound(_))));
+        assert_eq!(registry.get_calls.load(Ordering::SeqCst), 0);
     }
 
     #[fcp_async_core::runtime::test]
