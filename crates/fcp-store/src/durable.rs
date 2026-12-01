@@ -210,9 +210,11 @@ struct DurableObjectState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct ObjectSnapshot {
-    objects: Vec<StoredObject>,
+struct Snapshot<T> {
+    objects: Vec<T>,
 }
+
+type ObjectSnapshot = Snapshot<StoredObject>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum ObjectWalOp {
@@ -269,21 +271,20 @@ struct DurableSymbolState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct PersistentStoredSymbol {
-    meta: SymbolMeta,
-    data: Vec<u8>,
+struct PersistentStoredSymbol<M = SymbolMeta, D = Vec<u8>> {
+    meta: M,
+    data: D,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct SymbolSnapshotEntry {
-    meta: ObjectSymbolMeta,
-    symbols: Vec<PersistentStoredSymbol>,
+struct SymbolSnapshotEntry<M = ObjectSymbolMeta, S = PersistentStoredSymbol> {
+    meta: M,
+    symbols: Vec<S>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct SymbolSnapshot {
-    objects: Vec<SymbolSnapshotEntry>,
-}
+type SymbolSnapshot = Snapshot<SymbolSnapshotEntry>;
+type BorrowedSymbolEntry<'a> =
+    SymbolSnapshotEntry<&'a ObjectSymbolMeta, PersistentStoredSymbol<&'a SymbolMeta, &'a [u8]>>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum SymbolWalOp {
@@ -389,10 +390,12 @@ impl DurableObjectState {
         Ok(state)
     }
 
-    fn to_snapshot(&self) -> ObjectSnapshot {
-        let mut objects: Vec<_> = self.objects.values().cloned().collect();
+    // The checkpoint worker holds the state guard through publication. Only
+    // the sorted index needs new storage, even when bodies fill the quota.
+    fn to_snapshot(&self) -> Snapshot<&StoredObject> {
+        let mut objects: Vec<_> = self.objects.values().collect();
         objects.sort_unstable_by_key(|object| object.object_id);
-        ObjectSnapshot { objects }
+        Snapshot { objects }
     }
 
     fn insert_loaded(&mut self, object: StoredObject) {
@@ -570,7 +573,7 @@ impl DurableSymbolState {
         Ok(state)
     }
 
-    fn to_snapshot(&self) -> SymbolSnapshot {
+    fn to_snapshot(&self) -> Snapshot<BorrowedSymbolEntry<'_>> {
         let mut objects = self
             .objects
             .values()
@@ -579,19 +582,19 @@ impl DurableSymbolState {
                     .symbols
                     .values()
                     .map(|symbol| PersistentStoredSymbol {
-                        meta: symbol.meta.clone(),
-                        data: symbol.data.to_vec(),
+                        meta: &symbol.meta,
+                        data: symbol.data.as_ref(),
                     })
                     .collect();
                 symbols.sort_unstable_by_key(|symbol| symbol.meta.esi);
                 SymbolSnapshotEntry {
-                    meta: object.meta.clone(),
+                    meta: &object.meta,
                     symbols,
                 }
             })
             .collect::<Vec<_>>();
         objects.sort_unstable_by_key(|entry| entry.meta.object_id);
-        SymbolSnapshot { objects }
+        Snapshot { objects }
     }
 
     fn load_entry(
@@ -3403,6 +3406,57 @@ mod tests {
                 assert!(!path.exists());
                 assert!(stored_file_bytes(temp_dir.path()).is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn checkpoint_indexes_borrow_payloads_and_preserve_the_owned_wire_format() {
+        let mut objects = DurableObjectState::default();
+        let mut symbols = DurableSymbolState::default();
+        for seed in [2, 1] {
+            objects.insert_loaded(test_object(seed));
+            let meta = test_symbol_meta(seed);
+            let entries = [2, 0].map(|esi| (esi, test_symbol(seed, esi, 3)));
+            symbols.objects.insert(
+                meta.object_id,
+                DurableObjectSymbols {
+                    meta,
+                    symbols: entries.into_iter().collect(),
+                },
+            );
+        }
+
+        let object_view = objects.to_snapshot();
+        let symbol_view = symbols.to_snapshot();
+        for object in &object_view.objects {
+            assert!(std::ptr::eq(*object, &objects.objects[&object.object_id]));
+        }
+        for entry in &symbol_view.objects {
+            let stored = &symbols.objects[&entry.meta.object_id];
+            assert!(std::ptr::eq(entry.meta, &stored.meta));
+            for symbol in &entry.symbols {
+                let original = &stored.symbols[&symbol.meta.esi];
+                assert!(std::ptr::eq(symbol.data, original.data.as_ref()));
+            }
+        }
+
+        let legacy_objects = ObjectSnapshot {
+            objects: [1, 2].into_iter().map(test_object).collect(),
+        };
+        let legacy_symbols = SymbolSnapshot {
+            objects: [1, 2].into_iter().map(|seed| SymbolSnapshotEntry {
+                meta: test_symbol_meta(seed),
+                symbols: [0, 2].into_iter().map(|esi| {
+                    let symbol = test_symbol(seed, esi, 3);
+                    PersistentStoredSymbol { meta: symbol.meta, data: symbol.data.to_vec() }
+                }).collect(),
+            }).collect(),
+        };
+        for key in [None, Some(TEST_MAC_KEY)] {
+            assert_eq!(snapshot_fixture_bytes(7, &object_view, key.as_ref()),
+                       snapshot_fixture_bytes(7, &legacy_objects, key.as_ref()));
+            assert_eq!(snapshot_fixture_bytes(7, &symbol_view, key.as_ref()),
+                       snapshot_fixture_bytes(7, &legacy_symbols, key.as_ref()));
         }
     }
 
