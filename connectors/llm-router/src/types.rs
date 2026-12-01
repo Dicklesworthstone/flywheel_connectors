@@ -189,7 +189,8 @@ const PROVIDER_DISPATCH_CONTRACTS: &[ProviderDispatchContract] = &[
         operations: &[
             (ProviderApiFamily::Chat, "xai.chat.completions"),
             (ProviderApiFamily::Streaming, "xai.chat.completions_stream"),
-            (ProviderApiFamily::Responses, "xai.responses.create"),
+            // xai.responses.create requires hosted web-search authority and
+            // intent; it is not a generic text/function Responses operation.
         ],
     },
     ProviderDispatchContract {

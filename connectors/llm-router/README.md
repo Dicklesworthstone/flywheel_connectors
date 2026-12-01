@@ -44,7 +44,7 @@ Important runtime truths the contract preserves:
 - Invalid request-level `strategy` values fall back to the configured default strategy.
 - `preferred_provider` and `preferred_model` are honored only by the `fallback` strategy in the current selector.
 - Token estimates use a simple character-count heuristic, roughly `ceil(chars / 4)`.
-- `max_tokens` defaults to `4096` and is used as the estimated output-token count.
+- `max_tokens` defaults to `4096` for generation routes; embeddings reserve zero output tokens.
 - Hard budget enforcement denies a route only when already-spent session cost is greater than or equal to the configured budget before the new route.
 - `budget_limit_usd` is a per-request ceiling applied to candidate estimated cost.
 - `provider_status` starts every configured provider as healthy with `100 ms` latency and is not updated by routing.
@@ -90,7 +90,7 @@ Fixed descriptors reject `base_url` overrides unless the provided URL normalizes
 ## Provider Dispatch Contracts
 
 A successful route returns a non-null `dispatch.connector_id`, a real published
-`dispatch.operation`, and `selected_api_family`. The host must resolve the
+`dispatch.operation`, its prepared `dispatch.input`, and `selected_api_family`. The host must resolve the
 installed connector, verify its operation contract, and authorize a separate
 invocation. Router credentials and capability tokens are never forwarded, and a
 routing decision grants no provider authority.
@@ -101,7 +101,7 @@ routing decision grants no provider authority.
 | `anthropic` | `fcp.anthropic` | Chat, streaming |
 | `google-ai` | `fcp.google-ai` | Chat, streaming, embeddings |
 | `deepseek`, `groq` | Corresponding `fcp.<provider>` connector | Chat, streaming |
-| `xai` | `fcp.xai` | Chat, streaming, Responses |
+| `xai` | `fcp.xai` | Chat, streaming |
 | `openrouter` | `fcp.openrouter` | Chat |
 | `moonshot`, `kimi`, `kimi-coding` | `fcp.moonshot` | Chat, streaming |
 | `qwen`, `together` | Corresponding `fcp.<provider>` connector | Chat, streaming, embeddings |
@@ -126,6 +126,63 @@ verified inference connector contract. `list_providers` exposes
 `dispatch_supported` and the actual `dispatch_operations`; `estimate_cost`
 marks those unsupported routes unavailable. Configuration alone does not establish
 that a matching provider connector is installed, configured, or authorized.
+
+### Prepared Provider Inputs
+
+Pass `dispatch.input` to the selected operation through the host. It includes the
+selected model and converts the router's text-message format to the receiver:
+
+- OpenAI-compatible chat keeps `messages`, `max_tokens`, temperature, and function declarations.
+- Anthropic receives leading system messages as separate system content blocks and keeps conversation text unchanged.
+- Google receives `contents` with text parts, assistant roles mapped to `model`, system instructions, and generation configuration.
+- Responses receives ordered `input`, `max_output_tokens`, and flat function declarations.
+- Embeddings treats each non-empty user message as one document. A single document becomes a string, batches remain separate strings, and Google's single-document operation receives `content.parts`. Embedding routes reserve zero generated-output tokens.
+
+For example, routing a user text to Google produces a handoff shaped like:
+
+```json
+{
+  "connector_id": "fcp.google-ai",
+  "operation": "google-ai.generate_content",
+  "input": {
+    "model": "gemini-2.0-flash",
+    "contents": [{"role": "user", "parts": [{"text": "Hello"}]}],
+    "generation_config": {"maxOutputTokens": 4096}
+  }
+}
+```
+
+Text is never trimmed or concatenated. System messages that occur after conversation
+turns cannot be moved safely into Anthropic or Google system fields, so those
+candidates are excluded. Receiver constraints, such as Anthropic's temperature
+range and Google's single-document embeddings, are checked before selection and
+accounting. Invalid handoffs do not reserve a cost or record a successful route.
+
+The common tool shape is
+`{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{}}}}`;
+`description` is optional. Non-empty tools imply the model's `tool_use`
+capability. Function schemas are preserved, including Google's
+`parametersJsonSchema` representation. The router prepares declarations only;
+it does not execute tools.
+
+The supported common format is intentionally text-only. Native multimodal
+messages, tool-result turns, hosted tools, `tool_choice`, provider extensions,
+and other unsupported fields fail explicitly instead of being silently dropped.
+Invoke the provider connector directly for those formats. Embedding routes reject
+generation limits, temperature, and non-empty tool declarations. xAI's
+`responses.create` operation requires hosted web-search intent and authority,
+so it is excluded from generic Responses routing.
+
+When `api_family` is absent, one API-family capability in
+`required_capabilities` selects that operation family. Multiple distinct family
+hints require an explicit `api_family`; an explicit family remains authoritative
+while additional capabilities still filter model suitability.
+
+The host and provider connector still validate the installed target, authorization,
+configured deployment, model availability, and provider-specific options.
+Prepared inputs do not discover models or prove that a configured model exists.
+The router's integration contract test checks every curated handoff against the
+actual receiving connector's published input schema.
 
 ## Drift Visible In This Checkout
 
@@ -208,7 +265,7 @@ The current LLM Router README slice documents the existing runtime surface:
 
 The current implementation does not include:
 
-- provider inference dispatch, streaming responses, tool-call execution, embeddings, image generation, or chat-completion normalization
+- provider inference execution, streaming response delivery, tool-call execution, embedding execution, or image generation
 - live model listing during configure or self-check
 - durable usage/budget persistence, monthly billing reconciliation, provider dashboard reconciliation, or quota sync
 - OAuth setup for provider accounts, API key provisioning, credential vaulting, or token refresh

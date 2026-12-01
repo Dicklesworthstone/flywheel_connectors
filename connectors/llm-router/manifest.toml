@@ -5,7 +5,7 @@ min_mesh_version = "2.0.0"
 min_protocol = "fcp2-sym/2.0"
 protocol_features = []
 max_datagram_bytes = 65000
-interface_hash = "blake3-256:fcp.interface.v2:1332f64fd15a73c8accd5f1cf97ae37ae9cbfcbf3d136b8637053202c359622a"
+interface_hash = "blake3-256:fcp.interface.v2:e92d9d18fc532f1bf92938aa1dbd2595e2e5991791824f5f4bab9be009d69995"
 
 [connector]
 id = "fcp.llm-router"
@@ -66,15 +66,17 @@ per_ms = 60000
 [provides.operations."llm-router.route".input_schema]
 required = ["messages"]
 type = "object"
+additionalProperties = false
 
 [provides.operations."llm-router.route".input_schema.properties.messages]
-description = "Conversation messages in unified format [{role, content}]"
+description = "Text messages [{role, content}]. Embeddings use each non-empty user message as one document; Google embed_content accepts one document. Native media and tool-result formats require the provider connector."
 minItems = 1
 type = "array"
 
 [provides.operations."llm-router.route".input_schema.properties.messages.items]
 required = ["role", "content"]
 type = "object"
+additionalProperties = false
 
 [provides.operations."llm-router.route".input_schema.properties.messages.items.properties.role]
 type = "string"
@@ -98,7 +100,7 @@ description = "Preferred model name; used as hint unless provider is unavailable
 type = "string"
 
 [provides.operations."llm-router.route".input_schema.properties.api_family]
-description = "Required provider API family. Candidates must support it in both their model capabilities and the shipped connector contract."
+description = "Required provider API family. Inferred from a single API-family required_capabilities entry when omitted; multiple family hints require this field. Candidates must support both the model capability and shipped operation."
 type = "string"
 enum = ["responses", "chat", "streaming", "embeddings", "chat_completions", "chat_streaming"]
 
@@ -116,8 +118,51 @@ minimum = 0
 maximum = 2
 
 [provides.operations."llm-router.route".input_schema.properties.tools]
-description = "Tool/function definitions (provider-normalized)"
+description = "Client-executed function declarations in OpenAI chat shape; converted to the selected provider format. Non-empty tools also require the model tool_use capability."
 type = "array"
+
+[provides.operations."llm-router.route".input_schema.properties.tools.items]
+type = "object"
+required = ["type", "function"]
+additionalProperties = false
+
+[provides.operations."llm-router.route".input_schema.properties.tools.items.properties.type]
+type = "string"
+const = "function"
+
+[provides.operations."llm-router.route".input_schema.properties.tools.items.properties.function]
+type = "object"
+required = ["name", "parameters"]
+additionalProperties = false
+
+[provides.operations."llm-router.route".input_schema.properties.tools.items.properties.function.properties.name]
+type = "string"
+pattern = "^[A-Za-z0-9_-]{1,64}$"
+
+[provides.operations."llm-router.route".input_schema.properties.tools.items.properties.function.properties.description]
+type = "string"
+
+[provides.operations."llm-router.route".input_schema.properties.tools.items.properties.function.properties.parameters]
+type = "object"
+
+[provides.operations."llm-router.route".input_schema.properties.region]
+type = "string"
+minLength = 1
+
+[provides.operations."llm-router.route".input_schema.properties.tenant_id]
+type = "string"
+minLength = 1
+
+[provides.operations."llm-router.route".input_schema.properties.resource]
+type = "string"
+minLength = 1
+
+[provides.operations."llm-router.route".input_schema.properties.fallback_policy]
+type = "string"
+enum = ["configured", "none", "disabled", "no_fallback"]
+
+[provides.operations."llm-router.route".input_schema.properties.allow_openrouter_fallback]
+type = "boolean"
 
 [provides.operations."llm-router.route".input_schema.properties.budget_limit_usd]
 description = "Maximum cost for this request in USD; request is denied if estimated cost exceeds this"
@@ -162,7 +207,7 @@ enum = ["responses", "chat", "streaming", "embeddings"]
 [provides.operations."llm-router.route".output_schema.properties.dispatch]
 description = "Verified connector family and operation for a separate host-authorized invocation. This decision does not grant authority or forward credentials."
 type = "object"
-required = ["connector_id", "operation"]
+required = ["connector_id", "operation", "input"]
 
 [provides.operations."llm-router.route".output_schema.properties.dispatch.properties.connector_id]
 description = "Shipped connector ID or an explicitly configured canonical ID in the same connector family; the host resolves and verifies the installed target."
@@ -171,6 +216,10 @@ type = "string"
 [provides.operations."llm-router.route".output_schema.properties.dispatch.properties.operation]
 description = "Actual operation ID published by the selected provider connector."
 type = "string"
+
+[provides.operations."llm-router.route".output_schema.properties.dispatch.properties.input]
+description = "Prepared provider operation input containing the selected model and the caller's text/function declarations in the receiver format. Contains no authorization token or provider credentials."
+type = "object"
 
 [provides.operations."llm-router.route".output_schema.properties.provider]
 description = "Provider selected for a follow-up dispatch"

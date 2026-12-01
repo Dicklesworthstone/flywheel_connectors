@@ -24,6 +24,10 @@ use crate::types::{
     provider_dispatch_contract,
 };
 
+mod dispatch;
+
+use dispatch::DispatchRequest;
+
 const MANIFEST_TOML: &str = include_str!("../manifest.toml");
 
 /// Router configuration parsed from `configure` params.
@@ -130,11 +134,21 @@ impl LlmRouterConnector {
             "llm-router.route" => Some(json!({
                 "type": "object",
                 "required": ["messages"],
+                "additionalProperties": false,
                 "properties": {
                     "messages": {
                         "type": "array",
                         "minItems": 1,
-                        "description": "Conversation messages [{role, content}]"
+                        "description": "Text messages; embedding routes use each user message as one document",
+                        "items": {
+                            "type": "object",
+                            "required": ["role", "content"],
+                            "additionalProperties": false,
+                            "properties": {
+                                "role": { "type": "string", "enum": ["system", "user", "assistant"] },
+                                "content": { "type": "string" }
+                            }
+                        }
                     },
                     "strategy": {
                         "type": "string",
@@ -147,10 +161,38 @@ impl LlmRouterConnector {
                         "type": "string",
                         "enum": ["responses", "chat", "streaming", "embeddings", "chat_completions", "chat_streaming"]
                     },
-                    "max_tokens": { "type": "integer", "default": 4096 },
-                    "temperature": { "type": "number" },
-                    "tools": { "type": "array" },
-                    "budget_limit_usd": { "type": "number" },
+                    "max_tokens": { "type": "integer", "default": 4096, "minimum": 1, "maximum": 200000 },
+                    "temperature": { "type": "number", "minimum": 0, "maximum": 2 },
+                    "tools": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["type", "function"],
+                            "additionalProperties": false,
+                            "properties": {
+                                "type": { "type": "string", "const": "function" },
+                                "function": {
+                                    "type": "object",
+                                    "required": ["name", "parameters"],
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "name": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+                                        "description": { "type": "string" },
+                                        "parameters": { "type": "object" }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "region": { "type": "string", "minLength": 1 },
+                    "tenant_id": { "type": "string", "minLength": 1 },
+                    "resource": { "type": "string", "minLength": 1 },
+                    "fallback_policy": {
+                        "type": "string",
+                        "enum": ["configured", "none", "disabled", "no_fallback"]
+                    },
+                    "allow_openrouter_fallback": { "type": "boolean" },
+                    "budget_limit_usd": { "type": "number", "minimum": 0 },
                     "required_capabilities": {
                         "type": "array",
                         "items": {
@@ -217,10 +259,11 @@ impl LlmRouterConnector {
                     },
                     "dispatch": {
                         "type": "object",
-                        "required": ["connector_id", "operation"],
+                        "required": ["connector_id", "operation", "input"],
                         "properties": {
                             "connector_id": { "type": "string" },
-                            "operation": { "type": "string" }
+                            "operation": { "type": "string" },
+                            "input": { "type": "object" }
                         }
                     },
                     "provider": { "type": "string" },
@@ -833,22 +876,7 @@ impl LlmRouterConnector {
 
     async fn invoke_route(&mut self, input: serde_json::Value) -> FcpResult<serde_json::Value> {
         let config = self.config_ref()?.clone();
-
-        let messages =
-            input
-                .get("messages")
-                .and_then(|v| v.as_array())
-                .ok_or(FcpError::InvalidRequest {
-                    code: 1003,
-                    message: "Missing or invalid messages array".into(),
-                })?;
-
-        if messages.is_empty() {
-            return Err(FcpError::InvalidRequest {
-                code: 1003,
-                message: "messages array must not be empty".into(),
-            });
-        }
+        let request = DispatchRequest::parse(&input)?;
 
         let strategy = input
             .get("strategy")
@@ -859,23 +887,12 @@ impl LlmRouterConnector {
         let preferred_provider = input.get("preferred_provider").and_then(|v| v.as_str());
         let preferred_model = input.get("preferred_model").and_then(|v| v.as_str());
         let budget_limit = input.get("budget_limit_usd").and_then(|v| v.as_f64());
-        let max_tokens = input
-            .get("max_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(4096);
-
-        let required_caps: Vec<ModelCapability> = input
-            .get("required_capabilities")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str())
-                    .filter_map(ModelCapability::from_str_opt)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let requested_api_family = Self::requested_api_family(&input)?;
-        let mut required_caps = required_caps;
+        let max_tokens = request.max_tokens;
+        let mut required_caps = Self::required_capabilities(&input)?;
+        let requested_api_family = Self::requested_api_family(&input, &required_caps)?;
+        if request.has_tools() && !required_caps.contains(&ModelCapability::ToolUse) {
+            required_caps.push(ModelCapability::ToolUse);
+        }
         if let Some(api_family) = requested_api_family {
             required_caps.push(api_family.capability());
         }
@@ -903,12 +920,7 @@ impl LlmRouterConnector {
             }
         }
 
-        // Estimate input tokens from message content
-        let input_tokens: u64 = messages
-            .iter()
-            .filter_map(|m| m.get("content").and_then(|c| c.as_str()))
-            .map(routing::estimate_tokens)
-            .sum();
+        let input_tokens = request.input_tokens();
 
         // Build candidates and select
         let mut candidates = routing::build_candidates(
@@ -917,7 +929,7 @@ impl LlmRouterConnector {
             input_tokens,
             max_tokens,
         );
-        candidates.retain(|candidate| {
+        candidates.retain_mut(|candidate| {
             let Some(provider) = config
                 .providers
                 .iter()
@@ -925,8 +937,22 @@ impl LlmRouterConnector {
             else {
                 return false;
             };
-            Self::select_api_family(provider, &candidate.model, requested_api_family).is_some()
-                && Self::candidate_matches_route_constraints(
+            let Some(family) =
+                Self::select_api_family(provider, &candidate.model, requested_api_family)
+            else {
+                return false;
+            };
+            if request.validate_for(&provider.name, family).is_err()
+                || DispatchRequest::validate_model(&provider.name, &candidate.model.id).is_err()
+            {
+                return false;
+            }
+            candidate.estimated_cost = routing::estimate_cost(
+                &candidate.model,
+                input_tokens,
+                request.output_tokens(family),
+            );
+            Self::candidate_matches_route_constraints(
                     provider,
                     preferred_provider,
                     fallback_policy,
@@ -938,7 +964,7 @@ impl LlmRouterConnector {
         });
         if candidates.is_empty() {
             return Err(RouterError::NoProviderAvailable {
-                reason: "no configured provider has a supported connector dispatch operation for the requested API family and route constraints".into(),
+                reason: "no configured provider has a supported connector dispatch operation for the requested API family, input shape, and route constraints".into(),
             }.into());
         }
 
@@ -977,6 +1003,8 @@ impl LlmRouterConnector {
             })?;
         let dispatch_connector_id = provider.connector_id.as_deref()
             .unwrap_or(contract.connector_id);
+        let dispatch_input = request.input_for(&provider.name, model_id, selected_api_family)?;
+        let output_tokens = request.output_tokens(selected_api_family);
 
         info!(
             provider = %provider_name,
@@ -998,7 +1026,7 @@ impl LlmRouterConnector {
             .entry(provider_name.clone())
             .or_default();
         usage.input_tokens += input_tokens;
-        usage.output_tokens += max_tokens;
+        usage.output_tokens += output_tokens;
         usage.cost_usd += cost;
         usage.requests += 1;
 
@@ -1012,7 +1040,7 @@ impl LlmRouterConnector {
         Ok(json!({
             "dispatch_required": true,
             "dispatch_instruction": format!(
-                "Invoke {dispatch_operation} on {dispatch_connector_id} with model={model_id} through the host. \
+                "Invoke {dispatch_operation} on {dispatch_connector_id} using dispatch.input through the host. \
                  The host must authorize that separate invocation; this routing decision grants no provider authority."
             ),
             "provider": provider_name,
@@ -1022,6 +1050,7 @@ impl LlmRouterConnector {
             "dispatch": {
                 "connector_id": dispatch_connector_id,
                 "operation": dispatch_operation,
+                "input": dispatch_input,
                 "credential_reference_hash": Self::credential_reference_hash(&provider.auth),
                 "auth_policy": Self::auth_policy_label(&provider.auth),
                 "region": provider.region,
@@ -1031,7 +1060,7 @@ impl LlmRouterConnector {
             },
             "usage": {
                 "input_tokens": input_tokens,
-                "output_tokens": max_tokens
+                "output_tokens": output_tokens
             },
             "cost_usd": cost,
             "routing_decision": routing_decision,
@@ -1046,9 +1075,47 @@ impl LlmRouterConnector {
         }))
     }
 
-    fn requested_api_family(input: &serde_json::Value) -> FcpResult<Option<ProviderApiFamily>> {
+    fn required_capabilities(input: &serde_json::Value) -> FcpResult<Vec<ModelCapability>> {
+        let Some(value) = input.get("required_capabilities") else {
+            return Ok(Vec::new());
+        };
+        let values = value.as_array().ok_or_else(|| FcpError::InvalidRequest {
+            code: 1003,
+            message: "required_capabilities must be an array".into(),
+        })?;
+        values.iter().map(|value| {
+            value.as_str().and_then(ModelCapability::from_str_opt).ok_or_else(|| {
+                FcpError::InvalidRequest {
+                    code: 1003,
+                    message: "required_capabilities contains an unsupported capability".into(),
+                }
+            })
+        }).collect()
+    }
+
+    fn requested_api_family(
+        input: &serde_json::Value,
+        required_capabilities: &[ModelCapability],
+    ) -> FcpResult<Option<ProviderApiFamily>> {
         let Some(value) = input.get("api_family") else {
-            return Ok(None);
+            let mut inferred = None;
+            for family in [
+                ProviderApiFamily::Chat,
+                ProviderApiFamily::Responses,
+                ProviderApiFamily::Streaming,
+                ProviderApiFamily::Embeddings,
+            ] {
+                if required_capabilities.contains(&family.capability()) {
+                    if inferred.is_some() {
+                        return Err(FcpError::InvalidRequest {
+                            code: 1003,
+                            message: "multiple API-family capabilities require an explicit api_family".into(),
+                        });
+                    }
+                    inferred = Some(family);
+                }
+            }
+            return Ok(inferred);
         };
         let value = value.as_str().ok_or_else(|| FcpError::InvalidRequest {
             code: 1003,
@@ -1233,14 +1300,21 @@ impl LlmRouterConnector {
                 .unwrap_or(ProviderStatus::Healthy);
 
             for model in &provider.models {
-                let cost = routing::estimate_cost(model, input_tokens, max_tokens);
+                let family = Self::select_api_family(provider, model, None);
+                let output_tokens = if family == Some(ProviderApiFamily::Embeddings) {
+                    0
+                } else {
+                    max_tokens
+                };
+                let cost = routing::estimate_cost(model, input_tokens, output_tokens);
                 estimates.push(json!({
                     "provider": provider.name,
                     "model": model.id,
                     "estimated_cost_usd": cost,
                     "estimated_input_tokens": input_tokens,
                     "available": status != ProviderStatus::Unavailable
-                        && Self::select_api_family(provider, model, None).is_some(),
+                        && family.is_some()
+                        && DispatchRequest::validate_model(&provider.name, &model.id).is_ok(),
                 }));
             }
         }
