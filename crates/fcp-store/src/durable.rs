@@ -912,8 +912,8 @@ impl DurableObjectStore {
     ///
     /// This never creates directories or files, acquires writer ownership,
     /// truncates a WAL, or checkpoints. An incomplete final WAL record is
-    /// rejected without repair. Concurrent checkpointing can yield an older
-    /// valid prefix or an error; this is not a freshness or fsync barrier.
+    /// rejected without repair. A concurrent checkpoint that shortens the
+    /// captured WAL can require a retry. The view does not follow later writes.
     /// Reopen to observe later commits, and select trusted exact object IDs
     /// when using this view to export state.
     ///
@@ -1848,6 +1848,7 @@ fn load_durable_object_state(
     mut remaining_recovery_bytes: Option<u64>,
     max_live_bytes: u64,
 ) -> Result<(DurableObjectState, u64), ObjectStoreError> {
+    let wal = WalView::capture(wal_path).map_err(object_io_durable)?;
     let (mut state, last_snapshot_seq) = match read_snapshot::<ObjectSnapshot>(
         snapshot_path,
         mac_key,
@@ -1866,7 +1867,7 @@ fn load_durable_object_state(
 
     let mut last_seq = last_snapshot_seq;
     replay_wal_records::<ObjectWalOp, ObjectStoreError>(
-        wal_path,
+        wal,
         last_snapshot_seq,
         mac_key,
         allow_legacy_unauth,
@@ -1901,6 +1902,7 @@ fn load_durable_symbol_state(
     access: DurableAccess,
     mut remaining_recovery_bytes: Option<u64>,
 ) -> Result<(DurableSymbolState, u64), SymbolStoreError> {
+    let wal = WalView::capture(wal_path).map_err(symbol_io_durable)?;
     let (mut state, last_snapshot_seq) = match read_snapshot::<SymbolSnapshot>(
         snapshot_path,
         mac_key,
@@ -1916,7 +1918,7 @@ fn load_durable_symbol_state(
 
     let mut last_seq = last_snapshot_seq;
     replay_wal_records::<SymbolWalOp, SymbolStoreError>(
-        wal_path,
+        wal,
         last_snapshot_seq,
         mac_key,
         allow_legacy_unauth,
@@ -2182,13 +2184,38 @@ fn invalid_wal_record(path: &Path, authenticated: bool, reason: String) -> Durab
     }
 }
 
+/// Pin the inode and the length of the WAL before opening the snapshot.
+/// A checkpoint publishes its snapshot before truncating the WAL. Capturing
+/// them in the opposite order can pair an old snapshot with an empty WAL
+/// and omit writes acknowledged before recovery began.
+struct WalView<'a> {
+    path: &'a Path,
+    file: Option<(File, u64)>,
+}
+
+impl<'a> WalView<'a> {
+    fn capture(path: &'a Path) -> Result<Self, DurableIoError> {
+        let file = match File::open(path) {
+            Ok(file) => {
+                let len = file.metadata()
+                    .map_err(|error| format!("stat wal {}: {error}", path.display()))?
+                    .len();
+                Some((file, len))
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(format!("open wal {}: {error}", path.display()).into()),
+        };
+        Ok(Self { path, file })
+    }
+}
+
 /// Authenticate and apply records in order without retaining the whole WAL.
 /// The callback must only change unpublished recovery state: a later invalid
 /// record makes the entire open fail. Repair happens only after all complete
 /// records have passed both envelope and semantic validation.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn replay_wal_records<T, E>(
-    path: &Path,
+    wal: WalView<'_>,
     min_seq: u64,
     mac_key: Option<&[u8; 32]>,
     allow_legacy_unauth: bool,
@@ -2200,15 +2227,10 @@ fn replay_wal_records<T, E>(
 where
     T: Serialize + DeserializeOwned,
 {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(format!("open wal {}: {error}", path.display()).into()),
+    let path = wal.path;
+    let Some((file, observed_len)) = wal.file else {
+        return Ok(());
     };
-    let observed_len = file
-        .metadata()
-        .map_err(|error| format!("stat wal {}: {error}", path.display()))?
-        .len();
     if let Some(remaining) = remaining_recovery_bytes {
         *remaining = remaining.checked_sub(observed_len).ok_or_else(|| {
             DurableIoError::Other(format!(
@@ -2232,6 +2254,14 @@ where
         let (bytes_read, hit_cap) =
             read_until_bounded(&mut reader, b'\n', &mut raw, max_record_bytes)
                 .map_err(|error| format!("read wal {}: {error}", path.display()))?;
+        // At EOF the limited reader must have delivered the full captured
+        // extent. A shorter file is a checkpoint race, not a torn append.
+        if !hit_cap && raw.last() != Some(&b'\n') && reader.get_ref().limit() != 0 {
+            return Err(format!(
+                "wal {} shortened during recovery; reopen to observe the new checkpoint",
+                path.display()
+            ).into());
+        }
         if bytes_read == 0 {
             break;
         }
@@ -2906,7 +2936,7 @@ mod tests {
             assert_eq!(fs::read(&wal_path).unwrap(), wal_bytes);
             let mut records = Vec::new();
             replay_wal_records::<serde_json::Value, DurableIoError>(
-                &wal_path,
+                WalView::capture(&wal_path).unwrap(),
                 0,
                 mac_key.as_ref(),
                 false,
@@ -2983,7 +3013,7 @@ mod tests {
                 PEAK_RECORDS.with(|peak| peak.set(0));
                 let mut last_seq = 64;
                 replay_wal_records::<TrackedRecord, DurableIoError>(
-                    &path,
+                    WalView::capture(&path).unwrap(),
                     last_seq,
                     mac_key.as_ref(),
                     false,
@@ -3172,6 +3202,37 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn observer_rejects_old_snapshot_paired_with_compacted_wal() {
+        let directory = TempDir::new().unwrap();
+        let mut config = DurableObjectStoreConfig::new(directory.path().to_path_buf());
+        config.checkpoint_after_ops = 0;
+        let writer = DurableObjectStore::open(config.clone()).unwrap();
+        writer.put(test_object(1)).await.unwrap();
+        writer.checkpoint().await.unwrap();
+        writer.put(test_object(2)).await.unwrap();
+
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let reader_config = config.clone();
+        let reader = tokio::task::spawn_blocking(move || {
+            DurableObjectStore::open_read_only_with_verifier(
+                reader_config,
+                Some(Arc::new(PausedFirstVerification {
+                    entered: ParkingMutex::new(Some(entered)),
+                    resume: ParkingMutex::new(resume),
+                })),
+            )
+        });
+        started.await.unwrap();
+        writer.checkpoint().await.unwrap();
+        release.send(()).unwrap();
+        assert!(matches!(reader.await.unwrap(),
+            Err(ObjectStoreError::Io(reason)) if reason.contains("shortened during recovery")));
+        let fresh = DurableObjectStore::open_read_only(config).unwrap();
+        assert!(fresh.exists(&test_object_id(2)).await);
+    }
+
     #[test]
     fn recovery_budget_does_not_follow_a_growing_wal() {
         let directory = TempDir::new().unwrap();
@@ -3181,7 +3242,7 @@ mod tests {
         let mut budget = Some(initial_bytes);
         let mut seen = Vec::new();
         replay_wal_records::<u64, DurableIoError>(
-            &path,
+            WalView::capture(&path).unwrap(),
             0,
             None,
             false,
@@ -6251,7 +6312,7 @@ mod tests {
 
                 let mut replayed = 0;
                 let result = replay_wal_records::<ObjectWalOp, DurableIoError>(
-                    &wal_path,
+                    WalView::capture(&wal_path).unwrap(),
                     0,
                     mac_key.as_ref(),
                     false,
