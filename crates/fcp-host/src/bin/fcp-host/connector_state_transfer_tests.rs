@@ -126,7 +126,8 @@ fn stored(header: &ObjectHeader, value: &impl Serialize) -> StoredObject {
     }
 }
 
-async fn seed_source(objects: &DurableObjectStore) -> (ObjectId, Vec<ObjectId>) {
+fn source_fixture_objects() -> (ObjectId, Vec<ObjectId>, Vec<StoredObject>) {
+    let mut objects = Vec::new();
     let writer = signing_key(0x51);
     let lease_id = ObjectId::from_bytes([0x17; 32]);
     let mut ancestry = Vec::new();
@@ -155,7 +156,7 @@ async fn seed_source(objects: &DurableObjectStore) -> (ObjectId, Vec<ObjectId>) 
         state.sign_with(&writer).expect("signed canonical state");
         let object = stored(&state.header, &state);
         ancestry.push(object.object_id);
-        objects.put(object).await.expect("persist source state");
+        objects.push(object);
     }
     let head = *ancestry.last().expect("source head");
     let root = ConnectorStateRoot {
@@ -173,8 +174,16 @@ async fn seed_source(objects: &DurableObjectStore) -> (ObjectId, Vec<ObjectId>) 
     };
     let root = stored(&root.header, &root);
     let root_id = root.object_id;
-    objects.put(root).await.expect("persist source root last");
-    (root_id, ancestry)
+    objects.push(root);
+    (root_id, ancestry, objects)
+}
+
+async fn seed_source(objects: &DurableObjectStore) -> (ObjectId, Vec<ObjectId>) {
+    let (root, ancestry, source) = source_fixture_objects();
+    for object in source {
+        objects.put(object).await.expect("persist source state and root");
+    }
+    (root, ancestry)
 }
 
 fn directory_bytes(path: &StdPath) -> BTreeMap<String, Vec<u8>> {
@@ -266,6 +275,10 @@ struct LiveTransfer {
 
 impl LiveTransfer {
     async fn start(recipient_writer: [u8; 32]) -> Self {
+        Self::start_with_pending_source(recipient_writer, false).await
+    }
+
+    async fn start_with_pending_source(recipient_writer: [u8; 32], pending: bool) -> Self {
         let directory = tempfile::tempdir().expect("durable transfer fixture");
         let source_dir = directory.path().join("canonical-objects");
         let replica_root = directory.path().join("host-state");
@@ -273,7 +286,13 @@ impl LiveTransfer {
             DurableObjectStore::open(DurableObjectStoreConfig::new(&source_dir))
                 .expect("canonical writer"),
         );
-        let (root, ancestry) = seed_source(&source).await;
+        let (root, ancestry, source_objects) = source_fixture_objects();
+        // A real existing WAL is visible at startup. The pending-source case
+        // leaves the second state and root unpublished until the test writes
+        // them while both hosts are already running.
+        for object in source_objects.into_iter().take(if pending { 1 } else { 3 }) {
+            source.put(object).await.expect("persist initial source");
+        }
         let donor_service = open_service(
             TransferConfig {
                 replica_root: None,
@@ -514,6 +533,41 @@ impl LiveTransfer {
             .expect("donor task")
             .expect("donor shutdown");
     }
+}
+
+#[fcp_async_core::runtime::test(flavor = "multi_thread")]
+async fn donor_exports_state_committed_after_startup_without_restarting_either_host() {
+    let mut fixture = LiveTransfer::start_with_pending_source(writer_pin(), true).await;
+    let before_publication = directory_bytes(&fixture.source_dir);
+    let empty_replica = directory_bytes(&fixture.replica_dir());
+    let response = request_pull(
+        Arc::clone(&fixture.recipient),
+        &fixture.request,
+        Some("Bearer topsecret"),
+        Some("z:owner"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(directory_bytes(&fixture.source_dir), before_publication);
+    assert_eq!(directory_bytes(&fixture.replica_dir()), empty_replica);
+
+    // The failed export must not pin its incomplete startup view or cache a
+    // permanent miss. Publish through the existing writer, not a new donor.
+    let (root, _) = seed_source(&fixture.source).await;
+    assert_eq!(root, fixture.request.request.root_object_id);
+    let after_publication = directory_bytes(&fixture.source_dir);
+    let result = successful_pull(Arc::clone(&fixture.recipient), &fixture.request).await;
+    assert!(result.replica_root_published);
+    assert_eq!(result.object_count, 3);
+    fixture.assert_ancestry().await;
+    assert_eq!(directory_bytes(&fixture.source_dir), after_publication);
+    assert!(
+        DurableObjectStore::open(DurableObjectStoreConfig::new(&fixture.source_dir)).is_err(),
+        "refresh must never acquire a second writer"
+    );
+    fixture.restart_recipient();
+    fixture.assert_ancestry().await;
+    fixture.stop().await;
 }
 
 #[fcp_async_core::runtime::test(flavor = "multi_thread")]
@@ -801,6 +855,87 @@ async fn state_transfer_donor_enforces_combined_disk_and_live_object_budgets() {
         assert_eq!(response["bundle"]["objects"].as_array().unwrap().len(), 3);
     }
     assert_eq!(directory_bytes(path), files);
+}
+
+#[fcp_async_core::runtime::test]
+async fn refreshed_donor_keeps_mac_and_recovery_limits_and_cached_exports_immutable() {
+    use std::io::Write;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("source");
+    let mac = [0x35; 32];
+    let mut config = DurableObjectStoreConfig::new(&path);
+    config.mac_key = Some(mac);
+    config.checkpoint_after_ops = 0;
+    let source = DurableObjectStore::open(config).unwrap();
+    let (root, _) = seed_source(&source).await;
+    source.checkpoint().await.unwrap();
+    let initial_bytes = directory_bytes(&path);
+    let exact_budget = initial_bytes["objects.snapshot.json"].len() as u64
+        + initial_bytes.get("objects.wal.jsonl").map_or(0, |bytes| bytes.len() as u64);
+    let donor = |budget| {
+        let mut store = store_config(Some(path.clone()), false, writer_pin());
+        store.source_mac_key_hex = Some(hex::encode(mac));
+        store.source_max_recovery_bytes = budget;
+        open_service(
+            TransferConfig {
+                replica_root: None,
+                stores: vec![store],
+                grants: vec![grant(ConnectorStateTransferDirection::Export, "recipient", root)],
+            },
+            &private_bind(),
+        )
+        .unwrap()
+    };
+    let bounded = donor(Some(exact_budget));
+    let cached = donor(None);
+    let request = ConnectorStateExportRequest {
+        grant_id: GRANT.to_owned(),
+        scope: transfer_scope(),
+        root_object_id: root,
+        limits: transfer_limits(),
+    };
+    bounded.export_for_peer("recipient", &request, || Ok(())).await.unwrap();
+    let page = json!({
+        "schema_version": "fcp.host.state-transfer-page.v1",
+        "export": request,
+        "offset": 0,
+        "wire_digest": null,
+    })
+    .to_string();
+    let first_page = cached.export_transfer_for_peer("recipient", &page, || Ok(())).await.unwrap();
+
+    // A real append after startup is charged to the original recovery limit,
+    // even though it does not increase the live root's object count.
+    source.set_retention(&root, RetentionClass::Pinned).await.unwrap();
+    let after_append = directory_bytes(&path);
+    assert!(bounded.export_for_peer("recipient", &request, || Ok(())).await.is_err());
+    assert_eq!(directory_bytes(&path), after_append);
+    cached.export_for_peer("recipient", &request, || Ok(())).await.unwrap();
+
+    // Break the authenticated envelope after startup. Uncached exports must
+    // reopen and refuse it without repair; the already verified immutable page
+    // remains usable, subject to the same current grant and transport checks.
+    let mut wal = std::fs::OpenOptions::new()
+        .append(true)
+        .open(path.join("objects.wal.jsonl"))
+        .unwrap();
+    wal.write_all(b"invalid-mac-envelope\n").unwrap();
+    wal.sync_all().unwrap();
+    let damaged = directory_bytes(&path);
+    assert!(cached.export_for_peer("recipient", &request, || Ok(())).await.is_err());
+    assert_eq!(
+        cached.export_transfer_for_peer("recipient", &page, || Ok(())).await.unwrap(),
+        first_page
+    );
+    assert!(cached.export_transfer_for_peer("recipient", &page, || {
+        Err(HostError::PreflightFailed("peer removed".to_owned()))
+    }).await.is_err());
+    assert!(matches!(
+        cached.export_for_peer("ungranted-peer", &request, || Ok(())).await,
+        Err(HostError::PreflightFailed(_))
+    ));
+    assert_eq!(directory_bytes(&path), damaged);
 }
 
 #[test]

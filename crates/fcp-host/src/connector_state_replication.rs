@@ -12,11 +12,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
-use fcp_evidence::StoredObject;
+use fcp_evidence::{ObjectIdKey, StoredObject};
 use fcp_kernel::{ConnectorId, InstanceId, ObjectId, ZoneId};
 use fcp_store::{
     ConnectorStateReplicaBundle, ConnectorStateReplicaLimits, ConnectorStateStoreError,
-    FcpStoreConnectorStateStore,
+    DurableObjectStore, DurableObjectStoreConfig, FcpStoreConnectorStateStore,
 };
 use serde::{Deserialize, Serialize};
 
@@ -313,8 +313,9 @@ impl ConnectorStateInspectionResponse {
 /// Explicitly registered source/replica adapters and immutable transfer grants.
 ///
 /// Construct at host startup, then share one `Arc` for the host's lifetime.
-/// A registration never opens a filesystem path or creates an independent
-/// store. Hosts must retain the same adapter and backing-store ownership.
+/// Shared registrations retain the same adapter and backing-store ownership.
+/// Explicit durable sources reopen a bounded read-only view for each uncached
+/// export so committed state written after host startup can be replicated.
 ///
 /// Shared admission permits at most eight active service operations, two per
 /// peer, and aggregate reservations of 16 MiB each for canonical and wire bytes
@@ -325,11 +326,64 @@ impl ConnectorStateInspectionResponse {
 pub struct ConnectorStateReplicationService {
     stores: HashMap<
         (ConnectorStateTransferDirection, ConnectorStateTransferScope),
-        Arc<FcpStoreConnectorStateStore>,
+        RegisteredTransferStore,
     >,
     grants: HashMap<String, RegisteredTransferGrant>,
     pub(super) runtime: runtime::TransferRuntime,
     pub(super) page_concurrency: crate::connector_state_pages::PageConcurrency,
+}
+
+enum RegisteredTransferStore {
+    Shared(Arc<FcpStoreConnectorStateStore>),
+    DurableSource(Arc<DurableTransferSource>),
+}
+
+impl RegisteredTransferStore {
+    fn shared(&self) -> HostResult<&Arc<FcpStoreConnectorStateStore>> {
+        match self {
+            Self::Shared(store) => Ok(store),
+            Self::DurableSource(_) => {
+                Err(invalid("a read-only transfer source cannot import state"))
+            }
+        }
+    }
+}
+
+// No Debug: the durable configuration and object ID key contain secret material.
+struct DurableTransferSource {
+    config: DurableObjectStoreConfig,
+    max_recovery_bytes: u64,
+    object_id_key: ObjectIdKey,
+    scope: ConnectorStateTransferScope,
+    writers: Vec<[u8; 32]>,
+}
+
+impl DurableTransferSource {
+    fn open(&self) -> HostResult<Arc<FcpStoreConnectorStateStore>> {
+        // This never acquires writer ownership, repairs a WAL, or checkpoints.
+        // One captured snapshot/WAL boundary supplies the complete export.
+        let objects = DurableObjectStore::open_read_only_bounded(
+            self.config.clone(),
+            self.max_recovery_bytes,
+        )
+        .map_err(|_| {
+            HostError::Unavailable(
+                "state-transfer source could not be recovered within its configured limits; check the snapshot, WAL, and source MAC configuration"
+                    .to_owned(),
+            )
+        })?;
+        let mut store = FcpStoreConnectorStateStore::new(
+            Arc::new(objects),
+            self.object_id_key,
+            self.scope.connector_id.clone(),
+            self.scope.zone_id.clone(),
+        )
+        .with_trusted_writer_keys(self.writers.iter().copied());
+        if let Some(instance) = &self.scope.instance_id {
+            store = store.with_instance_id(instance.clone());
+        }
+        Ok(Arc::new(store))
+    }
 }
 
 struct RegisteredTransferGrant {
@@ -413,7 +467,60 @@ impl ConnectorStateReplicationService {
         if self.stores.len() >= MAX_REGISTERED_STATE_STORES {
             return Err(invalid("state-transfer adapter capacity exhausted"));
         }
-        self.stores.insert(key, store);
+        self.stores
+            .insert(key, RegisteredTransferStore::Shared(store));
+        Ok(())
+    }
+
+    /// Register an operator-selected durable donor that observes new writes.
+    ///
+    /// Startup validates the current bounded read-only view, then releases it.
+    /// Each uncached authorized export reopens that same path with the same
+    /// object key, writer pins, MAC policy and recovery limits. Immutable paged
+    /// exports keep their original bytes until the existing cache expires.
+    /// Sources cannot be used for import or discover/authorize a different root.
+    ///
+    /// # Errors
+    /// Rejects duplicate or oversized registrations, relative paths, invalid
+    /// recovery limits, empty/invalid writer pins, and unreadable source state.
+    pub fn register_durable_source(
+        &mut self,
+        scope: ConnectorStateTransferScope,
+        config: DurableObjectStoreConfig,
+        object_id_key: ObjectIdKey,
+        writers: Vec<[u8; 32]>,
+        max_recovery_bytes: u64,
+    ) -> HostResult<()> {
+        validate_scope(&scope)?;
+        if !config.root_dir.is_absolute()
+            || config.max_bytes == 0
+            || !(1..=1024 * 1024 * 1024).contains(&max_recovery_bytes)
+            || writers.is_empty()
+            || writers.len() > 64
+            || writers
+                .iter()
+                .any(|key| fcp_crypto::Ed25519VerifyingKey::from_bytes(key).is_err())
+        {
+            return Err(invalid("invalid durable state-transfer source configuration"));
+        }
+        let key = (ConnectorStateTransferDirection::Export, scope.clone());
+        if self.stores.contains_key(&key) || self.stores.len() >= MAX_REGISTERED_STATE_STORES {
+            return Err(invalid(
+                "state-transfer source is already registered or capacity is exhausted",
+            ));
+        }
+        let source = Arc::new(DurableTransferSource {
+            config,
+            max_recovery_bytes,
+            object_id_key,
+            scope,
+            writers,
+        });
+        // Keep startup's existing validation behavior, without pinning an old
+        // in-memory view for the lifetime of a long-running donor host.
+        drop(source.open()?);
+        self.stores
+            .insert(key, RegisteredTransferStore::DurableSource(source));
         Ok(())
     }
 
@@ -489,6 +596,7 @@ impl ConnectorStateReplicationService {
             &request.peer_node,
             &request.request,
         )?;
+        let store = store.shared()?;
         let permit = self.runtime.admit(&request.peer_node, request.request.limits)?;
         let result = store
             .inspect_replica_checked(
@@ -577,6 +685,34 @@ impl ConnectorStateReplicationService {
             request,
         )?;
         authorize_transport()?;
+        let source_snapshot = match store {
+            RegisteredTransferStore::Shared(store) => (Arc::clone(store), None),
+            RegisteredTransferStore::DurableSource(source) => {
+                let source = Arc::clone(source);
+                let deadline = grant.deadline;
+                let expires_at = grant.grant.expires_at;
+                let opened = self
+                    .runtime
+                    .refresh_source(move || {
+                        if Instant::now() >= deadline || Utc::now() >= expires_at {
+                            return Err(HostError::PreflightFailed(
+                                "connector-state transfer grant expired".to_owned(),
+                            ));
+                        }
+                        source.open()
+                    })
+                    .await;
+                // Expiry or peer removal while reading must win over a storage
+                // error and must prevent any export bytes being disclosed.
+                check_grant_expiry(grant)?;
+                authorize_transport()?;
+                let (store, permit) = opened?;
+                (store, Some(permit))
+            }
+        };
+        // Tuple fields drop in declaration order: release the captured view
+        // before its reader slot, including on cancellation and early errors.
+        let store = &source_snapshot.0;
         let result = store
             .export_replica_checked(
                 request.root_object_id,
@@ -664,6 +800,7 @@ impl ConnectorStateReplicationService {
             &request.peer_node,
             &request.request,
         )?;
+        let store = store.shared()?;
         authorize_transport()?;
         if wire.len() > request.request.limits.max_wire_bytes {
             return Err(invalid(
@@ -749,7 +886,7 @@ impl ConnectorStateReplicationService {
         direction: ConnectorStateTransferDirection,
         peer: &str,
         request: &ConnectorStateExportRequest,
-    ) -> HostResult<(&RegisteredTransferGrant, &Arc<FcpStoreConnectorStateStore>)> {
+    ) -> HostResult<(&RegisteredTransferGrant, &RegisteredTransferStore)> {
         validate_metadata(peer)?;
         request.validate()?;
         let denied =
@@ -1130,7 +1267,8 @@ mod tests {
             .find(|object| object.object_id == fixture.request.request.root_object_id).unwrap();
         run(objects.put(root)).unwrap();
         fixture.recipient.stores.insert(
-            (ConnectorStateTransferDirection::Import, scope()), adapter(objects),
+            (ConnectorStateTransferDirection::Import, scope()),
+            RegisteredTransferStore::Shared(adapter(objects)),
         );
         let error = run(fixture.recipient.inspect_replica(&fixture.request)).unwrap_err();
         assert!(matches!(error, HostError::Unavailable(_)));
@@ -1150,7 +1288,8 @@ mod tests {
             objects, key(), scope().connector_id, scope().zone_id,
         ).with_trusted_writer_keys([other.verifying_key().to_bytes()]);
         fixture.recipient.stores.insert(
-            (ConnectorStateTransferDirection::Import, scope()), Arc::new(untrusted),
+            (ConnectorStateTransferDirection::Import, scope()),
+            RegisteredTransferStore::Shared(Arc::new(untrusted)),
         );
         let error = run(fixture.recipient.inspect_replica(&fixture.request)).unwrap_err();
         assert!(error.to_string().contains("state writer authentication failed"));

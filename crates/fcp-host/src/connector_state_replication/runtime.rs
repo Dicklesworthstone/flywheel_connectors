@@ -13,8 +13,11 @@
 #![allow(clippy::missing_errors_doc)]
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+use fcp_async_core::channel::oneshot;
 
 use super::{ConnectorStateExportRequest, ConnectorStateTransferLimits, validate_metadata};
 use crate::{HostError, HostResult};
@@ -88,9 +91,56 @@ struct State {
 pub struct TransferRuntime {
     state: Mutex<State>,
     cache: Mutex<ExportCache>,
+    source_readers: Arc<AtomicUsize>,
+}
+
+pub(super) struct SourceReaderPermit {
+    readers: Arc<AtomicUsize>,
+}
+
+impl Drop for SourceReaderPermit {
+    fn drop(&mut self) {
+        self.readers.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl TransferRuntime {
+    /// Reopen a fixed read-only source without blocking the async executor.
+    /// The two reader slots are independent of HTTP cancellation: a worker
+    /// owns its slot until it exits, then the export owns it until its captured
+    /// source view is released. There is no waiter queue or background retry.
+    pub(super) async fn refresh_source<T: Send + 'static>(
+        &self,
+        read: impl FnOnce() -> HostResult<T> + Send + 'static,
+    ) -> HostResult<(T, SourceReaderPermit)> {
+        self.source_readers
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                active.checked_add(1).filter(|next| *next <= 2)
+            })
+            .map_err(|_| {
+                HostError::Unavailable("state-transfer source reader capacity exhausted".to_owned())
+            })?;
+        let permit = SourceReaderPermit {
+            readers: Arc::clone(&self.source_readers),
+        };
+        let (sender, receiver) = oneshot::channel();
+        std::thread::Builder::new()
+            .name("fcp-state-source-reader".to_owned())
+            .spawn(move || {
+                let result = read();
+                let _ = sender.send(result.map(|value| (value, permit)));
+            })
+            .map_err(|_| {
+                HostError::Unavailable("state-transfer source reader could not start".to_owned())
+            })?;
+        receiver.await.map_err(|_| {
+            HostError::Unavailable(
+                "state-transfer source reader stopped before completion".to_owned(),
+            )
+        })?
+    }
+
+
     fn lock(&self) -> HostResult<MutexGuard<'_, State>> {
         let state = self.state.lock().map_err(|_| unavailable())?;
         if state.failed {
@@ -381,6 +431,76 @@ mod tests {
         let state = runtime.lock().unwrap();
         assert_eq!(state.usage, Usage::default());
         assert!(state.peers.is_empty());
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn cancelled_source_reader_holds_capacity_until_its_worker_exits() {
+        use futures_util::future::{Either, select};
+        use std::sync::mpsc;
+
+        let runtime = TransferRuntime::default();
+        let (entered, started) = oneshot::channel();
+        let (release, released) = mpsc::channel();
+        let mut pending = Box::pin(runtime.refresh_source(move || {
+            entered.send(()).unwrap();
+            released.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(())
+        }));
+        assert!(matches!(
+            select(started, pending.as_mut()).await,
+            Either::Left((Ok(()), _))
+        ));
+        drop(pending);
+        assert_eq!(runtime.source_readers.load(Ordering::Acquire), 1);
+        let (_, completed_view) = runtime.refresh_source(|| Ok(())).await.unwrap();
+        assert_eq!(runtime.source_readers.load(Ordering::Acquire), 2);
+        let called = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&called);
+        assert!(
+            runtime
+                .refresh_source(move || {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+                .await
+                .is_err()
+        );
+        assert_eq!(called.load(Ordering::SeqCst), 0, "saturation cannot start I/O");
+        release.send(()).unwrap();
+        drop(completed_view);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while runtime.source_readers.load(Ordering::Acquire) != 0 {
+            assert!(Instant::now() < deadline, "reader slot was leaked");
+            fcp_async_core::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (_, permit) = runtime.refresh_source(|| Ok(())).await.unwrap();
+        drop(permit);
+        assert_eq!(runtime.source_readers.load(Ordering::Acquire), 0);
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn source_reader_failure_and_panic_release_capacity() {
+        let runtime = TransferRuntime::default();
+        assert!(
+            runtime
+                .refresh_source(|| Err::<(), _>(HostError::Unavailable("fixture".to_owned())))
+                .await
+                .is_err()
+        );
+        assert_eq!(runtime.source_readers.load(Ordering::Acquire), 0);
+        assert!(
+            runtime
+                .refresh_source(|| -> HostResult<()> { panic!("fixture reader panic") })
+                .await
+                .is_err()
+        );
+        // Sender closure can wake the receiver while the worker is still
+        // unwinding its captured permit. Capacity stays charged until then.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while runtime.source_readers.load(Ordering::Acquire) != 0 {
+            assert!(Instant::now() < deadline, "panicked reader leaked capacity");
+            fcp_async_core::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     #[test]

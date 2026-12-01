@@ -2,7 +2,9 @@
 //!
 //! The configuration is operator-owned and loaded once at startup. Grants name
 //! exact immutable roots; changing the authorized root or writer pins requires
-//! a restart. Replicas remain separate from live connector execution state.
+//! a restart. Each uncached export observes a fresh bounded, read-only source
+//! snapshot, including writes committed since startup. Paged transfers retain
+//! one immutable validated export. Replicas remain separate from live execution.
 //! Pulls use bounded, independently authenticated pages under one total deadline;
 //! the complete export is validated before any replica import is admitted.
 //! The protected pull route also accepts ordered multi-donor recovery plans.
@@ -62,7 +64,7 @@ struct TransferStoreConfig {
     scope: ConnectorStateTransferScope,
     object_id_key_hex: String,
     trusted_writer_keys_hex: Vec<String>,
-    /// Existing canonical objects observed through a read-only snapshot.
+    /// Existing canonical objects reopened read-only for each uncached export.
     source_objects_dir: Option<PathBuf>,
     /// Optional MAC key matching the source's durable envelope format.
     source_mac_key_hex: Option<String>,
@@ -180,6 +182,7 @@ fn open_service(
         }
 
         let mut source = None;
+        let has_durable_source = configured.source_objects_dir.is_some();
         if let Some(path) = &configured.source_objects_dir {
             let recovery_bytes = configured
                 .source_max_recovery_bytes
@@ -201,12 +204,16 @@ fn open_service(
                 .as_deref()
                 .map(parse_key)
                 .transpose()?;
-            // A source may contain several zones. The state adapter verifies
-            // keyed IDs and writer pins for the requested scope during export.
-            // Never acquire another writer or repair a live connector's WAL.
-            let objects = DurableObjectStore::open_read_only_bounded(durable, recovery_bytes)
-                .map_err(|_| unavailable("state-transfer source could not be recovered within its configured limits; check the snapshot, WAL, and source MAC configuration"))?;
-            source = Some(adapter(Arc::new(objects), key, &configured.scope, &writers));
+            // Keep source configuration and pins, not a frozen startup view.
+            // Authorized exports reopen one bounded read-only snapshot; the
+            // paging cache then retains those validated immutable bytes.
+            service.register_durable_source(
+                configured.scope.clone(),
+                durable,
+                key,
+                writers.clone(),
+                recovery_bytes,
+            )?;
         } else if configured.source_mac_key_hex.is_some() {
             return Err(invalid("a source MAC key requires source_objects_dir"));
         } else if configured.source_max_recovery_bytes.is_some() {
@@ -248,7 +255,7 @@ fn open_service(
             )?;
             // A retained replica can be an explicitly granted donor too. Reuse
             // its exact backing Arc, append lock and cache-invalidation bus.
-            if source.is_none() {
+            if !has_durable_source {
                 source = Some(replica);
             }
         }

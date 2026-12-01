@@ -350,22 +350,31 @@ Donor `node-a`, exporting only the selected root to `node-b`:
 `source_objects_dir` is an optional absolute path to existing durable objects.
 The optional `source_mac_key_hex` must match that source's authenticated
 envelopes; omit it or set it to `null` for a source written without a MAC.
-The source is captured as a read-only view at startup, without acquiring a
-second writer or repairing its WAL. The selected root, all required state
-objects, and their referenced payloads must already be present in that captured
-view. Missing objects fail
-the transfer; subsequent source writes do not refresh the view. Restart the
-host to reload source state, grants, expiry, or writer pins.
+Startup validates a read-only view and releases it. Each authorized export
+that is absent from the paging cache opens a fresh bounded view of the same
+source. State committed after host startup is therefore available without
+restarting either host. The selected root, all required state objects, and
+their referenced payloads must be present together in that view; incomplete
+history fails the transfer and is not cached. Reads never acquire a second
+writer, repair the WAL, or change source files. Restart the host to change
+grants, expiry, writer pins, or source configuration.
 
-Donor startup charges the encoded snapshot and WAL together against
-`source_max_recovery_bytes`, including historical records. The default is
-64 MiB. Set a value from 1 byte through 1 GiB for a larger or smaller source.
-During replay the live canonical objects must also fit `max_store_bytes`.
-Both limits apply to the entire captured source directory, including objects
-outside the granted root. If recovery exceeds either limit, startup refuses
-the source. To reduce a long WAL, checkpoint the canonical writer before
-restarting the donor. Only set `source_max_recovery_bytes` on stores that
-specify a source directory.
+A paged transfer uses one fully validated immutable export, retained in the
+existing cache for at most 60 seconds. Later writes cannot splice new bytes
+into its continuation pages. Every page still checks current grant and peer
+authority. At most two source readers or captured source views are active
+per service; excess uncached exports fail promptly. Disk recovery runs outside
+the async executor. Cancellation does not release a reader's slot until its
+worker exits, and a successful export keeps its slot until the view is dropped.
+
+Startup and every fresh read charge the encoded snapshot and WAL together
+against `source_max_recovery_bytes`, including historical records. The default
+is 64 MiB; allowed values range from 1 byte through 1 GiB. Recovered live objects
+must also fit `max_store_bytes`. Both limits apply to the entire source
+directory, including objects outside the granted root. A source that grows past
+either limit refuses fresh exports. Checkpoint its WAL through the owning
+writer, or increase the configured limits and restart the donor. Only set
+`source_max_recovery_bytes` on stores that specify a source directory.
 
 Recipient `node-b`, importing the same root only from `node-a`:
 
