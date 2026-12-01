@@ -5,7 +5,7 @@ min_mesh_version = "2.0.0"
 min_protocol = "fcp2-sym/2.0"
 protocol_features = []
 max_datagram_bytes = 65000
-interface_hash = "blake3-256:fcp.interface.v2:167e4023d6fdee5497b13580b10c8fabd7037bcf4b5fc41f384cdeb29e83a8b1"
+interface_hash = "blake3-256:fcp.interface.v2:25a6aeb8f20704b4bb5d6bbffa1c81f26b662b11b50316e83e66a0dbfd51032f"
 
 [connector]
 id = "fcp.google-calendar"
@@ -64,9 +64,29 @@ type = "string"
 [provides.operations."gcal.create_event".input_schema.properties.location]
 type = "string"
 [provides.operations."gcal.create_event".input_schema.properties.start]
-type = "string"
+type = ["string", "object"]
+description = "RFC 3339 string, or an object containing date for an all-day boundary or dateTime and optional IANA timeZone. The end boundary is exclusive."
+additionalProperties = false
+[provides.operations."gcal.create_event".input_schema.properties.start.properties.date]
+type = ["string", "null"]
+[provides.operations."gcal.create_event".input_schema.properties.start.properties.dateTime]
+type = ["string", "null"]
+[provides.operations."gcal.create_event".input_schema.properties.start.properties.timeZone]
+type = ["string", "null"]
 [provides.operations."gcal.create_event".input_schema.properties.end]
-type = "string"
+type = ["string", "object"]
+description = "RFC 3339 string, or an object containing date for an all-day boundary or dateTime and optional IANA timeZone. The end boundary is exclusive."
+additionalProperties = false
+[provides.operations."gcal.create_event".input_schema.properties.end.properties.date]
+type = ["string", "null"]
+[provides.operations."gcal.create_event".input_schema.properties.end.properties.dateTime]
+type = ["string", "null"]
+[provides.operations."gcal.create_event".input_schema.properties.end.properties.timeZone]
+type = ["string", "null"]
+[provides.operations."gcal.create_event".input_schema.properties.recurrence]
+type = "array"
+description = "RFC 5545 RRULE, EXRULE, RDATE and EXDATE lines. An empty array clears recurrence."
+items = { type = "string" }
 [provides.operations."gcal.create_event".input_schema.properties.attendees]
 type = "array"
 items = { type = "object" }
@@ -156,7 +176,7 @@ idempotency = "best_effort"
 [provides.operations."gcal.update_event".input_schema]
 required = ["calendar_id", "event_id"]
 type = "object"
-anyOf = [{ required = ["summary"] }, { required = ["description"] }, { required = ["location"] }, { required = ["start"] }, { required = ["end"] }, { required = ["attendees"] }]
+anyOf = [{ required = ["summary"] }, { required = ["description"] }, { required = ["location"] }, { required = ["start"] }, { required = ["end"] }, { required = ["attendees"] }, { required = ["recurrence"] }]
 [provides.operations."gcal.update_event".input_schema.properties.calendar_id]
 type = "string"
 [provides.operations."gcal.update_event".input_schema.properties.event_id]
@@ -168,11 +188,31 @@ type = "string"
 [provides.operations."gcal.update_event".input_schema.properties.location]
 type = "string"
 [provides.operations."gcal.update_event".input_schema.properties.start]
-type = "string"
+type = ["string", "object"]
+description = "RFC 3339 string, or an object containing date for an all-day boundary or dateTime and optional IANA timeZone. The end boundary is exclusive."
+additionalProperties = false
+[provides.operations."gcal.update_event".input_schema.properties.start.properties.date]
+type = ["string", "null"]
+[provides.operations."gcal.update_event".input_schema.properties.start.properties.dateTime]
+type = ["string", "null"]
+[provides.operations."gcal.update_event".input_schema.properties.start.properties.timeZone]
+type = ["string", "null"]
 description = "New start time (RFC 3339 with an offset)"
 [provides.operations."gcal.update_event".input_schema.properties.end]
-type = "string"
+type = ["string", "object"]
+description = "RFC 3339 string, or an object containing date for an all-day boundary or dateTime and optional IANA timeZone. The end boundary is exclusive."
+additionalProperties = false
+[provides.operations."gcal.update_event".input_schema.properties.end.properties.date]
+type = ["string", "null"]
+[provides.operations."gcal.update_event".input_schema.properties.end.properties.dateTime]
+type = ["string", "null"]
+[provides.operations."gcal.update_event".input_schema.properties.end.properties.timeZone]
+type = ["string", "null"]
 description = "New end time (RFC 3339 with an offset)"
+[provides.operations."gcal.update_event".input_schema.properties.recurrence]
+type = "array"
+description = "RFC 5545 RRULE, EXRULE, RDATE and EXDATE lines. An empty array clears recurrence."
+items = { type = "string" }
 [provides.operations."gcal.update_event".input_schema.properties.attendees]
 type = "array"
 items = { type = "object" }

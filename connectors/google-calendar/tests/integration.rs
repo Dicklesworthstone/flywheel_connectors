@@ -1419,7 +1419,7 @@ async fn invoke_create_rejects_invalid_event_fields_without_writes() {
         json!({"attendees": [[]]}),
         json!({"attendees": [{"email": 42}]}),
         json!({"start": "tomorrow"}),
-        json!({"end": {"dateTime": "2025-06-01T11:00:00Z"}}),
+        json!({"end": {"dateTime": "2025-06-01T11:00:00Z", "date": "2025-06-01"}}),
     ] {
         let mut input = json!({
             "calendar_id": "primary", "event_id": "abc123", "summary": "Meeting",
@@ -1441,6 +1441,90 @@ async fn invoke_create_rejects_invalid_event_fields_without_writes() {
         assert!(matches!(error, FcpError::InvalidRequest { .. }));
     }
     assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[fcp_async_core::runtime::test]
+async fn invoke_creates_all_day_and_recurring_events_and_converts_time_kinds() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/calendars/primary/events"))
+        .respond_with(|request: &Request| {
+            ResponseTemplate::new(200)
+                .set_body_json(request.body_json::<serde_json::Value>().unwrap())
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/calendars/primary/events/fcp12345"))
+        .respond_with(|request: &Request| {
+            let mut body = request.body_json::<serde_json::Value>().unwrap();
+            body["id"] = json!("fcp12345");
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut connector = GoogleCalendarConnector::new();
+    let key = Ed25519SigningKey::generate();
+    setup_configure(&mut connector, &server.uri()).await;
+    let instance = setup_handshake(
+        &mut connector,
+        &key,
+        &["gcal.create_event", "gcal.update_event"],
+    )
+    .await;
+    for (event_id, fields) in [
+        (
+            "fcp67890",
+            json!({
+                "start":{"date":"2028-02-29"}, "end":{"date":"2028-03-01"}
+            }),
+        ),
+        (
+            "fcp12345",
+            json!({
+                "start":{"dateTime":"2026-03-02T09:00:00","timeZone":"America/New_York"},
+                "end":{"dateTime":"2026-03-02T09:30:00","timeZone":"America/New_York"},
+                "recurrence":["RRULE:FREQ=WEEKLY;COUNT=3"]
+            }),
+        ),
+    ] {
+        let mut input = fields.clone();
+        input["calendar_id"] = json!("primary");
+        input["event_id"] = json!(event_id);
+        input["summary"] = json!("Calendar test");
+        let result = connector.handle_invoke(json!({
+            "type":"invoke", "id":"structured-create", "connector_id":"fcp.google-calendar", "zone_id":"z:work",
+            "operation":"gcal.create_event", "input":input,
+            "capability_token":generate_valid_token(&key,&instance,"gcal.create_event")
+        })).await.unwrap();
+        for field in ["start", "end"] {
+            for (name, value) in fields[field].as_object().unwrap() {
+                assert_eq!(&result["event"][field][name], value);
+            }
+        }
+        if fields.get("recurrence").is_some() {
+            assert_eq!(result["event"]["recurrence"], fields["recurrence"]);
+        }
+    }
+    connector.handle_invoke(json!({
+        "type":"invoke", "id":"convert-time-kind", "connector_id":"fcp.google-calendar", "zone_id":"z:work",
+        "operation":"gcal.update_event",
+        "input":{"calendar_id":"primary","event_id":"fcp12345",
+            "start":{"date":"2026-03-02"},"end":{"date":"2026-03-03"},"recurrence":[]},
+        "capability_token":generate_valid_token(&key,&instance,"gcal.update_event")
+    })).await.unwrap();
+    let requests = server.received_requests().await.unwrap();
+    let patch = requests[2].body_json::<serde_json::Value>().unwrap();
+    assert_eq!(
+        patch,
+        json!({
+            "start":{"date":"2026-03-02","dateTime":null,"timeZone":null},
+            "end":{"date":"2026-03-03","dateTime":null,"timeZone":null},
+            "recurrence":[]
+        })
+    );
 }
 
 #[fcp_async_core::runtime::test]
@@ -1532,7 +1616,7 @@ async fn invoke_update_event_rejects_invalid_fields_without_writes() {
         json!({ "summary": null }),
         json!({ "location": 42 }),
         json!({ "start": "tomorrow" }),
-        json!({ "end": { "dateTime": "2026-10-23T10:00:00Z" } }),
+        json!({ "end": { "dateTime": "2026-10-23T10:00:00Z", "date": "2026-10-23" } }),
         json!({ "attendees": "guest@example.com" }),
         json!({ "attendees": [{ "email": 42 }] }),
         json!({ "attendees": [[]] }),

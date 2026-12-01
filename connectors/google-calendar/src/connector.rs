@@ -794,8 +794,9 @@ impl GoogleCalendarConnector {
                             "summary": { "type": "string", "description": "Event title" },
                             "description": { "type": "string", "description": "Event description" },
                             "location": { "type": "string", "description": "Event location" },
-                            "start": { "type": "string", "description": "Start time (RFC 3339)" },
-                            "end": { "type": "string", "description": "End time (RFC 3339)" },
+                            "start": event_time_schema(),
+                            "end": event_time_schema(),
+                            "recurrence": { "type": "array", "items": { "type": "string" }, "description": "RFC 5545 RRULE, EXRULE, RDATE and EXDATE lines. Timed series require timeZone in start and end." },
                             "attendees": { "type": "array", "items": { "type": "object" }, "description": "List of attendee objects with email" }
                         }
                     }),
@@ -805,7 +806,7 @@ impl GoogleCalendarConnector {
                     SafetyTier::Risky,
                     IdempotencyClass::None,
                     AgentHint {
-                        when_to_use: "Create a new event on a calendar. Requires start and end times in RFC 3339 format. Supply event_id to permit provider-keyed retries and reuse the same ID with identical input when recovering an uncertain result.".into(),
+                        when_to_use: "Create timed, all-day or recurring events. Supply date objects for all-day boundaries, and timeZone in start and end for a recurring timed series. Supply event_id for provider-keyed recovery with identical input.".into(),
                         common_mistakes: vec![
                             "Forgetting to specify time zone in the datetime string".into(),
                             "Reusing an event_id with different event fields causes a conflict; use gcal.update_event for changes".into(),
@@ -829,7 +830,8 @@ impl GoogleCalendarConnector {
                         "anyOf": [
                             { "required": ["summary"] }, { "required": ["description"] },
                             { "required": ["location"] }, { "required": ["start"] },
-                            { "required": ["end"] }, { "required": ["attendees"] }
+                            { "required": ["end"] }, { "required": ["attendees"] },
+                            { "required": ["recurrence"] }
                         ],
                         "properties": {
                             "calendar_id": { "type": "string", "description": "Calendar ID" },
@@ -837,8 +839,9 @@ impl GoogleCalendarConnector {
                             "summary": { "type": "string", "description": "New event title" },
                             "description": { "type": "string", "description": "New event description" },
                             "location": { "type": "string", "description": "New event location" },
-                            "start": { "type": "string", "description": "New start time (RFC 3339)" },
-                            "end": { "type": "string", "description": "New end time (RFC 3339)" },
+                            "start": event_time_schema(),
+                            "end": event_time_schema(),
+                            "recurrence": { "type": "array", "items": { "type": "string" }, "description": "Replace recurrence rules; [] clears recurrence. Omit to preserve existing rules." },
                             "attendees": { "type": "array", "items": { "type": "object" }, "description": "Replace attendee list; [] removes all attendees. Omit to preserve existing attendees." }
                         }
                     }),
@@ -1222,9 +1225,6 @@ impl GoogleCalendarConnector {
     async fn invoke_create_event(&self, input: serde_json::Value) -> FcpResult<serde_json::Value> {
         let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
         let calendar_id = require_str(&input, "calendar_id")?;
-        for field in ["summary", "start", "end"] {
-            require_str(&input, field)?;
-        }
         let event_id = input
             .get("event_id")
             .map(|_| require_str(&input, "event_id"))
@@ -1232,7 +1232,7 @@ impl GoogleCalendarConnector {
         // Apply the same strict field validation as updates before attaching a
         // replay key. Invalid optional fields must not silently alter intent.
         let mut event: Event =
-            serde_json::from_value(event_update_patch(&input)?).map_err(|_| {
+            serde_json::from_value(event_create_fields(&input)?).map_err(|_| {
                 FcpError::InvalidRequest {
                     code: 1003,
                     message: "Invalid event fields".into(),
@@ -1553,10 +1553,7 @@ fn validate_calendar_input(operation: &str, input: &serde_json::Value) -> FcpRes
         }
         "gcal.create_event" => {
             calendar_identifier(input, "calendar_id")?;
-            for field in ["summary", "start", "end"] {
-                require_str(input, field)?;
-            }
-            event_update_patch(input)?;
+            event_create_fields(input)?;
             if input.get("event_id").is_some() {
                 let event_id = calendar_identifier(input, "event_id")?;
                 crate::client::validate_create_event_id(event_id)
@@ -1591,57 +1588,224 @@ fn validate_calendar_input(operation: &str, input: &serde_json::Value) -> FcpRes
     Ok(())
 }
 
-/// Build a sparse provider patch without converting absent fields to null or
-/// empty arrays. In particular, a title-only update must not remove guests.
+/// Build a sparse provider patch. Absent fields remain absent, while the
+/// incompatible date/dateTime member is cleared when a time value is supplied.
 fn event_update_patch(input: &serde_json::Value) -> FcpResult<serde_json::Value> {
     let mut patch = serde_json::Map::new();
-    for field in ["summary", "description", "location", "start", "end"] {
+    for field in ["summary", "description", "location"] {
         if let Some(value) = input.get(field) {
-            let text = value.as_str().ok_or_else(|| FcpError::InvalidRequest {
-                code: 1003,
-                message: format!("Field {field} must be a string"),
-            })?;
-            let value = if matches!(field, "start" | "end") {
-                chrono::DateTime::parse_from_rfc3339(text).map_err(|_| {
-                    FcpError::InvalidRequest {
-                        code: 1003,
-                        message: format!(
-                            "Field {field} must be an RFC 3339 datetime with an offset"
-                        ),
-                    }
-                })?;
-                json!({ "dateTime": text })
-            } else {
-                value.clone()
-            };
-            patch.insert(field.to_string(), value);
+            if !value.is_string() {
+                return Err(event_input_error(format!("Field {field} must be a string")));
+            }
+            patch.insert(field.to_string(), value.clone());
         }
+    }
+    for field in ["start", "end"] {
+        if let Some(value) = input.get(field) {
+            patch.insert(field.into(), event_time(value, field)?);
+        }
+    }
+    validate_event_interval(&patch)?;
+    if let Some(recurrence) = input.get("recurrence") {
+        let lines = recurrence.as_array().ok_or_else(|| {
+            event_input_error("Field recurrence must be an array of RFC 5545 lines")
+        })?;
+        for line in lines {
+            let valid = line.as_str().is_some_and(|line| {
+                !line.chars().any(char::is_control)
+                    && line.split_once(':').is_some_and(|(name, rule)| {
+                        !rule.is_empty()
+                            && matches!(
+                                name.split(';').next(),
+                                Some("RRULE" | "EXRULE" | "RDATE" | "EXDATE")
+                            )
+                    })
+            });
+            if !valid {
+                return Err(event_input_error(
+                    "recurrence accepts single RRULE, EXRULE, RDATE or EXDATE lines",
+                ));
+            }
+        }
+        patch.insert("recurrence".into(), recurrence.clone());
     }
     if let Some(attendees) = input.get("attendees") {
         if !attendees
             .as_array()
             .is_some_and(|entries| entries.iter().all(serde_json::Value::is_object))
         {
-            return Err(FcpError::InvalidRequest {
-                code: 1003,
-                message: "Field attendees must be an array of attendee objects".into(),
-            });
+            return Err(event_input_error(
+                "Field attendees must be an array of attendee objects",
+            ));
         }
         serde_json::from_value::<Vec<Attendee>>(attendees.clone()).map_err(|_| {
-            FcpError::InvalidRequest {
-                code: 1003,
-                message: "Field attendees must be an array of attendee objects".into(),
-            }
+            event_input_error("Field attendees must be an array of attendee objects")
         })?;
         patch.insert("attendees".into(), attendees.clone());
     }
     if patch.is_empty() {
-        return Err(FcpError::InvalidRequest {
-            code: 1003,
-            message: "At least one event field must be supplied for an update".into(),
-        });
+        return Err(event_input_error(
+            "At least one event field must be supplied for an update",
+        ));
     }
     Ok(serde_json::Value::Object(patch))
+}
+
+fn event_create_fields(input: &serde_json::Value) -> FcpResult<serde_json::Value> {
+    require_str(input, "summary")?;
+    for field in ["start", "end"] {
+        if input.get(field).is_none() {
+            return Err(event_input_error(format!(
+                "Missing required field: {field}"
+            )));
+        }
+    }
+    let fields = event_update_patch(input)?;
+    if fields["recurrence"]
+        .as_array()
+        .is_some_and(|rules| !rules.is_empty())
+    {
+        for field in ["start", "end"] {
+            if fields[field]["dateTime"].is_string() && !fields[field]["timeZone"].is_string() {
+                return Err(event_input_error(
+                    "Recurring timed events require timeZone in both start and end",
+                ));
+            }
+        }
+    }
+    Ok(fields)
+}
+
+fn event_input_error(message: impl Into<String>) -> FcpError {
+    FcpError::InvalidRequest {
+        code: 1003,
+        message: message.into(),
+    }
+}
+
+fn event_time(value: &serde_json::Value, field: &str) -> FcpResult<serde_json::Value> {
+    if let Some(text) = value.as_str() {
+        chrono::DateTime::parse_from_rfc3339(text).map_err(|_| {
+            event_input_error(format!(
+                "Field {field} must be an RFC 3339 datetime with an offset"
+            ))
+        })?;
+        return Ok(json!({ "dateTime": text, "date": null }));
+    }
+    let object = value.as_object().ok_or_else(|| {
+        event_input_error(format!(
+            "Field {field} must be a datetime string or a date/time object"
+        ))
+    })?;
+    if object
+        .keys()
+        .any(|key| !matches!(key.as_str(), "date" | "dateTime" | "timeZone"))
+    {
+        return Err(event_input_error(format!(
+            "Unknown field in {field} date/time object"
+        )));
+    }
+    let zone = match object.get("timeZone") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(zone))
+            if !zone.is_empty() && !zone.chars().any(|c| c.is_whitespace() || c.is_control()) =>
+        {
+            Some(zone.as_str())
+        }
+        Some(_) => {
+            return Err(event_input_error(format!(
+                "Field {field}.timeZone must be an IANA timezone name"
+            )));
+        }
+    };
+    let date = object.get("date").filter(|value| !value.is_null());
+    let time = object.get("dateTime").filter(|value| !value.is_null());
+    match (date, time) {
+        (Some(date), None) => {
+            let date = date.as_str().ok_or_else(|| {
+                event_input_error(format!("Field {field}.date must be a date string"))
+            })?;
+            if date.len() != 10 || chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_err() {
+                return Err(event_input_error(format!(
+                    "Field {field}.date must be a valid YYYY-MM-DD date"
+                )));
+            }
+            Ok(json!({ "date": date, "dateTime": null, "timeZone": zone }))
+        }
+        (None, Some(time)) => {
+            let time = time.as_str().ok_or_else(|| {
+                event_input_error(format!("Field {field}.dateTime must be a datetime string"))
+            })?;
+            if chrono::DateTime::parse_from_rfc3339(time).is_err()
+                && (zone.is_none() || local_event_time(time).is_err())
+            {
+                return Err(event_input_error(format!(
+                    "Field {field}.dateTime requires an RFC 3339 offset or a timeZone"
+                )));
+            }
+            let mut result = json!({ "dateTime": time, "date": null });
+            if let Some(zone) = zone {
+                result["timeZone"] = json!(zone);
+            }
+            Ok(result)
+        }
+        _ => Err(event_input_error(format!(
+            "Field {field} requires exactly one of date or dateTime"
+        ))),
+    }
+}
+
+fn local_event_time(value: &str) -> Result<chrono::NaiveDateTime, chrono::ParseError> {
+    chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f")
+}
+
+fn validate_event_interval(patch: &serde_json::Map<String, serde_json::Value>) -> FcpResult<()> {
+    let (Some(start), Some(end)) = (patch.get("start"), patch.get("end")) else {
+        return Ok(());
+    };
+    let valid_order = match (start["date"].as_str(), end["date"].as_str()) {
+        (Some(start), Some(end)) => end > start,
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(event_input_error(
+                "start and end must both use dates or both use datetimes",
+            ));
+        }
+        (None, None) => {
+            let start_text = start["dateTime"].as_str().expect("validated event start");
+            let end_text = end["dateTime"].as_str().expect("validated event end");
+            match (
+                chrono::DateTime::parse_from_rfc3339(start_text),
+                chrono::DateTime::parse_from_rfc3339(end_text),
+            ) {
+                (Ok(start), Ok(end)) => end > start,
+                // Same-zone local values can be compared directly. Google
+                // resolves offsets and DST for other mixed representations.
+                (Err(_), Err(_)) if start["timeZone"] == end["timeZone"] => {
+                    local_event_time(end_text).ok() > local_event_time(start_text).ok()
+                }
+                _ => true,
+            }
+        }
+    };
+    if !valid_order {
+        return Err(event_input_error(
+            "Event end must be later than start; all-day end dates are exclusive",
+        ));
+    }
+    Ok(())
+}
+
+fn event_time_schema() -> serde_json::Value {
+    json!({
+        "type": ["string", "object"],
+        "description": "RFC 3339 string, or an object containing date for an all-day boundary or dateTime and optional IANA timeZone. The end boundary is exclusive.",
+        "additionalProperties": false,
+        "properties": {
+            "date": { "type": ["string", "null"] },
+            "dateTime": { "type": ["string", "null"] },
+            "timeZone": { "type": ["string", "null"] }
+        }
+    })
 }
 
 fn require_str<'a>(input: &'a serde_json::Value, field: &str) -> FcpResult<&'a str> {
@@ -1707,10 +1871,70 @@ mod tests {
         assert_eq!(
             patch,
             json!({
-                "start": { "dateTime": "2026-10-23T10:00:00-04:00" },
+                "start": { "dateTime": "2026-10-23T10:00:00-04:00", "date": null },
                 "location": "Room 2"
             })
         );
+    }
+
+    #[test]
+    fn all_day_and_recurring_fields_survive_creation_and_sparse_updates() {
+        let all_day = event_create_fields(&json!({
+            "summary": "Leap day",
+            "start": {"date": "2028-02-29", "dateTime": null, "timeZone": null},
+            "end": {"date": "2028-03-01"},
+            "recurrence": ["RRULE:FREQ=YEARLY;COUNT=3"]
+        }))
+        .unwrap();
+        assert_eq!(all_day["start"]["date"], "2028-02-29");
+        assert!(all_day["start"]["dateTime"].is_null());
+        let timed = event_create_fields(&json!({
+            "summary": "Weekly standup",
+            "start": {"dateTime": "2026-03-02T09:00:00", "timeZone": "America/New_York"},
+            "end": {"dateTime": "2026-03-02T09:30:00", "timeZone": "America/New_York"},
+            "recurrence": ["RRULE:FREQ=WEEKLY;COUNT=3", "EXDATE;TZID=America/New_York:20260309T090000"]
+        })).unwrap();
+        assert_eq!(timed["start"]["timeZone"], "America/New_York");
+        assert_eq!(timed["recurrence"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            event_update_patch(&json!({"recurrence": []})).unwrap(),
+            json!({"recurrence": []})
+        );
+        assert_eq!(
+            event_update_patch(&json!({"summary": "Renamed"})).unwrap(),
+            json!({"summary": "Renamed"})
+        );
+        let instant = event_update_patch(&json!({
+            "start":"2026-03-08T01:30:00-05:00", "end":"2026-03-08T03:00:00-04:00"
+        }))
+        .unwrap();
+        assert_eq!(instant["end"]["dateTime"], "2026-03-08T03:00:00-04:00");
+        assert!(instant["end"]["date"].is_null());
+    }
+
+    #[test]
+    fn invalid_dates_intervals_and_recurrence_are_rejected() {
+        for input in [
+            json!({"start":{"date":"2026-02-29"}}),
+            json!({"start":{"date":"2026-2-09"}}),
+            json!({"start":{"date":"2026-02-09","dateTime":"2026-02-09T09:00:00Z"}}),
+            json!({"start":{"dateTime":"2026-02-09T09:00:00"}}),
+            json!({"start":{"dateTime":"2026-02-09T09:00:00","timeZone":""}}),
+            json!({"start":{"date":"2026-02-09","timezone":"UTC"}}),
+            json!({"start":{"date":"2026-02-09"},"end":{"date":"2026-02-09"}}),
+            json!({"start":{"date":"2026-02-09"},"end":"2026-02-10T09:00:00Z"}),
+            json!({"start":"2026-02-09T09:00:00Z","end":"2026-02-09T08:00:00Z"}),
+            json!({"recurrence":null}),
+            json!({"recurrence":[{}]}),
+            json!({"recurrence":["DTSTART:20260209T090000Z"]}),
+            json!({"recurrence":["RRULE:FREQ=DAILY\nDTEND:20260209T100000Z"]}),
+        ] {
+            assert!(event_update_patch(&input).is_err(), "{input}");
+        }
+        assert!(event_create_fields(&json!({
+            "summary":"Repeated", "start":"2026-03-02T09:00:00-05:00", "end":"2026-03-02T10:00:00-05:00",
+            "recurrence":["RRULE:FREQ=WEEKLY"]
+        })).is_err());
     }
 
     #[test]

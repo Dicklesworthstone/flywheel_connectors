@@ -147,6 +147,18 @@ The current Google Calendar README slice documents the existing runtime surface:
 | `gcal.list_event_instances` | `GET /calendars/{calendar_id}/events/{event_id}/instances` | `gcal.read` | `Safe` | `Low` | `Strict` | Lists concrete instances of a recurring event. |
 | `gcal.sync_events` | `GET /calendars/{calendar_id}/events?syncToken={token}` | `gcal.read` | `Safe` | `Low` | `Strict` | Reads incremental event changes using a provider sync token. |
 
+## All-Day And Recurring Events
+
+Event creation and updates accept the existing RFC 3339 strings and Google event-time objects. For an all-day event, pass `"start": {"date": "2028-02-29"}` and `"end": {"date": "2028-03-01"}`. The end date is exclusive. Supply both boundaries when changing between an all-day event and a timed event.
+
+Timed objects accept `dateTime` and an optional IANA `timeZone`. For example, a weekly 9 a.m. event can use `{"dateTime": "2026-03-02T09:00:00", "timeZone": "America/New_York"}` for its start. The named timezone lets Google expand the series across daylight-saving transitions. Creating a recurring timed event requires a timezone on both boundaries. A standalone datetime string requires an explicit offset.
+
+Pass a `recurrence` array containing RFC 5545 `RRULE`, `EXRULE`, `RDATE` or `EXDATE` lines, such as `["RRULE:FREQ=WEEKLY;COUNT=3"]`. Google validates the recurrence rule and timezone and expands the series. Updates can replace those rules or clear them with `[]`. Omitted fields preserve existing values. Converting a time boundary explicitly clears its incompatible date or datetime field to respect Google's recursive PATCH semantics.
+
+The connector validates real dates, input types, matching date/datetime pairs, and ordering when both endpoints can be compared directly. Google validates intervals involving different local timezone representations and the existing endpoint of a one-sided update.
+
+The provider contracts are documented in [Events](https://developers.google.com/workspace/calendar/api/v3/reference/events) and [Calendar patch semantics](https://developers.google.com/workspace/calendar/api/guides/performance#patch).
+
 ## Calendar List Pagination
 
 `gcal.list_calendars` returns one page in `calendars` and an opaque `next_page_token`. Pass that token as `page_token`, retaining the same `max_results`, until `next_page_token` is null. `max_results` accepts integers from 1 through 250; omitting it uses Google's default of 100. Both `invoke` and `simulate` reject invalid sizes and empty or incorrectly typed page tokens before provider execution. Each call reads a single page, so callers control the overall work budget.
@@ -161,7 +173,6 @@ The current implementation does not include:
 - event import, move, arbitrary resource patching, attachments, conference-data creation, Meet creation, reminders, extended properties, or event type controls
 - OAuth consent setup, Calendar API enablement, service-account/domain-wide delegation provisioning, or Google Workspace tenant onboarding
 - durable event caches, sync-token storage, event warehouse export, alerting, deduped watch replay, or long-running pagination jobs
-- recurring-rule authoring beyond passing event fields currently represented in the local `Event` type
 - connector-local credential vaulting
 
 These are excluded on purpose:
