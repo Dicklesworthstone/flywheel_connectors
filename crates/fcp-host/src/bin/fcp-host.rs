@@ -166,6 +166,8 @@ use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tower::ServiceExt;
 
+#[path = "fcp-host/admitted_rate_limits.rs"]
+mod admitted_rate_limits;
 #[path = "fcp-host/connector_state_transfer.rs"]
 mod connector_state_transfer;
 #[path = "fcp-host/deployment_evidence.rs"]
@@ -3311,6 +3313,8 @@ struct ManifestOperationConstraintCatalog {
     state_model: Option<ConnectorStateKind>,
     manifest_digest: Option<[u8; 32]>,
     manifest_bytes: u64,
+    /// Named and inline quotas admitted with this inventory generation.
+    rate_limits: Option<Arc<RateLimitDeclarations>>,
     // Keep the operation contract from the admitted inventory generation.
     // A runtime catalog is an observation, never authority to weaken it.
     // Snapshots share schemas instead of cloning every operation per invoke.
@@ -3396,6 +3400,7 @@ impl ManifestOperationConstraintCatalog {
             state_model: Some(state_model),
             manifest_digest: None,
             manifest_bytes: 0,
+            rate_limits: admitted_rate_limits::from_manifest(manifest)?,
             operation_authorities: Arc::new(operation_authorities),
             operation_contracts: Some(Arc::new(
                 fcp_manifest::OperationContractSet::from_manifest(manifest).map_err(|_| {
@@ -3589,9 +3594,10 @@ fn validate_registry_config_settings(config: &ConnectorConfig) -> HostResult<()>
 /// version-checked manifest. No runtime is launched by either validation phase.
 fn validate_registry_config_with_manifest(
     config: &ConnectorConfig,
-    manifest_constraints: ManifestOperationConstraintCatalog,
+    mut manifest_constraints: ManifestOperationConstraintCatalog,
     launch: bool,
 ) -> HostResult<ValidatedConnectorConfig> {
+    admitted_rate_limits::apply_config(&mut manifest_constraints, config)?;
     let state_policy = ConnectorStatePolicy::resolve(config, &manifest_constraints)?;
     validate_production_prewarm_policy(config, state_policy)?;
     validate_runtime_network_claim(
@@ -5088,6 +5094,7 @@ impl SubprocessRegistry {
         &self,
         request: &InvokeRequest,
         introspection: &IntrospectionResponse,
+        declarations: Option<&RateLimitDeclarations>,
         principal: &str,
         mode: RateLimitMode,
     ) -> HostResult<()> {
@@ -5098,7 +5105,7 @@ impl SubprocessRegistry {
             .find(|operation| operation.id == request.operation);
         let mut enforced_declared_pool = false;
 
-        if let Some(declarations) = introspection.rate_limits.as_ref()
+        if let Some(declarations) = declarations
             && let Some(pool_ids) = declarations.tool_pool_map.get(request.operation.as_str())
         {
             for pool_id in pool_ids {
@@ -5139,6 +5146,17 @@ impl SubprocessRegistry {
         if matches!(pool.enforcement, RateLimitEnforcement::Advisory) {
             return Ok(());
         }
+        if pool.config.unit != RateLimitUnit::Requests {
+            // Invoke admission has no trusted provider-byte or token measurement.
+            if pool.enforcement == RateLimitEnforcement::Hard {
+                return Err(HostError::PreflightFailed(format!(
+                    "host cannot measure {:?} required by hard rate limit pool `{}`",
+                    pool.config.unit, pool.id
+                )));
+            }
+            tracing::warn!(pool_id = %pool.id, unit = ?pool.config.unit, "soft quota has no host meter");
+            return Ok(());
+        }
         pool.validate().map_err(|error| {
             HostError::PreflightFailed(format!(
                 "invalid rate limit pool `{}` for connector `{}`: {error}",
@@ -5163,30 +5181,11 @@ impl SubprocessRegistry {
                 request.operation.as_str()
             ))
         })?;
-        let scope = match rate_limit.parsed_scope() {
-            fcp_core::OperationRateLimitScope::PerConnector
-            | fcp_core::OperationRateLimitScope::PerZone => RateLimitScope::Instance,
-            fcp_core::OperationRateLimitScope::PerPrincipal => RateLimitScope::Credential,
-        };
-        let pool = RateLimitPool {
-            id: rate_limit
-                .pool_name
-                .clone()
-                .unwrap_or_else(|| format!("operation:{}", request.operation.as_str())),
-            description: format!(
-                "Inline rate limit for connector `{}` operation `{}`",
-                request.connector_id,
-                request.operation.as_str()
-            ),
-            config: fcp_kernel::RateLimitConfig {
-                requests: rate_limit.max,
-                window: Duration::from_millis(rate_limit.per_ms),
-                burst: rate_limit.burst,
-                unit: RateLimitUnit::Requests,
-            },
-            enforcement: RateLimitEnforcement::Hard,
-            scope,
-        };
+        let pool = admitted_rate_limits::inline_pool(
+            request.connector_id.as_str(),
+            request.operation.as_str(),
+            rate_limit,
+        );
         self.enforce_rate_limit_pool(request, principal, &pool, mode)
             .await
     }
@@ -5391,7 +5390,7 @@ impl ConnectorRegistry for SubprocessRegistry {
     async fn get_rate_limits(&self, id: &ConnectorId) -> Option<RateLimitDeclarations> {
         let state = self.state.read().await;
         let entry = state.connectors.get(id)?;
-        configured_subprocess_rate_limits(&entry.config)
+        entry.manifest_constraints.rate_limits.as_deref().cloned()
     }
 
     async fn self_check(&self, id: &ConnectorId) -> Option<SelfCheckReport> {
@@ -5542,7 +5541,16 @@ impl ConfiguredRateLimitPool {
 }
 
 fn parse_configured_rate_limits(value: &Value) -> HostResult<RateLimitDeclarations> {
-    if let Ok(declarations) = serde_json::from_value::<RateLimitDeclarations>(value.clone()) {
+    if value.get("limits").is_some() || value.get("tool_pool_map").is_some() {
+        if value.as_object().is_some_and(|fields| {
+            fields.keys().any(|key| key != "limits" && key != "tool_pool_map")
+        }) {
+            return Err(HostError::InvalidFilter(
+                "unknown field in configured canonical rate_limits declaration".into(),
+            ));
+        }
+        let declarations: RateLimitDeclarations = serde_json::from_value(value.clone())
+            .map_err(|error| HostError::InvalidFilter(error.to_string()))?;
         declarations.validate().map_err(|error| {
             HostError::InvalidFilter(format!(
                 "invalid configured canonical rate_limits declaration: {error}"
@@ -5556,27 +5564,6 @@ fn parse_configured_rate_limits(value: &Value) -> HostResult<RateLimitDeclaratio
             HostError::InvalidFilter(format!("invalid configured rate_limits section: {error}"))
         })?;
     section.into_declarations()
-}
-
-fn configured_subprocess_rate_limits(config: &ConnectorConfig) -> Option<RateLimitDeclarations> {
-    let payload = config.config.as_ref()?;
-    let value = payload
-        .pointer("/rate_limits")
-        .or_else(|| payload.pointer("/rateLimits"))
-        .or_else(|| payload.pointer("/budget/rate_limits"))?;
-    match parse_configured_rate_limits(value) {
-        Ok(declarations) if declarations.is_empty() => None,
-        Ok(declarations) => Some(declarations),
-        Err(error) => {
-            tracing::warn!(
-                event = "connector_rate_limits_invalid",
-                connector_id = %config.id,
-                error = %error,
-                "ignoring invalid connector rate-limit declarations"
-            );
-            None
-        }
-    }
 }
 
 fn configured_connector_state_root(config: &ConnectorConfig) -> Option<PathBuf> {
@@ -9910,7 +9897,15 @@ async fn verify_live_request_for_target(
     }
     state
         .registry
-        .enforce_invoke_rate_limits(request, &introspection, principal, rate_limit_mode)
+        .enforce_invoke_rate_limits(
+            request,
+            &introspection,
+            allow_snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.manifest_constraints.rate_limits.as_deref()),
+            principal,
+            rate_limit_mode,
+        )
         .await?;
 
     // Membership may have changed while persisted policy or quota was awaited.
@@ -22476,6 +22471,118 @@ output_schema = {{ type = "object" }}
         }
     }
 
+    fn manifest_echo_rate_limits(unit: &str) -> String {
+        let mut manifest = ConnectorManifest::parse_str(&manifest_authority_fixture("safe", "none"))
+            .expect("manifest fixture");
+        manifest.rate_limits = Some(
+            toml::from_str(&format!(
+                r#"
+[[pools]]
+id = "shared"
+requests = 1
+window_ms = 3600000
+unit = {unit:?}
+
+[operation_pools]
+"test.echo" = ["shared"]
+"#
+            ))
+            .expect("pool declaration"),
+        );
+        manifest.manifest.interface_hash = manifest.compute_interface_hash().expect("hash");
+        toml::to_string(&manifest).expect("manifest TOML")
+    }
+
+    #[fcp_async_core::runtime::test(flavor = "multi_thread")]
+    async fn manifest_only_quota_reaches_discovery_and_blocks_another_dispatch() {
+        let directory = tempfile::tempdir().expect("manifest directory");
+        let path = directory.path().join("manifest.toml");
+        std::fs::write(&path, manifest_echo_rate_limits("requests")).unwrap();
+        let signing_key = fcp_crypto::ed25519::Ed25519SigningKey::generate();
+        let catalog = dispatcher_introspection("test.echo", "cap.test.echo", SafetyTier::Safe);
+        let (state, invokes, _) = manifest_authority_dispatcher(&path, vec![catalog], &signing_key).await;
+        let connector = ConnectorId::from_static(MANIFEST_AUTHORITY_TEST_CONNECTOR);
+        let descriptor = state.discovery.introspect(&connector).await.unwrap();
+        let echo = descriptor.tools.iter().find(|tool| tool.name == "test.echo").unwrap();
+        assert_eq!(echo.rate_limits, ["shared"]);
+        let first = warm_pool_test_invoke_request(MANIFEST_AUTHORITY_TEST_CONNECTOR, &signing_key, "first");
+        let second = warm_pool_test_invoke_request(MANIFEST_AUTHORITY_TEST_CONNECTOR, &signing_key, "second");
+        let Json(result) = invoke_handler(State(Arc::clone(&state)), HeaderMap::new(), Json(first))
+            .await
+            .expect("first request has quota");
+        assert_eq!(result.status, InvokeStatus::Ok);
+        let (_, reason) = invoke_handler(State(state), HeaderMap::new(), Json(second))
+            .await
+            .expect_err("shared manifest budget exhausted");
+        assert!(reason.contains("rate limit pool `shared` exceeded"), "{reason}");
+        assert_eq!(invokes.load(Ordering::SeqCst), 1);
+    }
+
+    #[fcp_async_core::runtime::test(flavor = "multi_thread")]
+    async fn hard_provider_token_quota_requires_a_meter_before_dispatch() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("manifest.toml");
+        std::fs::write(&path, manifest_echo_rate_limits("tokens")).unwrap();
+        let signing_key = fcp_crypto::ed25519::Ed25519SigningKey::generate();
+        let catalog = dispatcher_introspection("test.echo", "cap.test.echo", SafetyTier::Safe);
+        let (state, invokes, _) = manifest_authority_dispatcher(&path, vec![catalog], &signing_key).await;
+        let request = warm_pool_test_invoke_request(MANIFEST_AUTHORITY_TEST_CONNECTOR, &signing_key, "token budget");
+        let (_, reason) = invoke_handler(State(state), HeaderMap::new(), Json(request))
+            .await
+            .expect_err("one request is not one provider token");
+        assert!(reason.contains("hard rate limit pool `shared`"), "{reason}");
+        assert_eq!(invokes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn manifest_inline_limits_share_named_pools_and_preserve_independent_caps() {
+        let mut manifest = ConnectorManifest::parse_str(&manifest_echo_rate_limits("requests")).unwrap();
+        for (name, expected) in [
+            (Some("shared"), vec!["shared"]),
+            (None, vec!["shared", "operation:test.echo"]),
+        ] {
+            let mut inline = json!({"max": 1, "per_ms": 3_600_000});
+            if let Some(name) = name {
+                inline["pool_name"] = json!(name);
+            }
+            manifest.provides.operations.get_mut("test.echo").unwrap().rate_limit =
+                Some(serde_json::from_value(inline).unwrap());
+            let limits = admitted_rate_limits::from_manifest(&manifest).unwrap().unwrap();
+            assert_eq!(limits.tool_pool_map["test.echo"], expected);
+        }
+    }
+
+    #[test]
+    fn managed_limits_extend_manifest_quota_and_refuse_conflicting_definitions() {
+        let raw = manifest_echo_rate_limits("requests");
+        let manifest = ConnectorManifest::parse_str(&raw).unwrap();
+        let mut config = dispatcher_test_config(MANIFEST_AUTHORITY_TEST_CONNECTOR);
+        for alias in ["rate_limits", "rateLimits", "budget"] {
+            let mut catalog = ManifestOperationConstraintCatalog::from_manifest(&manifest, "fixture").unwrap();
+            let section = json!({
+                "pools": [{"id": "local", "requests": 3, "window_ms": 60_000}],
+                "operation_pools": {"test.echo": ["local"]},
+            });
+            config.config = Some(if alias == "budget" {
+                json!({"budget": {"rate_limits": section}})
+            } else {
+                json!({(alias): section})
+            });
+            admitted_rate_limits::apply_config(&mut catalog, &config).unwrap();
+            assert_eq!(catalog.rate_limits.as_ref().unwrap().tool_pool_map["test.echo"], ["shared", "local"]);
+        }
+        let mut catalog = ManifestOperationConstraintCatalog::from_manifest(&manifest, "fixture").unwrap();
+        config.config = Some(json!({
+            "rate_limits": {
+                "pools": [{"id": "shared", "requests": 10, "window_ms": 3_600_000}],
+                "operation_pools": {"test.echo": ["shared"]}
+            }
+        }));
+        assert!(admitted_rate_limits::apply_config(&mut catalog, &config).is_err());
+        let shared = catalog.rate_limits.as_ref().unwrap().limits.iter().find(|pool| pool.id == "shared").unwrap();
+        assert_eq!(shared.config.requests, 1);
+    }
+
     #[fcp_async_core::runtime::test(flavor = "multi_thread")]
     async fn manifest_authority_accepts_matching_explicit_and_implicit_no_approval() {
         for approval_mode in [None, Some(ApprovalMode::None)] {
@@ -22798,8 +22905,10 @@ output_schema = {{ type = "object" }}
         config: ConnectorConfig,
     ) -> Arc<SubprocessRegistry> {
         let connector_key = ConnectorId::from_static(connector_id);
-        let manifest_constraints =
+        let mut manifest_constraints =
             load_manifest_operation_constraints(&config).expect("fixture manifest constraints");
+        admitted_rate_limits::apply_config(&mut manifest_constraints, &config)
+            .expect("fixture rate limit declarations");
         let state_policy = ConnectorStatePolicy::resolve(&config, &manifest_constraints)
             .expect("fixture state policy");
         let mut connectors = HashMap::new();
@@ -22829,8 +22938,10 @@ output_schema = {{ type = "object" }}
     ) -> Arc<SubprocessRegistry> {
         let mut connectors = HashMap::new();
         for (connector_id, connector, config) in entries {
-            let manifest_constraints =
+            let mut manifest_constraints =
                 load_manifest_operation_constraints(&config).expect("fixture manifest constraints");
+            admitted_rate_limits::apply_config(&mut manifest_constraints, &config)
+                .expect("fixture rate limit declarations");
             let state_policy = ConnectorStatePolicy::resolve(&config, &manifest_constraints)
                 .expect("fixture state policy");
             connectors.insert(
