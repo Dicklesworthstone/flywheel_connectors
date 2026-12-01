@@ -2098,11 +2098,14 @@ where
     // Read the opened inode, not a second path lookup that may observe a
     // concurrent checkpoint replacement. Bound the actual read as well as the
     // metadata check so concurrent growth cannot bypass the allocation limit.
-    let mut bytes = Vec::new();
-    file.take(max_snapshot_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("read snapshot {}: {error}", path.display()))?;
-    if bytes.len() as u64 > max_snapshot_bytes {
+    // Deserialize from the bounded file into recovery state. Keeping a second
+    // copy of the entire JSON envelope can exceed memory even for a store
+    // whose decoded contents comfortably fit its configured quota.
+    let input_limit = max_snapshot_bytes.saturating_add(1);
+    let mut input = BufReader::new(file.take(input_limit));
+    let decoded = serde_json::from_reader(&mut input);
+    let bytes_read = input_limit - input.get_ref().limit();
+    if bytes_read > max_snapshot_bytes {
         return Err(DurableIoError::Other(format!(
             "snapshot {} grew beyond {} bytes",
             path.display(),
@@ -2110,10 +2113,10 @@ where
         )));
     }
     if let Some(remaining) = remaining_recovery_bytes {
-        *remaining -= bytes.len() as u64;
+        *remaining -= bytes_read;
     }
-    let envelope: SnapshotEnvelope<T> = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("parse snapshot {}: {error}", path.display()))?;
+    let envelope: SnapshotEnvelope<T> =
+        decoded.map_err(|error| format!("read or parse snapshot {}: {error}", path.display()))?;
 
     match envelope.version {
         v if v == SNAPSHOT_VERSION_V2 => {
@@ -3467,6 +3470,31 @@ mod tests {
                 assert!(!path.exists());
                 assert!(stored_file_bytes(temp_dir.path()).is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn snapshot_recovery_accounts_for_trailing_bytes_and_rejects_a_second_value() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("snapshot.json");
+        for key in [None, Some(TEST_MAC_KEY)] {
+            let payload = vec![19_u32; 12_000];
+            let mut bytes = snapshot_fixture_bytes(7, &payload, key.as_ref());
+            bytes.extend(std::iter::repeat_n(b' ', 16_384));
+            fs::write(&path, &bytes).unwrap();
+            let mut budget = Some(bytes.len() as u64);
+            let (recovered, seq) = read_snapshot::<Vec<u32>>(
+                &path, key.as_ref(), false, MAX_SNAPSHOT_BYTES, &mut budget,
+            ).unwrap().unwrap();
+            assert_eq!(recovered, payload);
+            assert_eq!(seq, 7);
+            assert_eq!(budget, Some(0));
+
+            bytes.extend_from_slice(b"null");
+            fs::write(&path, &bytes).unwrap();
+            assert!(read_snapshot::<Vec<u32>>(
+                &path, key.as_ref(), false, MAX_SNAPSHOT_BYTES, &mut None,
+            ).is_err());
         }
     }
 
