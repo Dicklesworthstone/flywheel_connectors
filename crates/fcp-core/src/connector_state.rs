@@ -110,6 +110,8 @@ pub struct ConnectorStateWriteAuthorization {
     connector_id: ConnectorId,
     zone_id: ZoneId,
     instance_id: InstanceId,
+    not_before: Option<i64>,
+    expiration: Option<i64>,
     writer_public_key: [u8; 32],
 }
 
@@ -162,6 +164,21 @@ impl ConnectorStateWriteAuthorization {
     #[must_use]
     pub const fn instance_id(&self) -> &InstanceId {
         &self.instance_id
+    }
+
+    /// Recheck this witness's signed time bounds when admitting a write.
+    ///
+    /// # Errors
+    /// Returns authorization denial outside the same clock-skew tolerance
+    /// used during initial capability verification.
+    pub fn validate_time_at(
+        &self,
+        now: chrono::DateTime<crate::Utc>,
+    ) -> Result<(), ConnectorStateError> {
+        CapabilityVerifier::validate_timing_with_clock_skew(self.expiration, self.not_before, now)
+            .map_err(|error| {
+                connector_state_authorization_denied(&self.connector_id, error.to_string())
+            })
     }
 
     /// Public key that verified the append capability token.
@@ -249,6 +266,8 @@ impl ConnectorStateWriteAuthorization {
                 )
             })?,
             writer_public_key: verifier.host_public_key,
+            not_before: claims.get_not_before(),
+            expiration: claims.get_expiration(),
         })
     }
 }
@@ -3505,6 +3524,18 @@ mod tests {
             Some(authorization.instance_id()),
             verifier.instance_id.as_ref()
         );
+        let first_valid =
+            authorization.not_before.unwrap() - crate::CAPABILITY_TOKEN_CLOCK_SKEW_SECS;
+        let end = authorization.expiration.unwrap() + crate::CAPABILITY_TOKEN_CLOCK_SKEW_SECS;
+        for (seconds, valid) in [
+            (first_valid - 1, false),
+            (first_valid, true),
+            (end - 1, true),
+            (end, false),
+        ] {
+            let now = chrono::DateTime::from_timestamp(seconds, 0).unwrap();
+            assert_eq!(authorization.validate_time_at(now).is_ok(), valid);
+        }
     }
 
     #[test]

@@ -2379,19 +2379,20 @@ impl CapabilityVerifier {
         })
     }
 
-    fn validate_timing_with_clock_skew(
-        claims: &CwtClaims,
+    pub(crate) fn validate_timing_with_clock_skew(
+        expiration: Option<i64>,
+        not_before: Option<i64>,
         now: chrono::DateTime<Utc>,
     ) -> FcpResult<()> {
         let now_ts = now.timestamp();
 
-        if let Some(exp) = claims.get_expiration() {
+        if let Some(exp) = expiration {
             if now_ts >= exp.saturating_add(CAPABILITY_TOKEN_CLOCK_SKEW_SECS) {
                 return Err(FcpError::TokenExpired);
             }
         }
 
-        if let Some(nbf) = claims.get_not_before() {
+        if let Some(nbf) = not_before {
             if now_ts < nbf.saturating_sub(CAPABILITY_TOKEN_CLOCK_SKEW_SECS) {
                 return Err(FcpError::TokenNotYetValid);
             }
@@ -2699,7 +2700,11 @@ impl CapabilityVerifier {
 
         // 4. Validate timing
         let now = self.now();
-        Self::validate_timing_with_clock_skew(&claims, now)?;
+        Self::validate_timing_with_clock_skew(
+            claims.get_expiration(),
+            claims.get_not_before(),
+            now,
+        )?;
 
         // 5. Check zone binding
         self.validate_zone_binding(&claims)?;

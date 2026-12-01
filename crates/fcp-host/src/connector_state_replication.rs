@@ -966,7 +966,8 @@ fn state_transfer_error(error: ConnectorStateStoreError) -> HostError {
     // classify the failure without formatting any embedded data or reason.
     let reason = match error {
         ConnectorStateStoreError::ObjectStore(_) => "state storage is unavailable",
-        ConnectorStateStoreError::UntrustedWriterKey { .. }
+        ConnectorStateStoreError::AppendAuthorization(_)
+        | ConnectorStateStoreError::UntrustedWriterKey { .. }
         | ConnectorStateStoreError::InvalidStateSignature(_)
         | ConnectorStateStoreError::InvalidSnapshotSignature(_)
         | ConnectorStateStoreError::SnapshotSigningUnavailable { .. } => {

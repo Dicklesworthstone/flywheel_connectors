@@ -76,6 +76,10 @@ const DEFAULT_CRDT_RECOVERY_LIMITS: ConnectorStateReplicaLimits = ConnectorState
 /// Errors returned by [`FcpStoreConnectorStateStore`].
 #[derive(Debug, Error)]
 pub enum ConnectorStateStoreError {
+    /// The verified append witness is outside its signed validity window.
+    #[error("{0}")]
+    AppendAuthorization(ConnectorStateError),
+
     /// Object store operation failed.
     #[error("object store error: {0}")]
     ObjectStore(#[from] ObjectStoreError),
@@ -2166,27 +2170,28 @@ impl FcpStoreConnectorStateStore {
     ///
     /// # Errors
     /// Returns an error when the root identity or schema does not match this store.
+    #[cfg(test)]
     async fn store_root(&self, root: ConnectorStateRoot) -> Result<ObjectId> {
         self.validate_root(&root)?;
         let stored = self.stored_object(&root.header, &root, self.retention)?;
         let object_id = stored.object_id;
-        self.put_idempotent(stored).await?;
+        self.put_idempotent(stored, &|| Ok(())).await?;
         Ok(object_id)
     }
 
-    async fn store_root_with_retry(&self, root: ConnectorStateRoot) -> Result<ObjectId> {
-        let mut delays = self.root_write_retry_policy.retry_delays();
-        let mut retry_index = 0_u32;
-
-        loop {
-            match self.store_root(root.clone()).await {
-                Ok(root_id) => return Ok(root_id),
+    async fn put_append_with_retry(
+        &self,
+        stored: StoredObject,
+        policy: &BackoffPolicy,
+        operation: &'static str,
+        authorize: &(impl Fn() -> Result<()> + Sync),
+    ) -> Result<ObjectId> {
+        let object_id = stored.object_id;
+        for (retry_index, delay) in (0_u32..).zip(policy.retry_delays()) {
+            match self.put_idempotent(stored.clone(), authorize).await {
+                Ok(()) => return Ok(object_id),
                 Err(err) if Self::is_retryable_write_error(&err) => {
-                    let Some(delay) = delays.next() else {
-                        return Err(err);
-                    };
-                    self.record_write_retry("write_root", retry_index, delay, &err);
-                    retry_index = retry_index.saturating_add(1);
+                    self.record_write_retry(operation, retry_index, delay, &err);
                     if !delay.is_zero() {
                         fcp_async_core::time::sleep(delay).await;
                     }
@@ -2194,6 +2199,8 @@ impl FcpStoreConnectorStateStore {
                 Err(err) => return Err(err),
             }
         }
+        self.put_idempotent(stored, authorize).await?;
+        Ok(object_id)
     }
 
     /// Append a state object if its prev pointer matches the canonical head.
@@ -2203,12 +2210,21 @@ impl FcpStoreConnectorStateStore {
     ///
     /// # Errors
     /// Returns an error when the incoming object is malformed or storage fails.
+    #[cfg(test)]
     async fn append_object(
         &self,
         state_obj: ConnectorStateObject,
     ) -> Result<ConnectorStateAppendOutcome> {
+        self.append_object_checked(state_obj, &|| Ok(())).await
+    }
+
+    async fn append_object_checked(
+        &self,
+        state_obj: ConnectorStateObject,
+        authorize: &(impl Fn() -> Result<()> + Sync),
+    ) -> Result<ConnectorStateAppendOutcome> {
         let started = Instant::now();
-        let result = self.append_object_inner(state_obj).await;
+        let result = self.append_object_inner(state_obj, authorize).await;
         let telemetry_result = match &result {
             Ok(ConnectorStateAppendOutcome::Committed { .. }) => "committed",
             Ok(ConnectorStateAppendOutcome::Conflict { .. }) => "conflict",
@@ -2230,6 +2246,7 @@ impl FcpStoreConnectorStateStore {
     async fn append_object_inner(
         &self,
         state_obj: ConnectorStateObject,
+        authorize: &(impl Fn() -> Result<()> + Sync),
     ) -> Result<ConnectorStateAppendOutcome> {
         self.validate_incoming_state_object(&state_obj)?;
 
@@ -2238,6 +2255,7 @@ impl FcpStoreConnectorStateStore {
         // local serialization; replicated stores still need distributed lease
         // validation and fork detection at their admission boundary.
         let _append_guard = self.change_bus.append_guard.lock().await;
+        authorize()?;
         // Recheck storage at the mutation boundary even when an external
         // writer's root announcement has not reached this adapter yet.
         self.change_bus.mark_root_updated();
@@ -2341,11 +2359,26 @@ impl FcpStoreConnectorStateStore {
         // backing store must order reads after admitted writes, including when
         // a caller drops its response future.
         let mut root_write = PendingRootWrite::new(&self.change_bus);
+        let stored_state = self.stored_object(&state_obj.header, &state_obj, self.retention)?;
         let object_id = self
-            .store_state_object_with_retry(state_obj.clone())
+            .put_append_with_retry(
+                stored_state,
+                &self.state_object_write_retry_policy,
+                "write_state_object",
+                authorize,
+            )
             .await?;
         let root = self.root_for_head(&state_obj, object_id);
-        let root_object_id = self.store_root_with_retry(root).await?;
+        self.validate_root(&root)?;
+        let stored_root = self.stored_object(&root.header, &root, self.retention)?;
+        let root_object_id = self
+            .put_append_with_retry(
+                stored_root,
+                &self.root_write_retry_policy,
+                "write_root",
+                authorize,
+            )
+            .await?;
         self.publish_change(
             ConnectorStateChangeKind::ObjectAppended,
             Some(object_id),
@@ -2926,36 +2959,12 @@ impl FcpStoreConnectorStateStore {
         Ok(state)
     }
 
+    #[cfg(test)]
     async fn store_state_object(&self, state_obj: ConnectorStateObject) -> Result<ObjectId> {
         let stored = self.stored_object(&state_obj.header, &state_obj, self.retention)?;
         let object_id = stored.object_id;
-        self.put_idempotent(stored).await?;
+        self.put_idempotent(stored, &|| Ok(())).await?;
         Ok(object_id)
-    }
-
-    async fn store_state_object_with_retry(
-        &self,
-        state_obj: ConnectorStateObject,
-    ) -> Result<ObjectId> {
-        let mut delays = self.state_object_write_retry_policy.retry_delays();
-        let mut retry_index = 0_u32;
-
-        loop {
-            match self.store_state_object(state_obj.clone()).await {
-                Ok(object_id) => return Ok(object_id),
-                Err(err) if Self::is_retryable_write_error(&err) => {
-                    let Some(delay) = delays.next() else {
-                        return Err(err);
-                    };
-                    self.record_write_retry("write_state_object", retry_index, delay, &err);
-                    retry_index = retry_index.saturating_add(1);
-                    if !delay.is_zero() {
-                        fcp_async_core::time::sleep(delay).await;
-                    }
-                }
-                Err(err) => return Err(err),
-            }
-        }
     }
 
     async fn maybe_emit_snapshot(
@@ -3062,13 +3071,20 @@ impl FcpStoreConnectorStateStore {
         snapshot.sign_with(signing_key)?;
         let stored = self.stored_object(&snapshot.header, &snapshot, self.retention)?;
         let object_id = stored.object_id;
-        self.put_idempotent(stored).await?;
+        self.put_idempotent(stored, &|| Ok(())).await?;
         Ok(object_id)
     }
 
-    async fn put_idempotent(&self, stored: StoredObject) -> Result<()> {
+    async fn put_idempotent(
+        &self,
+        stored: StoredObject,
+        authorize: &(impl Fn() -> Result<()> + Sync),
+    ) -> Result<()> {
         let object_id = stored.object_id;
         let minimum = stored.storage.retention;
+        // Recheck immediately before submitting each durable mutation. Once
+        // submitted, the backing store owns completion even on cancellation.
+        authorize()?;
         match self.object_store.put(stored).await {
             Ok(()) => Ok(()),
             Err(ObjectStoreError::AlreadyExists(_)) => {
@@ -3093,6 +3109,7 @@ impl FcpStoreConnectorStateStore {
                     });
                 }
                 if !retention_covers(existing.storage.retention, minimum) {
+                    authorize()?;
                     self.object_store.ensure_retention(&object_id, minimum).await?;
                 }
                 Ok(())
@@ -3656,6 +3673,7 @@ impl FcpStoreConnectorStateStore {
 
     fn to_connector_state_error(&self, err: ConnectorStateStoreError) -> ConnectorStateError {
         match err {
+            ConnectorStateStoreError::AppendAuthorization(error) => error,
             ConnectorStateStoreError::ObjectStore(err) => ConnectorStateError::StorageUnavailable {
                 connector_id: self.connector_id.clone(),
                 reason: err.to_string(),
@@ -3751,13 +3769,18 @@ impl ConnectorStateStore for FcpStoreConnectorStateStore {
         object: ConnectorStateObject,
     ) -> std::result::Result<ConnectorStateAppendOutcome, ConnectorStateError> {
         self.ensure_write_authorized(connector_id, authorization)?;
+        authorization.validate_time_at(fcp_prelude::Utc::now())?;
         self.validate_incoming_state_object(&object)
             .map_err(|err| self.to_connector_state_error(err))?;
         Self::verify_authorized_state_signature(&object, authorization)
             .map_err(|err| self.to_connector_state_error(err))?;
-        Self::append_object(self, object)
-            .await
-            .map_err(|err| self.to_connector_state_error(err))
+        self.append_object_checked(object, &|| {
+            authorization
+                .validate_time_at(fcp_prelude::Utc::now())
+                .map_err(ConnectorStateStoreError::AppendAuthorization)
+        })
+        .await
+        .map_err(|err| self.to_connector_state_error(err))
     }
 
     async fn read_chain(
@@ -5984,6 +6007,91 @@ mod tests {
             run_async(adapter.read_root()).unwrap().unwrap().1.head,
             Some(head)
         );
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn append_rechecks_signed_time_bounds_after_queueing_and_before_retries() {
+        let (authority, key) = write_authorization_with_key();
+        let now = fcp_prelude::Utc::now();
+        let expired = now + Duration::hours(2);
+        let genesis = signed_state(0, None, lease_id(1), &key);
+        let directory = tempfile::TempDir::new().unwrap();
+        let queued_objects = Arc::new(
+            DurableObjectStore::open(DurableObjectStoreConfig::new(
+                directory.path().join("queued"),
+            ))
+            .unwrap(),
+        );
+        let queued = test_store(queued_objects.clone());
+        let elapsed = std::sync::atomic::AtomicBool::new(false);
+        let check = || {
+            let time = if elapsed.load(Ordering::SeqCst) { expired } else { now };
+            authority
+                .validate_time_at(time)
+                .map_err(ConnectorStateStoreError::AppendAuthorization)
+        };
+        let held = queued.change_bus.append_guard.lock().await;
+        let mut waiting = Box::pin(queued.append_object_checked(genesis.clone(), &check));
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+        elapsed.store(true, Ordering::SeqCst);
+        drop(held);
+        assert!(matches!(
+            waiting.await,
+            Err(ConnectorStateStoreError::AppendAuthorization(_))
+        ));
+        assert!(queued_objects.list_zone(&zone_id()).await.is_empty());
+
+        // Advance the clock after the indicated backing-store submission.
+        // A failed root may leave an unrooted state, never a canonical head.
+        for (fail_on, expire_after, submitted, retained, committed) in [
+            (1, 1, 1, 0, false),          // first state put failed
+            (usize::MAX, 1, 1, 1, false), // state persisted, root not submitted
+            (2, 2, 2, 1, false),          // first root put failed
+            (usize::MAX, 2, 2, 2, true),  // root already admitted
+        ] {
+            let path = directory.path().join(format!("{fail_on}-{expire_after}"));
+            let durable = Arc::new(
+                DurableObjectStore::open(DurableObjectStoreConfig::new(path)).unwrap(),
+            );
+            let backing = Arc::new(FailNthPutObjectStore::new(durable.clone(), fail_on));
+            let retry = BackoffPolicy::new(
+                1,
+                std::time::Duration::ZERO,
+                std::time::Duration::ZERO,
+                1.0,
+            );
+            let adapter = test_store(backing.clone())
+                .with_state_object_write_retry_policy(retry)
+                .with_root_write_retry_policy(retry)
+                .with_snapshot_every_entries(0)
+                .with_snapshot_every_secs(0);
+            let result = adapter
+                .append_object_checked(genesis.clone(), &|| {
+                    let time = if backing.puts.load(Ordering::SeqCst) >= expire_after {
+                        expired
+                    } else {
+                        now
+                    };
+                    authority
+                        .validate_time_at(time)
+                        .map_err(ConnectorStateStoreError::AppendAuthorization)
+                })
+                .await;
+            if committed {
+                assert!(matches!(
+                    result,
+                    Ok(ConnectorStateAppendOutcome::Committed { .. })
+                ));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(ConnectorStateStoreError::AppendAuthorization(_))
+                ));
+            }
+            assert_eq!(backing.puts.load(Ordering::SeqCst), submitted);
+            assert_eq!(durable.list_zone(&zone_id()).await.len(), retained);
+            assert_eq!(adapter.read_root().await.unwrap().is_some(), committed);
+        }
     }
 
     #[test]
