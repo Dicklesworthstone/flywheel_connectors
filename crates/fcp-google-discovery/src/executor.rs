@@ -199,7 +199,10 @@ impl GoogleApiError {
                 message: self.message.clone(),
                 status_code: Some(self.status_code),
                 retryable: self.is_retryable(),
-                retry_after: None,
+                retry_after: self
+                    .retry_after_ms
+                    .filter(|_| self.is_retryable())
+                    .map(std::time::Duration::from_millis),
             }
         }
     }
@@ -2647,6 +2650,22 @@ mod tests {
             }
             other => panic!("expected RateLimited, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn service_unavailable_retains_retry_after_in_fcp_response() {
+        let error = GoogleApiError {
+            status_code: 503,
+            message: "maintenance".into(),
+            status: None,
+            reason: None,
+            domain: None,
+            access_not_configured_hint: false,
+            retry_after_ms: Some(120_000),
+        };
+        let response = error.to_fcp_error("google-ai").to_response();
+        assert!(response.retryable);
+        assert_eq!(response.retry_after_ms, Some(120_000));
     }
 
     #[test]

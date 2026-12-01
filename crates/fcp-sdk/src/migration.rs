@@ -951,10 +951,11 @@ impl RetryLoop {
                 AttemptOutcome::Success(value) => return Ok(value),
                 AttemptOutcome::Terminal(error) => return Err(error),
                 AttemptOutcome::Retryable { error, retry_after } => {
-                    // Compute delay: use retry-after hint or policy backoff
+                    // A connector can supply a minimum on the attempt, on its
+                    // mapped provider error, or both. Preserve the stronger floor.
                     let decision = retry_after.map_or(RetryDecision::Backoff, RetryDecision::After);
-
-                    let Some(delay) = policy.next_delay(attempt, decision, retry_after) else {
+                    let minimum = retry_after.max(error.retry_after());
+                    let Some(delay) = policy.next_delay(attempt, decision, minimum) else {
                         // Policy says no more retries
                         return Err(error);
                     };
@@ -1912,6 +1913,35 @@ mod tests {
     }
 
     #[test]
+    fn retry_loop_preserves_both_sources_of_provider_minimums() {
+        fcp_async_core::runtime::block_on_sync(async {
+            let ctx = ExecutionContext::request_scoped(Duration::from_secs(5));
+            let policy = RetryPolicy::new()
+                .with_base_backoff_ms(1)
+                .with_max_backoff_ms(100)
+                .with_jitter_enabled(false);
+
+            for (error_floor_ms, attempt_floor) in [
+                (101, None),
+                (101, Some(Duration::ZERO)),
+                (0, Some(Duration::from_millis(101))),
+            ] {
+                let result: Result<(), TestError> =
+                    RetryLoop::execute(&ctx, &policy, |attempt| async move {
+                        assert_eq!(attempt, 0, "floor exceeds policy, cannot retry");
+                        AttemptOutcome::Retryable {
+                            error: TestError::RateLimited(error_floor_ms),
+                            retry_after: attempt_floor,
+                        }
+                    })
+                    .await;
+                assert!(matches!(result, Err(TestError::RateLimited(ms)) if ms == error_floor_ms));
+            }
+        })
+        .expect("retry floor test runtime");
+    }
+
+    #[test]
     fn retry_loop_respects_cancellation() {
         fcp_async_core::runtime::block_on_sync(async {
             let ctx = ExecutionContext::request_scoped(Duration::from_secs(10));
@@ -2808,6 +2838,7 @@ mod tests {
 
     #[derive(Debug)]
     enum TestError {
+        RateLimited(u64),
         Transient(String),
         Fatal(String),
         DeadlineExceeded(String),
@@ -2817,6 +2848,7 @@ mod tests {
     impl fmt::Display for TestError {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             match self {
+                Self::RateLimited(ms) => write!(f, "rate limited for {ms}ms"),
                 Self::Transient(msg) => write!(f, "transient: {msg}"),
                 Self::Fatal(msg) => write!(f, "fatal: {msg}"),
                 Self::DeadlineExceeded(msg) => write!(f, "deadline: {msg}"),
@@ -2838,6 +2870,12 @@ mod tests {
 
         fn to_fcp_error(&self) -> FcpError {
             map_async_to_fcp_error(&match self {
+                Self::RateLimited(ms) => {
+                    return FcpError::RateLimited {
+                        retry_after_ms: *ms,
+                        violation: None,
+                    };
+                }
                 Self::Transient(msg) => AsyncError::ProtocolIo {
                     message: msg.clone(),
                 },
@@ -2850,7 +2888,14 @@ mod tests {
         }
 
         fn is_retryable(&self) -> bool {
-            matches!(self, Self::Transient(_))
+            matches!(self, Self::Transient(_) | Self::RateLimited(_))
+        }
+
+        fn retry_after(&self) -> Option<Duration> {
+            match self {
+                Self::RateLimited(ms) => Some(Duration::from_millis(*ms)),
+                _ => None,
+            }
         }
     }
 
