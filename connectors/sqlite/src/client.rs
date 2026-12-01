@@ -176,6 +176,45 @@ pub struct SqliteClient {
     cleanup_failed: Cell<bool>,
 }
 
+/// A caller write remains reversible until its complete response is admitted.
+pub(crate) struct PreparedWrite<'a> {
+    client: &'a SqliteClient,
+    pending: bool,
+}
+
+impl PreparedWrite<'_> {
+    pub(crate) fn publish(mut self) -> SqliteResult<()> {
+        let result = self.client.check_execution().and_then(|()| {
+            self.client.connection.execute_batch("RELEASE SAVEPOINT fcp_sqlite_write")?;
+            Ok(())
+        });
+        match result {
+            Ok(()) => {
+                self.pending = false;
+                Ok(())
+            }
+            Err(error) => {
+                self.discard()?;
+                Err(error)
+            }
+        }
+    }
+
+    fn discard(mut self) -> SqliteResult<()> {
+        self.pending = false;
+        self.client.rollback_write()
+    }
+}
+
+impl Drop for PreparedWrite<'_> {
+    fn drop(&mut self) {
+        if self.pending {
+            // rollback_write fences the connection on cleanup failure.
+            let _ = self.client.rollback_write();
+        }
+    }
+}
+
 impl fmt::Debug for SqliteClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SqliteClient")
@@ -364,7 +403,17 @@ impl SqliteClient {
 
     /// Execute a single non-returning mutating statement.
     pub fn execute(&self, sql: &str, params: &[serde_json::Value]) -> SqliteResult<ExecuteResult> {
-        self.with_write_savepoint(|connection| execute_statement(connection, sql, params))
+        let (write, result) = self.prepare_execute(sql, params)?;
+        write.publish()?;
+        Ok(result)
+    }
+
+    pub(crate) fn prepare_execute(
+        &self,
+        sql: &str,
+        params: &[serde_json::Value],
+    ) -> SqliteResult<(PreparedWrite<'_>, ExecuteResult)> {
+        self.prepare_write(|connection| execute_statement(connection, sql, params))
     }
 
     /// List user tables in the main database.
@@ -447,21 +496,26 @@ impl SqliteClient {
     /// Commit the active transaction.
     pub fn commit_transaction(&self) -> SqliteResult<()> {
         self.check_execution()?;
-        self.classify_execution(self.connection.execute_batch("COMMIT").map_err(Into::into))
+        self.connection.execute_batch("COMMIT").map_err(Into::into)
     }
 
     /// Roll back the active transaction.
     pub fn rollback_transaction(&self) -> SqliteResult<()> {
         self.check_execution()?;
-        self.classify_execution(
-            self.connection
-                .execute_batch("ROLLBACK")
-                .map_err(Into::into),
-        )
+        self.connection.execute_batch("ROLLBACK").map_err(Into::into)
     }
 
     /// Execute a batch atomically via a savepoint.
     pub fn batch(&self, statements: &[BatchStatement]) -> SqliteResult<Vec<BatchStatementResult>> {
+        let (write, results) = self.prepare_batch(statements)?;
+        write.publish()?;
+        Ok(results)
+    }
+
+    pub(crate) fn prepare_batch(
+        &self,
+        statements: &[BatchStatement],
+    ) -> SqliteResult<(PreparedWrite<'_>, Vec<BatchStatementResult>)> {
         self.require_writable()?;
         if statements.is_empty() {
             return Err(SqliteError::InvalidInput(
@@ -475,7 +529,7 @@ impl SqliteClient {
             });
         }
 
-        self.with_write_savepoint(|connection| {
+        self.prepare_write(|connection| {
             let mut budget = self.result_budget()?;
             budget.charge(16)?;
             let mut results = Vec::with_capacity(statements.len());
@@ -499,26 +553,21 @@ impl SqliteClient {
     // SQLite's FAIL conflict algorithm can retain earlier row changes even
     // when one statement returns an error. Nest both standalone writes and
     // batches inside a private savepoint, including in a caller transaction.
-    fn with_write_savepoint<T>(
+    fn prepare_write<T>(
         &self,
         operation: impl FnOnce(&Connection) -> SqliteResult<T>,
-    ) -> SqliteResult<T> {
+    ) -> SqliteResult<(PreparedWrite<'_>, T)> {
         self.require_writable()?;
         self.check_execution()?;
-        self.connection
-            .execute_batch("SAVEPOINT fcp_sqlite_write")?;
-        let result = self
-            .with_authorizer(AuthorizerPolicy::Write, operation)
-            .and_then(|output| {
-                self.check_execution()?;
-                self.connection
-                    .execute_batch("RELEASE SAVEPOINT fcp_sqlite_write")?;
-                Ok(output)
-            });
-        if result.is_err() {
-            self.rollback_write()?;
+        self.connection.execute_batch("SAVEPOINT fcp_sqlite_write")?;
+        let write = PreparedWrite { client: self, pending: true };
+        match self.with_authorizer(AuthorizerPolicy::Write, operation) {
+            Ok(output) => Ok((write, output)),
+            Err(error) => {
+                write.discard()?;
+                Err(error)
+            }
         }
-        result
     }
 
     /// Read an allowlisted pragma.

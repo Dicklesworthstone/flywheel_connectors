@@ -121,7 +121,7 @@ impl StandaloneInvocation {
     /// settlement accounting, returns a non-retryable outcome-unknown error.
     /// Its payload is withheld and the full reservation remains charged.
     pub fn finish_response(self, response: &InvokeResponse) -> FcpResult<()> {
-        self.finish_response_inner(response, None)
+        self.finish_response_inner(response, None, None::<fn() -> FcpResult<()>>)
     }
 
     /// Release a response only within the original invocation deadline.
@@ -141,13 +141,37 @@ impl StandaloneInvocation {
         response: &InvokeResponse,
         deadline: Instant,
     ) -> FcpResult<()> {
-        self.finish_response_inner(response, Some(deadline))
+        self.finish_response_inner(response, Some(deadline), None::<fn() -> FcpResult<()>>)
+    }
+
+    /// Validate a bounded success response before publishing a provisional local mutation.
+    ///
+    /// The whole byte reservation remains charged during publication. The caller must
+    /// roll back its provisional mutation if the closure is dropped without running.
+    /// Publication runs synchronously, without a ledger lock, and must bound its own
+    /// storage work. A failed or panicking publication retains the full reservation.
+    /// Once publication succeeds, a late clock tick or failed refund cannot reverse it.
+    ///
+    /// # Errors
+    /// Rejects unbounded admissions, malformed, oversized or expired success responses,
+    /// and propagates the storage error if publication fails.
+    pub fn publish_local_response_before_deadline(
+        self,
+        response: &InvokeResponse,
+        deadline: Instant,
+        publish: impl FnOnce() -> FcpResult<()>,
+    ) -> FcpResult<()> {
+        if self.completion.is_none() || response.status != InvokeStatus::Ok {
+            return Err(invalid("Local publication requires a bounded successful response"));
+        }
+        self.finish_response_inner(response, Some(deadline), Some(publish))
     }
 
     fn finish_response_inner(
         self,
         response: &InvokeResponse,
         deadline: Option<Instant>,
+        publish: Option<impl FnOnce() -> FcpResult<()>>,
     ) -> FcpResult<()> {
         let Some(completion) = self.completion else {
             return require_response_deadline(deadline);
@@ -171,6 +195,18 @@ impl StandaloneInvocation {
         }
         let actual = json_bytes_before_deadline(response, completion.limit, deadline)
             .map_err(|()| response_completion_error(deadline))?;
+        if let Some(publish) = publish {
+            require_response_deadline(deadline)?;
+            publish()?;
+            // Admission fully funded the response. A failed refund can only
+            // leave the account overcharged; the storage commit is already real.
+            if let Some(reservation) = completion.reservation
+                && reservation.settle(actual, None).is_err()
+            {
+                tracing::error!("Unused byte reservation could not be refunded after local commit");
+            }
+            return Ok(());
+        }
         // A bounded error response may be released, but failure is not proof
         // of zero effects/transfer. Keep its entire reservation charged.
         if response.status == InvokeStatus::Ok

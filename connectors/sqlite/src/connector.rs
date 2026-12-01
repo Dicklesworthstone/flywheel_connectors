@@ -13,14 +13,14 @@ use fcp_prelude::{
     HealthSnapshot, InstanceId, InvokeRequest, InvokeResponse, OperationId, OperationInfo,
     SelfCheckReport, ShutdownRequest, SimulateRequest, SimulateResponse, ZoneId,
 };
-use fcp_sdk::prelude::{OperationContractSet, StandaloneSession};
+use fcp_sdk::prelude::{OperationContractSet, StandaloneInvocation, StandaloneSession};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::{info, instrument};
 use uuid::Uuid;
 
 use crate::{
-    client::{MAX_RESULT_BYTES, MAX_RESULT_ROWS, SqliteClient},
+    client::{MAX_RESULT_BYTES, MAX_RESULT_ROWS, PreparedWrite, SqliteClient},
     error::SqliteError,
     types::{BatchStatement, SqliteConfig, SqliteHealth, TransactionMode, TransactionState},
 };
@@ -43,6 +43,23 @@ const OPERATION_ORDER: &[&str] = &[
     "sqlite.vacuum",
     "sqlite.pragma",
 ];
+
+enum Publication<'a> {
+    Statement(PreparedWrite<'a>),
+    Commit(&'a SqliteClient),
+    Rollback(&'a SqliteClient),
+}
+
+impl Publication<'_> {
+    fn publish(self) -> FcpResult<()> {
+        match self {
+            Self::Statement(write) => write.publish(),
+            Self::Commit(client) => client.commit_transaction(),
+            Self::Rollback(client) => client.rollback_transaction(),
+        }
+        .map_err(|error| error.to_fcp_error())
+    }
+}
 
 /// Doctor check result.
 #[derive(Debug, Clone, Serialize)]
@@ -590,6 +607,16 @@ impl SqliteConnector {
                     .unwrap_or(MAX_NATIVE_RESPONSE_BYTES),
             )
             .map_err(|error| error.to_fcp_error())?;
+        if matches!(
+            request.operation.as_str(),
+            "sqlite.execute" | "sqlite.batch" | "sqlite.transaction.commit" | "sqlite.transaction.rollback"
+        ) {
+            let result = self.publish_mutation(&request, resources, witness, deadline);
+            // RELEASE, an explicit end, or SQLite's own interrupt/conflict
+            // handling can end a transaction. A rejected COMMIT leaves it live.
+            self.forget_ended_transaction();
+            return result;
+        }
         // The private host channel has already enforced approval, holder-proof,
         // revocation and lease policy. Unsigned approval metadata supplied here
         // is never accepted as an independent source of authority.
@@ -600,17 +627,8 @@ impl SqliteConnector {
             result = Err(SqliteError::DeadlineExceeded);
         }
         drop(guard);
-        if self
-            .client
-            .as_ref()
-            .is_some_and(|client| !client.is_in_transaction())
-        {
-            // SQLite can roll back an entire transaction when a write is
-            // interrupted. Do not retain an unusable transaction identifier.
-            self.active_transaction_id = None;
-            self.active_transaction_mode = None;
-            self.transaction_owner = None;
-        } else if request.operation.as_str() == "sqlite.transaction.begin" {
+        let transaction_open = !self.forget_ended_transaction();
+        if transaction_open && request.operation.as_str() == "sqlite.transaction.begin" {
             if result.is_ok() && self.active_transaction_id.is_some() {
                 self.transaction_owner = Some(owner);
             } else {
@@ -618,7 +636,7 @@ impl SqliteConnector {
                 // Its unpublished ID must not strand an open transaction.
                 self.rollback_session_transaction()?;
             }
-        } else if self.active_transaction_id.is_none() {
+        } else if transaction_open && self.active_transaction_id.is_none() {
             // A deadline can expire immediately after BEGIN succeeds, before
             // its transaction identifier is published. Never let later writes
             // enter an untracked transaction. Closing also rolls it back.
@@ -660,6 +678,72 @@ impl SqliteConnector {
         }
     }
 
+    fn forget_ended_transaction(&mut self) -> bool {
+        let ended = self.client.as_ref().is_some_and(|client| !client.is_in_transaction());
+        if ended {
+            self.active_transaction_id = None;
+            self.active_transaction_mode = None;
+            self.transaction_owner = None;
+        }
+        ended
+    }
+
+    fn prepare_mutation<'a>(
+        &'a self,
+        operation: &str,
+        input: &serde_json::Value,
+    ) -> Result<(Publication<'a>, serde_json::Value), SqliteError> {
+        let client = self.require_client()?;
+        match operation {
+            "sqlite.execute" => {
+                let (write, result) = client.prepare_execute(
+                    require_str(input, "sql")?, &optional_array(input, "params"),
+                )?;
+                Ok((Publication::Statement(write), json!({ "result": result })))
+            }
+            "sqlite.batch" => {
+                let statements: Vec<BatchStatement> = serde_json::from_value(input["statements"].clone())?;
+                let (write, results) = client.prepare_batch(&statements)?;
+                Ok((Publication::Statement(write), json!({ "results": results })))
+            }
+            "sqlite.transaction.commit" | "sqlite.transaction.rollback" => {
+                let txn_id = require_str(input, "txn_id")?;
+                let (action, status) = if operation == "sqlite.transaction.commit" {
+                    (Publication::Commit(client), "committed")
+                } else {
+                    (Publication::Rollback(client), "rolled_back")
+                };
+                Ok((action, json!({ "result": { "txn_id": txn_id, "status": status } })))
+            }
+            _ => Err(SqliteError::InvalidInput(format!("unsupported mutation {operation}"))),
+        }
+    }
+
+    fn publish_mutation(
+        &self,
+        request: &InvokeRequest,
+        resources: Vec<String>,
+        witness: StandaloneInvocation,
+        deadline: Instant,
+    ) -> FcpResult<serde_json::Value> {
+        // Validation and owner checks already ran before opening the savepoint.
+        // From this point through publication there is no async yield.
+        let (mut response, publication) = match self.prepare_mutation(request.operation.as_str(), &request.input) {
+            Ok((action, output)) => (InvokeResponse::ok(request.id.clone(), output), Some(action)),
+            Err(error) => (InvokeResponse::error(request.id.clone(), error.to_fcp_error()), None),
+        };
+        response.resource_uris = resources;
+        operation_contracts()?.validate_response(&request.operation, &request.id, &response)?;
+        if let Some(action) = publication {
+            let encoded = encode(&response)?;
+            witness.publish_local_response_before_deadline(&response, deadline, || action.publish())?;
+            Ok(encoded)
+        } else {
+            witness.finish_response_before_deadline(&response, deadline)?;
+            Err(response.error.unwrap_or_else(|| invalid_request("Missing SQLite operation error")))
+        }
+    }
+
     async fn dispatch_operation(
         &mut self,
         operation: &str,
@@ -667,14 +751,10 @@ impl SqliteConnector {
     ) -> Result<serde_json::Value, SqliteError> {
         match operation {
             "sqlite.query" => self.invoke_query(input).await,
-            "sqlite.execute" => self.invoke_execute(input).await,
             "sqlite.explain" => self.invoke_explain(input).await,
             "sqlite.schema.tables" => self.invoke_schema_tables(input).await,
             "sqlite.schema.columns" => self.invoke_schema_columns(input).await,
             "sqlite.transaction.begin" => self.invoke_transaction_begin(input).await,
-            "sqlite.transaction.commit" => self.invoke_transaction_commit(input).await,
-            "sqlite.transaction.rollback" => self.invoke_transaction_rollback(input).await,
-            "sqlite.batch" => self.invoke_batch(input).await,
             "sqlite.health" => self.invoke_sqlite_health().await,
             "sqlite.vacuum" => self.invoke_vacuum(input).await,
             "sqlite.pragma" => self.invoke_pragma(input).await,
@@ -856,18 +936,6 @@ impl SqliteConnector {
         Ok(json!({ "result": result }))
     }
 
-    async fn invoke_execute(
-        &self,
-        input: &serde_json::Value,
-    ) -> Result<serde_json::Value, SqliteError> {
-        self.ensure_transaction_context(optional_str(input, "txn_id"))?;
-        let sql = require_str(input, "sql")?;
-        let params = optional_array(input, "params");
-        let client = self.require_client()?;
-        let result = client.execute(sql, &params)?;
-        Ok(json!({ "result": result }))
-    }
-
     async fn invoke_explain(
         &self,
         input: &serde_json::Value,
@@ -927,64 +995,6 @@ impl SqliteConnector {
                 active: true,
             }
         }))
-    }
-
-    async fn invoke_transaction_commit(
-        &mut self,
-        input: &serde_json::Value,
-    ) -> Result<serde_json::Value, SqliteError> {
-        let txn_id = require_str(input, "txn_id")?;
-        self.require_active_transaction(txn_id)?;
-
-        let client = self.require_client()?;
-        client.commit_transaction()?;
-
-        self.active_transaction_id = None;
-        self.active_transaction_mode = None;
-
-        Ok(json!({
-            "result": {
-                "txn_id": txn_id,
-                "status": "committed",
-            }
-        }))
-    }
-
-    async fn invoke_transaction_rollback(
-        &mut self,
-        input: &serde_json::Value,
-    ) -> Result<serde_json::Value, SqliteError> {
-        let txn_id = require_str(input, "txn_id")?;
-        self.require_active_transaction(txn_id)?;
-
-        let client = self.require_client()?;
-        client.rollback_transaction()?;
-
-        self.active_transaction_id = None;
-        self.active_transaction_mode = None;
-
-        Ok(json!({
-            "result": {
-                "txn_id": txn_id,
-                "status": "rolled_back",
-            }
-        }))
-    }
-
-    async fn invoke_batch(
-        &self,
-        input: &serde_json::Value,
-    ) -> Result<serde_json::Value, SqliteError> {
-        self.ensure_transaction_context(optional_str(input, "txn_id"))?;
-        let statements_value = input
-            .get("statements")
-            .cloned()
-            .ok_or_else(|| SqliteError::InvalidInput("sqlite.batch requires statements".into()))?;
-        let statements: Vec<BatchStatement> = serde_json::from_value(statements_value)
-            .map_err(|error| SqliteError::InvalidInput(format!("invalid statements: {error}")))?;
-        let client = self.require_client()?;
-        let results = client.batch(&statements)?;
-        Ok(json!({ "results": results }))
     }
 
     async fn invoke_sqlite_health(&self) -> Result<serde_json::Value, SqliteError> {

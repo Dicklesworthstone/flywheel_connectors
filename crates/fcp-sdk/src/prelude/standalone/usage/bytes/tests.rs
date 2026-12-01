@@ -142,6 +142,44 @@ fn assert_unknown(error: FcpError) {
 }
 
 #[test]
+fn local_publication_keeps_the_reservation_until_storage_succeeds() {
+    for fail in [false, true] {
+        let (session, _, request) = fixture(Some(1), Some(LIMIT));
+        let witness = session.admit_bounded(&request, &[], LIMIT).unwrap();
+        let response = response(&request);
+        let expected = json_bytes(&request, LIMIT).unwrap() + json_bytes(&response, LIMIT).unwrap();
+        let result = witness.publish_local_response_before_deadline(
+            &response, Instant::now() + std::time::Duration::from_secs(5), || {
+                // Reenter the ledger for a read while storage is publishing.
+                assert_eq!(totals(&session), (1, LIMIT));
+                if fail { Err(invalid("storage failed")) } else { Ok(()) }
+            },
+        );
+        assert_eq!(result.is_err(), fail);
+        assert_eq!(totals(&session), (1, if fail { LIMIT } else { expected }));
+    }
+}
+
+#[test]
+fn oversized_and_expired_responses_never_publish_local_effects() {
+    for expired in [false, true] {
+        let (session, _, request) = fixture(Some(1), Some(LIMIT));
+        let witness = session.admit_bounded(&request, &[], 512).unwrap();
+        let charged = totals(&session);
+        let response = if expired {
+            response(&request)
+        } else {
+            InvokeResponse::ok(request.id.clone(), json!("x".repeat(1024)))
+        };
+        let deadline = if expired { Instant::now() } else { Instant::now() + std::time::Duration::from_secs(5) };
+        assert!(witness.publish_local_response_before_deadline(&response, deadline, || {
+            panic!("a rejected response published a mutation")
+        }).is_err());
+        assert_eq!(totals(&session), charged);
+    }
+}
+
+#[test]
 fn counter_matches_complete_compact_json_including_utf8_and_escaping() {
     for value in [
         json!(null),

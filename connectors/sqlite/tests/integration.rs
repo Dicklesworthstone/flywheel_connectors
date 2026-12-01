@@ -817,6 +817,64 @@ async fn signed_byte_budget_and_idempotency_scope_deny_before_mutation() {
     assert!(connector.handle_invoke(request).await.is_ok());
 }
 
+// Leave enough signed bytes for the minimum legal response but not the real
+// resource-bound mutation receipt. Correlation IDs count in both directions.
+fn request_with_small_receipt(
+    connector: &TestConnector,
+    operation: &str,
+    input: serde_json::Value,
+) -> serde_json::Value {
+    const LIMIT: usize = 16_384;
+    let mut request = connector.request(operation, input, CapabilityConstraints {
+        max_bytes: Some(LIMIT as u64),
+        ..database_constraints()
+    });
+    let typed: fcp_core::InvokeRequest = serde_json::from_value(request.clone()).unwrap();
+    let minimum = InvokeResponse::ok(typed.id.clone(), json!(0));
+    let size = serde_json::to_vec(&typed).unwrap().len() + serde_json::to_vec(&minimum).unwrap().len();
+    let padding = (LIMIT - size) / 2;
+    request["id"] = json!(format!("{}{}", typed.id.0, "a".repeat(padding)));
+    request
+}
+
+#[fcp_async_core::runtime::test]
+async fn refused_mutation_receipts_preserve_file_and_outer_transaction() {
+    let (_dir, file, mut connector) = setup_file_connector().await;
+    let observer = rusqlite::Connection::open(&file).unwrap();
+    connector.invoke(json!({
+        "operation":"sqlite.execute", "input":{"sql":"CREATE TABLE items(i INTEGER)"}
+    })).await.unwrap();
+
+    let count = || observer.query_row("SELECT count(*) FROM items", [], |r| r.get::<_, i64>(0)).unwrap();
+    for (operation, input) in [
+        ("sqlite.execute", json!({"sql":"INSERT INTO items VALUES (1)"})),
+        ("sqlite.batch", json!({"statements":[{"sql":"INSERT INTO items VALUES (2)"},{"sql":"INSERT INTO items VALUES (3)"}]})),
+    ] {
+        let request = request_with_small_receipt(&connector, operation, input);
+        let err = connector.handle_invoke(request).await.unwrap_err();
+        assert!(err.to_string().contains("response cannot be released"), "{err}");
+        assert_eq!(count(), 0);
+    }
+
+    let begin = connector.invoke(json!({"operation":"sqlite.transaction.begin","input":{}})).await.unwrap();
+    let id = &begin["transaction"]["txn_id"];
+    connector.invoke(json!({"operation":"sqlite.execute","input":{"sql":"INSERT INTO items VALUES (4)", "txn_id":id}})).await.unwrap();
+    for (operation, input) in [
+        ("sqlite.execute", json!({"sql":"INSERT INTO items VALUES (5)","txn_id":id})),
+        ("sqlite.transaction.commit", json!({"txn_id":id})),
+        ("sqlite.transaction.rollback", json!({"txn_id":id})),
+    ] {
+        let request = request_with_small_receipt(&connector, operation, input);
+        let err = connector.handle_invoke(request).await.unwrap_err();
+        assert!(err.to_string().contains("response cannot be released"), "{err}");
+        assert_eq!(count(), 0);
+        let visible = connector.invoke(json!({"operation":"sqlite.query","input":{"sql":"SELECT i FROM items","txn_id":id}})).await.unwrap();
+        assert_eq!(visible["result"]["rows"], json!([[4]]));
+    }
+    connector.invoke(json!({"operation":"sqlite.transaction.commit","input":{"txn_id":id}})).await.unwrap();
+    assert_eq!(count(), 1);
+}
+
 #[fcp_async_core::runtime::test]
 async fn simulate_refuses_known_database_policy_failures_without_running_sql() {
     let mut connector = TestConnector::new();
