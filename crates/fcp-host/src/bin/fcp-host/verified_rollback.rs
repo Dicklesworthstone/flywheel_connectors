@@ -1,4 +1,4 @@
-//! Restore an explicitly supplied, pinned stateless deployment.
+//! Restore an explicit or retained pinned stateless deployment.
 //!
 //! Verification and preparation precede durable denial. Once ownership changes
 //! begin, failures before finalization remain denied across restart. Only a fully
@@ -259,7 +259,7 @@ pub(super) async fn execute(
     let deadline = Instant::now() + ROLLBACK_TIMEOUT;
     let (completed, _transaction) = fcp_async_core::time::timeout(ROLLBACK_TIMEOUT, async {
         let transaction = state.registry.inventory_transaction.lock().await;
-        restore(state, request, deadline, transaction).await
+        restore(state, request, deadline, transaction, None).await
     })
     .await
     .map_err(|_| timeout_error())??;
@@ -274,6 +274,7 @@ pub(super) async fn restore<'a>(
     request: ConnectorPinnedRollbackRequest,
     deadline: Instant,
     transaction: InventoryGuard<'a>,
+    retained_manifest: Option<ConnectorStatePolicy>,
 ) -> HostResult<(CompletedRollback, InventoryGuard<'a>)> {
     require_deadline(deadline)?;
     if !cfg!(unix) {
@@ -298,6 +299,17 @@ pub(super) async fn restore<'a>(
     let previous_configs = read_connector_configs_file(inventory_path)?;
     let (current, generation) =
         lifecycle_runtime::selected_entry(&state.registry, &connector_id).await?;
+    // Direct registry writers may publish between retained-target selection
+    // and this fresh capture. Bind restoration to these current settings before
+    // the generation fence protects admission and publication below.
+    if retained_manifest.is_some()
+        && rollout_history::runtime_config_digest(&current.config)?
+            != rollout_history::runtime_config_digest(&request.connector)?
+    {
+        return Err(invalid(
+            "runtime settings changed after retained rollback selection; retry against current inventory",
+        ));
+    }
     generation.checked_add(2).ok_or_else(|| {
         HostError::Unavailable("connector inventory generation is exhausted".to_owned())
     })?;
@@ -345,6 +357,11 @@ pub(super) async fn restore<'a>(
         deadline,
         move || {
             let admitted = validate_target(&request, &id, activate)?;
+            if retained_manifest.is_some_and(|expected| expected != admitted.state_policy) {
+                return Err(invalid(
+                    "retained rollback manifest differs from its original admission; supply an explicit pinned rollback target",
+                ));
+            }
             Ok((admitted, request))
         },
     )

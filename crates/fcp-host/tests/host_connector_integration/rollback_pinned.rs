@@ -225,6 +225,53 @@ impl RollbackFixture {
         );
         Ok(pid)
     }
+
+    async fn spawn_with_retained_deployment(
+        &self,
+    ) -> Result<HttpHostProcess, Box<dyn std::error::Error>> {
+        let public_key = capability_public_key_hex(&self.signing_key);
+        let mut host = HttpHostProcess::spawn_with_connectors_file(
+            vec![self.target.clone()],
+            &[("FCP_HOST_CAPABILITY_PUBLIC_KEY", public_key.as_str())],
+        )
+        .await?;
+        host.client =
+            build_http_client(reqwest::Client::builder().timeout(Duration::from_secs(20)))?;
+        let _: Value = http_post_json(
+            host.client.clone(),
+            format!("{}/rpc/connectors/apply-pinned", host.base_url),
+            json!({ "kind": "update", "connector": self.current }),
+        )
+        .await?;
+        let _: PinStateResponse = http_put_json(
+            host.client.clone(),
+            format!("{}/rpc/rollout/pin/{}", host.base_url, self.connector_id),
+            json!({ "version": CURRENT_VERSION }),
+        )
+        .await?;
+        let scheduled: RolloutOutcome = http_post_json(
+            host.client.clone(),
+            format!("{}/rpc/rollout/schedule", host.base_url),
+            json!({
+                "connector_id": self.connector_id.as_str(),
+                "version": CURRENT_VERSION,
+                "previous_version": TARGET_VERSION,
+                "policy": test_rollout_policy(),
+                "observed_at": Utc::now() - ChronoDuration::seconds(5),
+            }),
+        )
+        .await?;
+        assert_eq!(scheduled.record.state, LifecycleState::Canary);
+        Ok(host)
+    }
+}
+
+fn retained_fixture() -> Result<RollbackFixture, Box<dyn std::error::Error>> {
+    let mut fixture = RollbackFixture::new()?;
+    fixture.target["config"] = fixture.current["config"].clone();
+    fixture.target["env"] = fixture.current["env"].clone();
+    fixture.target_marker = fixture.current_marker.clone();
+    Ok(fixture)
 }
 
 async fn restart_from_inventory(
@@ -359,6 +406,101 @@ async fn pinned_rollback_replaces_the_process_and_persists_the_exact_target_for_
         DesiredRuntimeState::Enabled,
     )
     .await?;
+    Ok(())
+}
+
+#[fcp_async_core::runtime::test(flavor = "multi_thread")]
+async fn retained_deployment_restores_manual_and_health_rollbacks_across_host_restart()
+-> Result<(), Box<dyn std::error::Error>> {
+    for automatic in [false, true] {
+        let fixture = retained_fixture()?;
+        let mut host = fixture.spawn_with_retained_deployment().await?;
+        // Resolve history from durable state, after all old process handles died.
+        restart_from_inventory(&mut host, &fixture.signing_key).await?;
+        let original_pid = fixture.invoke_image(&host, false).await?;
+        if automatic {
+            let mut request = fixture.evaluation_request();
+            request.as_object_mut().unwrap().remove("rollback_target");
+            let response: fcp_host::RolloutEvaluateResponse = http_post_json(
+                host.client.clone(),
+                format!("{}/rpc/rollout/evaluate", host.base_url),
+                request,
+            )
+            .await?;
+            assert_eq!(response.outcome.decision, RolloutDecision::Rollback);
+            assert!(response.runtime_rollback.unwrap().runtime_restored);
+        } else {
+            let response: Value = http_post_json(
+                host.client.clone(),
+                format!("{}/rpc/rollout/rollback", host.base_url),
+                json!({
+                    "connector_id": fixture.connector_id.as_str(),
+                    "to_version": TARGET_VERSION,
+                }),
+            )
+            .await?;
+            assert_eq!(response["state"], "rolled_back");
+            assert_eq!(response["to_version"], TARGET_VERSION);
+        }
+        assert!(!Path::new(&format!("/proc/{original_pid}/exe")).exists());
+        assert_ne!(fixture.invoke_image(&host, true).await?, original_pid);
+        restart_from_inventory(&mut host, &fixture.signing_key).await?;
+        fixture.invoke_image(&host, true).await?;
+        assert_rollout_metadata(
+            &host,
+            &fixture,
+            TARGET_VERSION,
+            LifecycleState::RolledBack,
+            DesiredRuntimeState::Enabled,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[fcp_async_core::runtime::test(flavor = "multi_thread")]
+async fn retained_rollback_rejects_settings_manifest_and_executable_drift_before_retirement()
+-> Result<(), Box<dyn std::error::Error>> {
+    for changed in ["settings", "manifest", "executable"] {
+        let fixture = retained_fixture()?;
+        let host = fixture.spawn_with_retained_deployment().await?;
+        if changed == "settings" {
+            let mut config = fixture.current.clone();
+            config["config"]["tenant"] = json!("changed-since-previous-deployment");
+            let _: Value = http_post_json(
+                host.client.clone(),
+                format!("{}/rpc/connectors/apply-pinned", host.base_url),
+                json!({ "kind": "update", "connector": config }),
+            )
+            .await?;
+        } else {
+            let field = if changed == "manifest" { "manifest_path" } else { "binary" };
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(fixture.target[field].as_str().unwrap())?
+                .write_all(b"\n# changed after admission\n")?;
+        }
+        let original_pid = fixture.invoke_image(&host, false).await?;
+        let inventory_path = host.lifecycle_state_dir.path().join("connectors.json");
+        let lifecycle_path = host.lifecycle_state_dir.path().join("lifecycle-state.json");
+        let inventory_before = std::fs::read(&inventory_path)?;
+        let lifecycle_before = std::fs::read(&lifecycle_path)?;
+        let (status, error) = request_status_text(
+            host.client.clone(),
+            reqwest::Method::POST,
+            format!("{}/rpc/rollout/rollback", host.base_url),
+            Some(json!({
+                "connector_id": fixture.connector_id.as_str(),
+                "to_version": TARGET_VERSION,
+            })),
+            Some(admin_auth_headers()),
+        )
+        .await?;
+        assert!(!status.is_success(), "{changed}: {error}");
+        assert_eq!(std::fs::read(&inventory_path)?, inventory_before, "{changed}");
+        assert_eq!(std::fs::read(&lifecycle_path)?, lifecycle_before, "{changed}");
+        assert_eq!(fixture.invoke_image(&host, false).await?, original_pid, "{changed}");
+    }
     Ok(())
 }
 
@@ -741,7 +883,7 @@ async fn rollout_evaluation_refuses_missing_or_invalid_targets_before_deployment
         assert!(!status.is_success(), "{case}: {error}");
         assert_ne!(status, reqwest::StatusCode::NOT_FOUND, "missing evaluate route");
         if case == "missing target" {
-            assert!(error.contains("verified executable and inventory restoration is unavailable"));
+            assert!(error.contains("no retained pinned deployment matches the rollback version"));
         }
         assert_eq!(std::fs::read(inventory_path)?, inventory_before, "{case}");
         assert_eq!(std::fs::read(lifecycle_path)?, lifecycle_before, "{case}");

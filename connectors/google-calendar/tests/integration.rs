@@ -656,7 +656,7 @@ async fn client_list_events() {
         .unwrap();
     assert_eq!(result.items.len(), 2);
     let requests = server.received_requests().await.unwrap();
-    assert_eq!(requests[0].url.query(), None);
+    assert_eq!(requests[0].url.query_pairs().count(), 0);
 }
 
 #[fcp_async_core::runtime::test]

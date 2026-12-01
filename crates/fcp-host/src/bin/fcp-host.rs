@@ -212,6 +212,8 @@ mod native_framing;
 mod native_rpc;
 #[path = "fcp-host/native_stream.rs"]
 mod native_stream;
+#[path = "fcp-host/rollout_history.rs"]
+mod rollout_history;
 #[path = "fcp-host/session.rs"]
 mod session;
 #[path = "fcp-host/telegram_restart.rs"]
@@ -4677,6 +4679,7 @@ impl SubprocessRegistry {
         let prepared = self
             .prepare_configs_with_lifecycle(configs, lifecycle)
             .await?;
+        rollout_history::remember(self, &prepared, lifecycle).await?;
         self.publish_configs(prepared).await
     }
 
@@ -4693,6 +4696,7 @@ impl SubprocessRegistry {
         let prepared = self
             .prepare_configs_with_lifecycle(next.to_vec(), lifecycle)
             .await?;
+        rollout_history::remember(self, &prepared, lifecycle).await?;
         let staged = stage_connector_configs_file(path, next)?;
         // Opening the directory is fallible. Do that before publishing anything.
         #[cfg(unix)]
@@ -10061,8 +10065,8 @@ struct RolloutEvaluateRequest {
     policy: RolloutPolicy,
     #[serde(default)]
     observed_at: Option<DateTime<Utc>>,
-    /// Complete pinned inventory, used only when the policy selects rollback.
-    /// This request does not retain automatic deployment history.
+    /// Optional explicit pinned inventory for rollback. When absent, the host
+    /// selects a retained prior artifact with matching runtime settings.
     #[serde(default)]
     rollback_target: Option<ManagedConnectorConfig>,
 }
@@ -21063,8 +21067,19 @@ async fn rollout_evaluate_before(
             runtime_rollback: None,
         }),
         RolloutEvaluation::RollbackRequired(required) => {
-            let connector = rollback_target.ok_or_else(|| required.unavailable_error())?;
             required.require_automatic_rollback()?;
+            let (connector, binding) = match rollback_target {
+                Some(connector) => (connector, None),
+                None => {
+                    let (connector, binding) = rollout_history::select(
+                        state,
+                        connector_id,
+                        required.target_version(),
+                    )
+                    .await?;
+                    (connector, Some(binding))
+                }
+            };
             let request = fcp_host::ConnectorPinnedRollbackRequest {
                 connector_id: connector_id.to_string(),
                 to_version: required.target_version().clone(),
@@ -21072,7 +21087,7 @@ async fn rollout_evaluate_before(
                 reason: Some(required.reason()),
             };
             let (completed, _transaction) =
-                verified_rollback::restore(state, request, deadline, transaction).await?;
+                verified_rollback::restore(state, request, deadline, transaction, binding).await?;
             let outcome = state.rollout.complete_runtime_rollback(
                 *required,
                 completed.record,
@@ -21103,7 +21118,7 @@ async fn rollout_manual_rollback_handler(
     let RollbackRequest {
         connector_id,
         to_version,
-        reason: _reason,
+        reason,
     } = request;
     let connector_id = parse_connector_id(&connector_id)?;
     ensure_registered_connector(&state, &connector_id).await?;
@@ -21115,44 +21130,24 @@ async fn rollout_manual_rollback_handler(
         "processing rollout manual rollback request"
     );
 
-    let current = state
-        .lifecycle
-        .get(&connector_id)
+    let restored = rollout_history::rollback(&state, connector_id.clone(), to_version, reason)
         .await
-        .map_err(|e| map_host_error(map_lifecycle_host_error(e)))?
-        .ok_or_else(|| {
-            map_host_error(HostError::Unavailable(format!(
-                "connector '{connector_id}' has no rollout state to roll back"
-            )))
-        })?;
-    let from_version = current.version.clone();
-    let rollback_target = current.previous_version.clone().ok_or_else(|| {
-        map_host_error(HostError::Unavailable(format!(
-            "connector '{connector_id}' has no rollback target for the current rollout state"
-        )))
-    })?;
-    if rollback_target != to_version {
-        return Err(map_host_error(HostError::InvalidFilter(format!(
-            "requested rollback target '{to_version}' does not match current rollback target '{rollback_target}'"
-        ))));
-    }
-
-    // Config revisions retain connector settings, not an executable and its
-    // complete admitted inventory. Never turn that metadata into a claim that
-    // the running deployment was restored, or repin a runtime we did not load.
-    let error = HostError::Unavailable(format!(
-        "connector '{connector_id}' cannot roll back from v{from_version} to v{to_version}: verified executable and inventory restoration is unavailable; retained config revisions contain settings only. Restore a verified prior deployment through managed inventory before rescheduling. Lifecycle state and version pins were not changed"
-    ));
-    tracing::warn!(
-        event = "rollout_manual_rollback_error",
+        .map_err(map_host_error)?;
+    tracing::info!(
+        event = "rollout_manual_rollback_completed",
         connector_id = %connector_id,
-        from_version = %from_version,
-        to_version = %to_version,
-        error = %error,
+        from_version = %restored.from_version,
+        to_version = %restored.to_version,
         duration_ms = started_at.elapsed().as_millis() as u64,
-        "rollout manual rollback request refused"
+        "retained connector deployment restored"
     );
-    Err(map_host_error(error))
+    Ok(Json(RollbackResponse {
+        connector_id: restored.connector_id,
+        state: restored.state,
+        from_version: restored.from_version,
+        to_version: restored.to_version,
+        message: restored.message,
+    }))
 }
 
 async fn rollout_status_handler(

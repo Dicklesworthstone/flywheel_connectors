@@ -6052,10 +6052,8 @@ async fn fcp_host_binary_automatic_rollback_refuses_without_runtime_restoration(
     )
     .await?;
     assert_eq!(status, reqwest::StatusCode::SERVICE_UNAVAILABLE);
-    assert!(error.contains("verified executable and inventory restoration is unavailable"));
-    assert!(error.contains("consecutive_failures_exceeded"));
-    assert!(error.contains("v1.0.0"));
-    assert!(error.contains("managed inventory"));
+    assert!(error.contains("no retained pinned deployment matches the rollback version"));
+    assert!(error.contains("supply an explicit pinned rollback target"));
     assert_eq!(std::fs::read(&connectors_file)?, inventory_bytes);
     assert_eq!(std::fs::read(&lifecycle_file)?, lifecycle_bytes);
 
@@ -6238,12 +6236,8 @@ async fn fcp_host_binary_manual_rollback_refuses_without_runtime_restoration()
     )
     .await?;
     assert_eq!(rollback_status, reqwest::StatusCode::SERVICE_UNAVAILABLE);
-    assert!(
-        rollback_error.contains("verified executable and inventory restoration is unavailable")
-    );
-    assert!(rollback_error.contains("retained config revisions contain settings only"));
-    assert!(rollback_error.contains("v1.0.0"));
-    assert!(rollback_error.contains("managed inventory"));
+    assert!(rollback_error.contains("no retained pinned deployment matches the rollback version"));
+    assert!(rollback_error.contains("supply an explicit pinned rollback target"));
     assert_eq!(std::fs::read(&connectors_file)?, inventory_bytes);
     assert_eq!(std::fs::read(&lifecycle_file)?, lifecycle_bytes);
 

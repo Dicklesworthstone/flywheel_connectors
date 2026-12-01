@@ -2976,14 +2976,28 @@ the response alone cannot establish whether finalization committed. The CLI
 does not automatically retry rollback. Keep the pinned source artifact and
 manifest available: a new host process admits them again from the saved paths.
 
-Rollback without `--target-config`, and automatic health evaluations that require
-rollback, still return HTTP 503 before changing lifecycle state or version pins.
-Saved configuration revisions cannot supply missing executable history. Healthy
-rollout promotion and hold decisions remain available.
+Managed inventory updates and reloads retain artifact references for outgoing
+pinned, explicitly versioned stateless deployments. With that history,
+`fwc rollout rollback github --to 1.2.2` selects the recorded prior version, and
+automatic health evaluation selects it when `auto_rollback` permits restoration.
+Both paths use the same verified executable admission and durable runtime
+restoration described above. Supplying `rollback_target` to the evaluation API
+selects an explicit complete inventory target.
+
+Automatic selection requires the current arguments, environment, configuration,
+zones, operation policy, prewarm policy, and remaining runtime settings to match
+the retained settings digest. Changes to those settings require an explicit
+`--target-config`. The host also checks the exact retained manifest digest and
+executable pin before starting the target. Keep versioned artifact paths available
+on the host through the rollback period. History survives host restart and retains
+the latest four versions per connector, bounded to 128 records overall. It stores
+artifact references and digests privately, including a canonical settings digest,
+and excludes these records from administrative snapshot exports. Missing or
+evicted history requires an explicit pinned target.
 
 On Linux, native runtime admission retains the selected executable in a kernel-sealed memory file. On-demand launches, warm-pool replenishment, and lifecycle disable/enable or restart reuse those exact bytes and their admitted manifest authority. Replacing or rewriting the configured binary does not change running or replacement workers. Explicit inventory preview/apply detects binary changes at an unchanged path; apply captures the replacement, including when the connector is dormant. A failed capture preserves the prior inventory. Host-only operation-policy edits still retain an existing native runtime and its image.
 
-Linux native admission accepts executable regular ELF files up to 256 MiB and requires executable memfd support, immutable-byte seals, descriptor-bound execute access through `faccessat2` (Linux 5.8+), and access to `/proc/self/fd`. Source mode, ACL, and mount execution restrictions remain enforced. Missing kernel support or policy that prohibits executable memfds causes launch to fail before a connector starts; the host does not fall back to the mutable binary path. Executable names are resolved once through the managed `PATH` or the host's inherited `PATH`. The current process wrapper passes the descriptor path as `argv[0]`, so native executables must not depend on their invocation filename to select behavior. This retention is process-local, does not pin dynamic loaders/shared libraries or establish publisher trust, and does not retain deployment history automatically. macOS and Windows keep their existing native launch behavior; the retained-byte guarantee currently applies to Linux only.
+Linux native admission accepts executable regular ELF files up to 256 MiB and requires executable memfd support, immutable-byte seals, descriptor-bound execute access through `faccessat2` (Linux 5.8+), and access to `/proc/self/fd`. Source mode, ACL, and mount execution restrictions remain enforced. Missing kernel support or policy that prohibits executable memfds causes launch to fail before a connector starts; the host does not fall back to the mutable binary path. Executable names are resolved once through the managed `PATH` or the host's inherited `PATH`. The current process wrapper passes the descriptor path as `argv[0]`, so native executables must not depend on their invocation filename to select behavior. This retention is process-local and does not pin dynamic loaders/shared libraries or establish publisher trust. The rollout history described above records admitted artifact references separately. macOS and Windows keep their existing native launch behavior; the retained-byte guarantee currently applies to Linux only.
 
 After every rollout or managed deployment restoration, re-check `rollout status`, `status`, `doctor`, and `mesh explain-availability`. If the active node degrades, promote the staged standby peer deliberately rather than assuming automatic lease handoff or automatic state convergence.
 

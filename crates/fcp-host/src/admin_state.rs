@@ -35,12 +35,15 @@ use crate::{
 mod capability_usage;
 mod mesh_invocations;
 mod native_checkpoint;
+mod retained_deployments;
 mod telegram_restart;
 mod usage_budget;
 pub use capability_usage::InvocationResponseBudget;
 use capability_usage::{CapabilityUsageLedger, CapabilityUsageScope};
 pub use mesh_invocations::*;
 pub use native_checkpoint::*;
+pub use retained_deployments::RetainedDeployment;
+use retained_deployments::RetainedDeployments;
 pub use telegram_restart::*;
 
 const HOST_ADMIN_STATE_SNAPSHOT_VERSION: u32 = 1;
@@ -3802,6 +3805,8 @@ pub struct HostAdminStateSnapshot {
     invocations: Vec<InvocationRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     mesh_invocations: Vec<MeshInvocationRecord>,
+    #[serde(default, skip_serializing_if = "RetainedDeployments::is_empty")]
+    retained_deployments: RetainedDeployments,
     #[serde(default, skip_serializing_if = "CapabilityUsageLedger::is_empty")]
     capability_usage: CapabilityUsageLedger,
     #[serde(
@@ -3845,6 +3850,7 @@ impl Default for HostAdminStateSnapshot {
             simulate_receipts: Vec::new(),
             invocations: Vec::new(),
             mesh_invocations: Vec::new(),
+            retained_deployments: RetainedDeployments::default(),
             capability_usage: CapabilityUsageLedger::default(),
             zone_budget_usage: crate::budget::BudgetTracker::default(),
             next_invocation_attempt_id: initial_invocation_attempt_id(),
@@ -4896,12 +4902,15 @@ impl HostAdminStateStore {
     ///
     /// Returns an error if the snapshot cannot be serialized.
     pub async fn export_snapshot_json(&self) -> Result<Value, LifecycleError> {
-        let mut exported =
-            serde_json::to_value(self.state.read().await.clone()).map_err(|err| {
-                LifecycleError::Persistence {
-                    reason: format!("could not serialize admin state export: {err}"),
-                }
-            })?;
+        let mut snapshot = self.state.read().await.clone();
+        // Rollback artifact locations and settings fingerprints stay private
+        // to durable custody and must not enter admin diagnostics or logs.
+        snapshot.retained_deployments = RetainedDeployments::default();
+        let mut exported = serde_json::to_value(snapshot).map_err(|err| {
+            LifecycleError::Persistence {
+                reason: format!("could not serialize admin state export: {err}"),
+            }
+        })?;
         // Generic checkpoint state is opaque connector-owned data. Keep the
         // custody identity visible, but never echo its payload into diagnostics.
         if let Some(connectors) = exported
