@@ -238,8 +238,8 @@ struct CheckpointState {
     /// Unbound legacy invocations remain ineligible for reconciliation.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     invocation_journal: BTreeMap<String, InvocationJournalEntry>,
-    /// Original uncertain and unattempted suffix records remain evidence even
-    /// after a separate host observation establishes completion.
+    /// Original refusals, uncertain outcomes and unattempted suffix records
+    /// remain evidence after explicit continuation or verified reconciliation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     retained_step_results: Vec<Value>,
 }
@@ -322,12 +322,13 @@ impl RunCheckpoint {
         Ok(checkpoint)
     }
 
-    /// Resume a matching successful prefix. A pending invocation or any failed,
-    /// denied, blocked, or unknown step requires reconciliation outside resume.
+    /// Resume a matching confirmed prefix. Explicit continuation can retry a
+    /// preflight refusal only when neither it nor any stopped successor has a
+    /// dispatch reservation. Prior results and refusal evidence remain intact.
     ///
     /// # Errors
-    /// Refuses corrupt or incompatible evidence, concurrent writers, completed
-    /// runs, uncertain effects, clock rollback, and expired deadlines.
+    /// Refuses changed bindings, expired budgets, pending or uncertain effects,
+    /// prior failed invocations, and completed successful executions.
     pub fn resume(path: &Path, binding: &RunBinding) -> Result<Self> {
         Self::resume_at(path, binding, now_ms()?)
     }
@@ -336,7 +337,7 @@ impl RunCheckpoint {
         binding.validate()?;
         let path = absolute_path(path)?;
         let lock = acquire_lock(&path)?;
-        let state = read_checkpoint(&path)?;
+        let mut state = read_checkpoint(&path)?;
         ensure!(
             &state.binding == binding,
             "workflow checkpoint scope changed; plan, operation contracts, host and zone must match"
@@ -345,12 +346,42 @@ impl RunCheckpoint {
             state.pending.is_none(),
             "workflow checkpoint contains an uncertain invocation; inspect its retained request before resuming"
         );
+        remaining_at(&state, now)?;
+        if let Some(index) = state
+            .snapshot
+            .step_results
+            .iter()
+            .position(|record| !confirmed_record(record))
+        {
+            ensure!(
+                retryable_preflight_refusal(&state.snapshot.step_results[index])
+                    && state.snapshot.step_results[index + 1..]
+                        .iter()
+                        .all(unattempted_stopped_record)
+                    && state.binding.execution_order[index..]
+                        .iter()
+                        .all(|id| !state.invocation_journal.contains_key(id)),
+                "workflow resume requires a preflight refusal without a dispatch reservation and only unattempted stopped successors"
+            );
+            let archived_count = state.snapshot.step_results.len() - index;
+            ensure!(
+                state.retained_step_results.len().saturating_add(archived_count)
+                    <= MAX_CHECKPOINT_STEPS * 2,
+                "workflow checkpoint continuation evidence capacity exhausted"
+            );
+            // Keep opening read-only: the caller still checks saved outputs
+            // and its requested run key. The next durable write includes both
+            // this archive and the fresh pending fence before invocation I/O.
+            let archived = state.snapshot.step_results.split_off(index);
+            state.retained_step_results.extend(archived);
+            state.completed = false;
+        }
         validate_snapshot(&state.binding, &state.snapshot, true)?;
+        validate_reconciliation_state(&state)?;
         ensure!(
             !state.completed,
             "workflow checkpoint already records a completed run"
         );
-        remaining_at(&state, now)?;
         Ok(Self {
             path,
             _lock: lock,
@@ -405,8 +436,9 @@ impl RunCheckpoint {
                 .all(confirmed_record)
     }
 
-    /// Original uncertain outcomes and the unattempted suffix removed from the
-    /// resumable prefix. Their bytes remain part of the checksummed checkpoint.
+    /// Original preflight refusals, uncertain outcomes and unattempted suffix
+    /// records removed from the resumable prefix. Their bytes remain retained
+    /// in the checksummed checkpoint when continuation is durably reserved.
     #[must_use]
     pub fn retained_step_results(&self) -> &[Value] {
         &self.state.retained_step_results
@@ -760,7 +792,8 @@ impl RunCheckpoint {
     }
 
     /// Save the entire finished prefix, including failure evidence, before the
-    /// next step can run. Only successful prefixes will be accepted by resume.
+    /// next step can run. Only confirmed progress and proven preflight refusals
+    /// can be continued; a failed invocation never grants replay.
     ///
     /// # Errors
     /// Refuses a changed prefix/output, missing pending settlement, widened
@@ -1030,6 +1063,31 @@ fn confirmed_record(record: &Value) -> bool {
     )
 }
 
+/// Only the first preflight attempt can fail without a dispatched operation.
+/// A later retry's denial still retains the earlier invocation and is fenced.
+fn retryable_preflight_refusal(record: &Value) -> bool {
+    record["invoke_attempted"] == false
+        && record["current_attempt_invoked"] == false
+        && record["attempt"].as_u64() == Some(1)
+        && record["attempts"].as_array().is_some_and(Vec::is_empty)
+        && record["attempted"] != true
+        && record["execution_fence_retained"] != true
+        && record["execution_deadline_elapsed"] != true
+        && record.get("response").is_none()
+        && record.get("outcome").is_none()
+        && record["request_id"].as_str().is_some_and(|id| {
+            valid_label(id) && id.len() <= MAX_REQUEST_ID_BYTES
+        })
+        && record["idempotency_key"].as_str().is_some_and(valid_label)
+        && ((record["status"] == "denied"
+            && record["preflight"]["allowed"] == false
+            && record["error"]["type"] == "policy-denied")
+            || (record["status"] == "error"
+                && record["reason"] == "preflight-unavailable"
+                && record["preflight"].is_null()
+                && record["error"].is_null()))
+}
+
 fn unattempted_stopped_record(record: &Value) -> bool {
     record["status"] == "blocked"
         && record["reason"] == "execution-stopped"
@@ -1039,6 +1097,9 @@ fn unattempted_stopped_record(record: &Value) -> bool {
         && record["idempotency_key"].is_null()
         && record["response"].is_null()
         && record["attempts"].is_null()
+        && record["outcome"].is_null()
+        && record["error"].is_null()
+        && record["execution_fence_retained"] != true
 }
 
 fn uncertain_record(record: &Value) -> bool {
@@ -1235,8 +1296,10 @@ fn validate_reconciliation_state(state: &CheckpointState) -> Result<()> {
             record["id"]
                 .as_str()
                 .is_some_and(|id| { state.binding.execution_order.iter().any(|step| step == id) })
-                && (uncertain_record(record) || unattempted_stopped_record(record)),
-            "workflow retained reconciliation evidence is invalid"
+                && (uncertain_record(record)
+                    || unattempted_stopped_record(record)
+                    || retryable_preflight_refusal(record)),
+            "workflow retained continuation or reconciliation evidence is invalid"
         );
     }
     Ok(())
@@ -1983,6 +2046,201 @@ mod tests {
                 .attempt,
             2
         );
+    }
+
+    fn preflight_refusal(step: &str, unavailable: bool) -> Value {
+        let mut record = json!({
+            "id": step,
+            "operation": "github.create_issue",
+            "status": if unavailable { "error" } else { "denied" },
+            "request_id": format!("request-{step}"),
+            "idempotency_key": format!("key-{step}"),
+            "invoke_attempted": false,
+            "current_attempt_invoked": false,
+            "attempt": 1,
+            "attempts": [],
+        });
+        if unavailable {
+            record["reason"] = json!("preflight-unavailable");
+        } else {
+            record["preflight"] = json!({"allowed":false});
+            record["error"] = json!({"type":"policy-denied"});
+        }
+        record
+    }
+
+    fn create_three_step_checkpoint(directory: &TempDir, command: &str) -> RunCheckpoint {
+        let binding = RunBinding::new(
+            command,
+            &json!({"plan":"three-effects"}),
+            "http://127.0.0.1:8787",
+            "z:work",
+            &["fetch".to_owned(), "notify".to_owned(), "confirm".to_owned()],
+        )
+        .unwrap();
+        RunCheckpoint::create_at(
+            &directory.path().join("run.json"),
+            binding,
+            "original-run-key".to_owned(),
+            Some(1_000),
+            START,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn explicit_resume_archives_preflight_refusal_and_continues_only_the_unattempted_suffix() {
+        for command in ["pipeline", "recipe"] {
+            for unavailable in [false, true] {
+                let directory = TempDir::new().unwrap();
+                let mut checkpoint = create_three_step_checkpoint(&directory, command);
+                let (mut records, mut outputs) = finish_first(&mut checkpoint);
+                let original_prefix = records.clone();
+                let original_outputs = outputs.clone();
+                let refusal = preflight_refusal("notify", unavailable);
+                let mut withheld = stopped("confirm");
+                withheld["blocked_by"] = json!(["notify"]);
+                let archived = vec![refusal.clone(), withheld.clone()];
+                records.extend(archived.clone());
+                checkpoint
+                    .save_snapshot_at(&records, &outputs, Some(700), true, START + 300)
+                    .unwrap();
+                let path = checkpoint.path.clone();
+                let binding = checkpoint.state.binding.clone();
+                let before = fs::read(&path).unwrap();
+                drop(checkpoint);
+
+                let mut resumed = RunCheckpoint::resume_at(&path, &binding, START + 400).unwrap();
+                assert_eq!(resumed.run_key(), "original-run-key");
+                assert_eq!(resumed.snapshot().step_results, original_prefix);
+                assert_eq!(resumed.snapshot().outputs, original_outputs);
+                assert_eq!(resumed.retained_step_results(), archived);
+                assert_eq!(remaining_at(&resumed.state, START + 400).unwrap(), Some(600));
+                assert!(!resumed.completed());
+                assert_eq!(fs::read(&path).unwrap(), before, "open alone remains read-only");
+                assert!(resumed.mark_pending_at(
+                    pending("fetch", 1), Some(600), START + 400
+                ).is_err(), "the successful effect cannot run again");
+
+                resumed
+                    .mark_pending_at(pending("notify", 1), Some(500), START + 500)
+                    .unwrap();
+                let persisted = read_checkpoint(&path).unwrap();
+                assert_eq!(persisted.retained_step_results, archived);
+                assert_eq!(persisted.snapshot.step_results, original_prefix);
+                assert_eq!(persisted.pending.unwrap().step_id, "notify");
+                assert_eq!(persisted.expires_at_ms, Some(START + 1_000));
+
+                records = original_prefix;
+                records.push(success("notify", json!({"accepted":true})));
+                outputs.insert("notify".to_owned(), json!({"accepted":true}));
+                resumed
+                    .save_snapshot_at(&records, &outputs, Some(400), false, START + 600)
+                    .unwrap();
+                resumed
+                    .mark_pending_at(pending("confirm", 1), Some(300), START + 700)
+                    .unwrap();
+                records.push(success("confirm", json!({"confirmed":true})));
+                outputs.insert("confirm".to_owned(), json!({"confirmed":true}));
+                resumed
+                    .save_snapshot_at(&records, &outputs, Some(200), true, START + 800)
+                    .unwrap();
+                assert!(resumed.completed());
+                assert_eq!(resumed.retained_step_results(), archived);
+                drop(resumed);
+                assert!(RunCheckpoint::resume_at(&path, &binding, START + 900).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn preflight_continuation_refuses_bound_attempts_or_nonstopped_successors() {
+        for case in [
+            "reservation", "prior-attempt", "response", "unknown",
+            "missing-proof", "later-success", "later-error",
+        ] {
+            let directory = TempDir::new().unwrap();
+            let mut checkpoint = create_three_step_checkpoint(&directory, "pipeline");
+            let (mut records, mut outputs) = finish_first(&mut checkpoint);
+            if case == "reservation" {
+                bind_pending(&mut checkpoint, "notify");
+            }
+            let mut refusal = preflight_refusal("notify", false);
+            match case {
+                "prior-attempt" => {
+                    refusal["attempt"] = json!(2);
+                    refusal["attempts"] = json!([{"status":"error"}]);
+                }
+                "response" => refusal["response"] = Value::Null,
+                "unknown" => refusal["outcome"] = json!("outcome_unknown"),
+                "missing-proof" => {
+                    refusal.as_object_mut().unwrap().remove("current_attempt_invoked");
+                }
+                _ => {}
+            }
+            records.push(refusal);
+            if case == "later-success" {
+                checkpoint
+                    .save_snapshot_at(&records, &outputs, Some(600), false, START + 400)
+                    .unwrap();
+                checkpoint
+                    .mark_pending_at(pending("confirm", 1), Some(500), START + 500)
+                    .unwrap();
+                records.push(success("confirm", json!({"already_done":true})));
+                outputs.insert("confirm".to_owned(), json!({"already_done":true}));
+            } else if case == "later-error" {
+                records.push(json!({
+                    "id":"confirm", "status":"error", "reason":"invalid-input-payload",
+                    "invoke_attempted":false,
+                }));
+            } else {
+                records.push(stopped("confirm"));
+            }
+            checkpoint
+                .save_snapshot_at(&records, &outputs, Some(400), true, START + 600)
+                .unwrap();
+            let path = checkpoint.path.clone();
+            let binding = checkpoint.state.binding.clone();
+            let before = fs::read(&path).unwrap();
+            drop(checkpoint);
+            assert!(RunCheckpoint::resume_at(&path, &binding, START + 700).is_err(), "{case}");
+            assert_eq!(fs::read(&path).unwrap(), before, "{case}");
+        }
+    }
+
+    #[test]
+    fn preflight_continuation_never_renews_authority_or_exhausted_evidence_capacity() {
+        for case in ["deadline", "clock-rollback", "binding", "evidence-capacity"] {
+            let directory = TempDir::new().unwrap();
+            let mut checkpoint = create_three_step_checkpoint(&directory, "pipeline");
+            let (mut records, outputs) = finish_first(&mut checkpoint);
+            records.push(preflight_refusal("notify", false));
+            records.push(stopped("confirm"));
+            checkpoint
+                .save_snapshot_at(&records, &outputs, Some(700), true, START + 300)
+                .unwrap();
+            if case == "evidence-capacity" {
+                let mut full = checkpoint.state.clone();
+                full.retained_step_results = vec![
+                    preflight_refusal("notify", false); MAX_CHECKPOINT_STEPS * 2
+                ];
+                checkpoint.persist(full, false).unwrap();
+            }
+            let path = checkpoint.path.clone();
+            let mut binding = checkpoint.state.binding.clone();
+            if case == "binding" {
+                binding.zone = "z:other".to_owned();
+            }
+            let before = fs::read(&path).unwrap();
+            drop(checkpoint);
+            let now = match case {
+                "deadline" => START + 1_000,
+                "clock-rollback" => START + 299,
+                _ => START + 400,
+            };
+            assert!(RunCheckpoint::resume_at(&path, &binding, now).is_err(), "{case}");
+            assert_eq!(fs::read(&path).unwrap(), before, "{case}");
+        }
     }
 
     #[test]

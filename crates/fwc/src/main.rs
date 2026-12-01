@@ -32733,6 +32733,7 @@ struct LivePipelineExecutionResult {
     denied_steps: usize,
     error_steps: usize,
     step_results: Vec<Value>,
+    retained_step_results: Vec<Value>,
     outputs: BTreeMap<String, Value>,
     failure: Option<DispatchOutcome>,
 }
@@ -34999,6 +35000,9 @@ fn execute_live_pipeline_plan(
         denied_steps,
         error_steps,
         step_results,
+        retained_step_results: checkpoint.as_ref().map_or_else(Vec::new, |checkpoint| {
+            checkpoint.retained_step_results().to_vec()
+        }),
         outputs: step_outputs,
         failure,
     })
@@ -35349,6 +35353,7 @@ fn recipe_run_dispatch(
             "denied_steps": execution.denied_steps,
             "error_steps": execution.error_steps,
             "steps": execution.step_results,
+            "retained_step_results": execution.retained_step_results,
             "outputs": execution.outputs,
         },
         "next_actions": [
@@ -35899,6 +35904,7 @@ fn pipeline_run_dispatch(
             "denied_steps": execution.denied_steps,
             "error_steps": execution.error_steps,
             "steps": execution.step_results,
+            "retained_step_results": execution.retained_step_results,
             "outputs": execution.outputs,
         },
         "next_actions": [
@@ -61002,6 +61008,140 @@ input = { query = "{{steps.first-read.output.title}}" }
                 assert!(execution["outputs"].get("second-read").is_none());
             }
         }
+    }
+
+    #[test]
+    fn execute_pipeline_resume_retries_preflight_without_replaying_completed_effects() {
+        let tempdir = TempDir::new().unwrap();
+        let _history = super::install_test_history_path(tempdir.path().join("history.jsonl"));
+        let path = tempdir.path().join("recover-effects.toml");
+        fs::write(&path, r#"
+[pipeline]
+name = "recover-effects"
+timeout_ms = 120000
+
+[[steps]]
+id = "first-effect"
+operation = "github.create_issue"
+input = { title = "first effect" }
+
+[[steps]]
+id = "second-effect"
+operation = "github.create_issue"
+depends_on = ["first-effect"]
+input = { title = "{{steps.first-effect.output.title}}" }
+
+[[steps]]
+id = "third-effect"
+operation = "github.create_issue"
+depends_on = ["second-effect"]
+input = { title = "{{steps.second-effect.output.title}}" }
+"#).unwrap();
+        let connector = mock_connector_summary_custom_json(
+            "fcp.github:enterprise:v1", "GitHub", 1, "risky"
+        );
+        let tool = mock_tool_descriptor_json(
+            "github.create_issue", "github.write", "high", "risky", "strict", Some("none"),
+            json!({
+                "type":"object", "properties":{"title":{"type":"string"}},
+                "required":["title"], "additionalProperties":false,
+            }),
+            json!({"type":"object"}),
+        );
+        let catalog = vec![
+            (
+                "POST /rpc/discover".to_owned(),
+                mock_discovery_response_with_connectors(vec![connector.clone()]),
+            ),
+            (
+                "GET /rpc/introspect/fcp.github:enterprise:v1".to_owned(),
+                mock_introspection_response_with_tools(connector, vec![tool]),
+            ),
+        ];
+        let mut routes = catalog.clone();
+        routes.extend([
+            ("POST /rpc/preflight".to_owned(), mock_preflight_response_json(true)),
+            ("POST /rpc/invoke".to_owned(), mock_invoke_response_json(json!({
+                "number":1, "title":"created-first",
+            }))),
+            ("POST /rpc/preflight".to_owned(), mock_preflight_response_json(false)),
+        ]);
+        routes.extend(catalog);
+        for (number, title) in [(2, "created-second"), (3, "created-third")] {
+            routes.extend([
+                ("POST /rpc/preflight".to_owned(), mock_preflight_response_json(true)),
+                ("POST /rpc/invoke".to_owned(), mock_invoke_response_json(json!({
+                    "number":number, "title":title,
+                }))),
+            ]);
+        }
+        let (host, server, log) = spawn_mock_host_sequence_with_body_log(routes);
+        let checkpoint_path = tempdir.path().join("effects.checkpoint.json");
+        let checkpoint_text = checkpoint_path.display().to_string();
+        let path_text = path.display().to_string();
+        let token = test_capability_token_arg();
+        let (first_exit, first) = execute_json(&[
+            "fwc", "--json", "--host", &host, "pipeline", "run", &path_text,
+            "--checkpoint", &checkpoint_text, "--zone", "z:work",
+            "--idempotency-key", "recover-effects-run", "--capability-token", &token,
+        ]);
+        assert_eq!(first_exit, CliExitCode::PolicyDenied.into(), "{first}");
+        assert_eq!(first["execution"]["executed_steps"], 1);
+        assert_eq!(first["execution"]["steps"][1]["status"], "denied");
+        assert_eq!(first["execution"]["steps"][1]["invoke_attempted"], false);
+        assert_eq!(first["execution"]["steps"][2]["reason"], "execution-stopped");
+        assert_eq!(first["execution"]["steps"][2]["attempted"], false);
+        let initial_checkpoint: Value =
+            serde_json::from_slice(&fs::read(&checkpoint_path).unwrap()).unwrap();
+
+        let (resume_exit, resumed) = execute_json(&[
+            "fwc", "--json", "--host", &host, "pipeline", "run", &path_text,
+            "--resume", &checkpoint_text, "--zone", "z:work",
+            "--idempotency-key", "recover-effects-run", "--capability-token", &token,
+        ]);
+        server.join().unwrap();
+        assert_eq!(resume_exit, CliExitCode::Success.into(), "{resumed}");
+        let execution = &resumed["execution"];
+        assert_eq!(execution["resumed_steps"], 1);
+        assert_eq!(execution["executed_steps"], 2);
+        assert_eq!(execution["idempotency_key"], "recover-effects-run");
+        assert_eq!(execution["steps"][0], first["execution"]["steps"][0]);
+        assert_eq!(execution["outputs"]["first-effect"], first["execution"]["outputs"]["first-effect"]);
+        assert_eq!(execution["outputs"]["second-effect"]["number"], 2);
+        assert_eq!(execution["outputs"]["third-effect"]["number"], 3);
+        assert_eq!(
+            execution["retained_step_results"],
+            json!([first["execution"]["steps"][1], first["execution"]["steps"][2]])
+        );
+        let final_checkpoint: Value =
+            serde_json::from_slice(&fs::read(&checkpoint_path).unwrap()).unwrap();
+        assert_eq!(final_checkpoint["state"]["binding"], initial_checkpoint["state"]["binding"]);
+        assert_eq!(final_checkpoint["state"]["run_key"], initial_checkpoint["state"]["run_key"]);
+        assert!(
+            final_checkpoint["state"]["expires_at_ms"].as_u64().unwrap()
+                <= initial_checkpoint["state"]["expires_at_ms"].as_u64().unwrap(),
+            "continuation cannot renew the original deadline"
+        );
+        assert_eq!(
+            final_checkpoint["state"]["retained_step_results"],
+            execution["retained_step_results"]
+        );
+        let requests = log.lock().unwrap();
+        assert_eq!(requests.len(), 11);
+        let invoked: Vec<Value> = requests.iter()
+            .filter(|(route, _)| route == "POST /rpc/invoke")
+            .map(|(_, body)| serde_json::from_str(body).unwrap())
+            .collect();
+        assert_eq!(invoked.len(), 3);
+        assert_eq!(invoked[0]["input"], json!({"title":"first effect"}));
+        assert_eq!(invoked[1]["input"], json!({"title":"created-first"}));
+        assert_eq!(invoked[2]["input"], json!({"title":"created-second"}));
+        let denied: Value = serde_json::from_str(&requests[4].1).unwrap();
+        let retry: Value = serde_json::from_str(&requests[7].1).unwrap();
+        assert_eq!(denied["request_id"], retry["request_id"]);
+        assert_eq!(retry["request_id"], invoked[1]["id"]);
+        assert_eq!(retry["params"], denied["params"]);
+        assert!(!serde_json::to_string(&final_checkpoint).unwrap().contains(&token));
     }
 
     #[test]
