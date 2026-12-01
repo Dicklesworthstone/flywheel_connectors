@@ -21,6 +21,7 @@ use crate::types::{
     ProviderApiFamily, ProviderApiPathMode, ProviderAuth, ProviderConfig, ProviderHttpHeader,
     ProviderReadiness, ProviderStatus, ProviderUsage, RoutingDecision, RoutingStrategy,
     built_in_gateway_provider_descriptors, gateway_provider_descriptor, llm_router_host_is_allowed,
+    provider_dispatch_contract,
 };
 
 const MANIFEST_TOML: &str = include_str!("../manifest.toml");
@@ -142,11 +143,21 @@ impl LlmRouterConnector {
                     },
                     "preferred_provider": { "type": "string" },
                     "preferred_model": { "type": "string" },
+                    "api_family": {
+                        "type": "string",
+                        "enum": ["responses", "chat", "streaming", "embeddings", "chat_completions", "chat_streaming"]
+                    },
                     "max_tokens": { "type": "integer", "default": 4096 },
                     "temperature": { "type": "number" },
                     "tools": { "type": "array" },
                     "budget_limit_usd": { "type": "number" },
-                    "required_capabilities": { "type": "array" }
+                    "required_capabilities": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": ["responses", "chat", "vision", "tool_use", "long_context", "code", "math", "streaming", "embeddings"]
+                        }
+                    }
                 }
             })),
             "llm-router.estimate_cost" => Some(json!({
@@ -188,6 +199,8 @@ impl LlmRouterConnector {
                 "required": [
                     "dispatch_required",
                     "dispatch_instruction",
+                    "dispatch",
+                    "selected_api_family",
                     "provider",
                     "model",
                     "usage",
@@ -198,6 +211,18 @@ impl LlmRouterConnector {
                 "properties": {
                     "dispatch_required": { "type": "boolean" },
                     "dispatch_instruction": { "type": "string" },
+                    "selected_api_family": {
+                        "type": "string",
+                        "enum": ["responses", "chat", "streaming", "embeddings"]
+                    },
+                    "dispatch": {
+                        "type": "object",
+                        "required": ["connector_id", "operation"],
+                        "properties": {
+                            "connector_id": { "type": "string" },
+                            "operation": { "type": "string" }
+                        }
+                    },
                     "provider": { "type": "string" },
                     "model": { "type": "string" },
                     "usage": { "type": "object" },
@@ -218,7 +243,27 @@ impl LlmRouterConnector {
                 "type": "object",
                 "required": ["providers"],
                 "properties": {
-                    "providers": { "type": "array" }
+                    "providers": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "connector_id": { "type": ["string", "null"] },
+                                "dispatch_supported": { "type": "boolean" },
+                                "dispatch_operations": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "required": ["api_family", "operation"],
+                                        "properties": {
+                                            "api_family": { "type": "string" },
+                                            "operation": { "type": "string" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             })),
             "llm-router.get_usage" => Some(json!({
@@ -880,16 +925,22 @@ impl LlmRouterConnector {
             else {
                 return false;
             };
-            Self::candidate_matches_route_constraints(
-                provider,
-                preferred_provider,
-                fallback_policy,
-                allow_openrouter_fallback,
-                requested_region,
-                requested_tenant,
-                requested_resource,
-            )
+            Self::select_api_family(provider, &candidate.model, requested_api_family).is_some()
+                && Self::candidate_matches_route_constraints(
+                    provider,
+                    preferred_provider,
+                    fallback_policy,
+                    allow_openrouter_fallback,
+                    requested_region,
+                    requested_tenant,
+                    requested_resource,
+                )
         });
+        if candidates.is_empty() {
+            return Err(RouterError::NoProviderAvailable {
+                reason: "no configured provider has a supported connector dispatch operation for the requested API family and route constraints".into(),
+            }.into());
+        }
 
         let (selected_idx, reason) = routing::select_candidate(
             &candidates,
@@ -912,8 +963,20 @@ impl LlmRouterConnector {
                 message: format!("selected provider '{provider_name}' missing from config"),
             })?;
         let selected_api_family =
-            Self::select_api_family(provider, &selected.model, requested_api_family);
-        let dispatch_operation = Self::dispatch_operation(provider, selected_api_family);
+            Self::select_api_family(provider, &selected.model, requested_api_family)
+                .ok_or_else(|| FcpError::Internal {
+                    message: "selected route has no supported provider API family".into(),
+                })?;
+        let contract = provider_dispatch_contract(&provider.name)
+            .ok_or_else(|| FcpError::Internal {
+                message: "selected route has no verified provider connector contract".into(),
+            })?;
+        let dispatch_operation = contract.operation(selected_api_family)
+            .ok_or_else(|| FcpError::Internal {
+                message: "selected route has no supported provider operation".into(),
+            })?;
+        let dispatch_connector_id = provider.connector_id.as_deref()
+            .unwrap_or(contract.connector_id);
 
         info!(
             provider = %provider_name,
@@ -949,15 +1012,15 @@ impl LlmRouterConnector {
         Ok(json!({
             "dispatch_required": true,
             "dispatch_instruction": format!(
-                "Invoke {dispatch_operation} with provider={provider_name} and model={model_id} to get the actual LLM response. \
-                 This routing decision does not contain inference output."
+                "Invoke {dispatch_operation} on {dispatch_connector_id} with model={model_id} through the host. \
+                 The host must authorize that separate invocation; this routing decision grants no provider authority."
             ),
             "provider": provider_name,
             "model": model_id,
             "selected_api_family": selected_api_family.as_str(),
             "endpoint_class": provider.endpoint_class,
             "dispatch": {
-                "connector_id": provider.connector_id,
+                "connector_id": dispatch_connector_id,
                 "operation": dispatch_operation,
                 "credential_reference_hash": Self::credential_reference_hash(&provider.auth),
                 "auth_policy": Self::auth_policy_label(&provider.auth),
@@ -984,9 +1047,13 @@ impl LlmRouterConnector {
     }
 
     fn requested_api_family(input: &serde_json::Value) -> FcpResult<Option<ProviderApiFamily>> {
-        let Some(value) = input.get("api_family").and_then(|v| v.as_str()) else {
+        let Some(value) = input.get("api_family") else {
             return Ok(None);
         };
+        let value = value.as_str().ok_or_else(|| FcpError::InvalidRequest {
+            code: 1003,
+            message: "api_family must be a string".into(),
+        })?;
         ProviderApiFamily::from_str_opt(value).map(Some).ok_or_else(|| {
             FcpError::InvalidRequest {
                 code: 1003,
@@ -1031,45 +1098,72 @@ impl LlmRouterConnector {
         provider: &ProviderConfig,
         model: &ModelInfo,
         requested: Option<ProviderApiFamily>,
-    ) -> ProviderApiFamily {
+    ) -> Option<ProviderApiFamily> {
+        let contract = provider_dispatch_contract(&provider.name)?;
         if let Some(requested) = requested {
-            return requested;
+            return contract.operation(requested).map(|_| requested);
         }
         if provider.name == "microsoft-foundry"
             && model.capabilities.contains(&ModelCapability::Responses)
         {
-            return ProviderApiFamily::Responses;
+            return Some(ProviderApiFamily::Responses);
         }
-        if model.capabilities.contains(&ModelCapability::Chat) {
-            ProviderApiFamily::Chat
-        } else if model.capabilities.contains(&ModelCapability::Streaming) {
-            ProviderApiFamily::Streaming
-        } else if model.capabilities.contains(&ModelCapability::Embeddings) {
-            ProviderApiFamily::Embeddings
-        } else {
-            ProviderApiFamily::Chat
+        let families = [
+            ProviderApiFamily::Chat,
+            ProviderApiFamily::Responses,
+            ProviderApiFamily::Streaming,
+            ProviderApiFamily::Embeddings,
+        ];
+        for family in families {
+            if model.capabilities.contains(&family.capability())
+                && contract.operation(family).is_some()
+            {
+                return Some(family);
+            }
         }
+        // Older catalog entries describe qualities such as code/tool_use without
+        // an API-family flag. Retain their implicit chat behavior only when an
+        // actual chat operation exists; never turn unsupported streaming into chat.
+        if !families.iter().any(|family| model.capabilities.contains(&family.capability())) {
+            return contract.operation(ProviderApiFamily::Chat).map(|_| ProviderApiFamily::Chat);
+        }
+        None
     }
 
-    fn dispatch_operation(
-        provider: &ProviderConfig,
-        api_family: ProviderApiFamily,
-    ) -> &'static str {
-        if provider.name == "microsoft-foundry" {
-            match api_family {
-                ProviderApiFamily::Responses => "microsoft_foundry.responses.create",
-                ProviderApiFamily::Chat => "microsoft_foundry.chat.completions",
-                ProviderApiFamily::Streaming => "microsoft_foundry.chat.completions_stream",
-                ProviderApiFamily::Embeddings => "microsoft_foundry.embeddings.create",
-            }
-        } else {
-            match api_family {
-                ProviderApiFamily::Responses => "provider.responses_create",
-                ProviderApiFamily::Chat => "provider.chat_completion",
-                ProviderApiFamily::Streaming => "provider.chat_completion_stream",
-                ProviderApiFamily::Embeddings => "provider.embeddings_create",
-            }
+    fn configured_connector_id(
+        provider: &serde_json::Value,
+        index: usize,
+        name: &str,
+    ) -> FcpResult<Option<String>> {
+        let contract = provider_dispatch_contract(name);
+        let Some(value) = provider.get("connector_id") else {
+            return Ok(contract.map(|contract| contract.connector_id.to_owned()));
+        };
+        let target = value.as_str().ok_or_else(|| {
+            Self::provider_config_error(index, name, "connector_id must be a canonical string")
+        })?;
+        let parsed: ConnectorId = target.parse().map_err(|_| {
+            Self::provider_config_error(index, name, "connector_id must be a canonical connector identifier")
+        })?;
+        let contract = contract.ok_or_else(|| Self::provider_config_error(
+            index, name, "no verified provider connector contract exists for this provider; arbitrary dispatch targets are not supported",
+        ))?;
+        let parts: Vec<_> = parsed.as_str().split(':').collect();
+        let family = match parts.as_slice() {
+            [family] => *family,
+            [family, category, version] if !category.is_empty() && !version.is_empty() => *family,
+            _ => return Err(Self::provider_config_error(index, name, "connector_id must name a connector family or family:category:version")),
+        };
+        if family.strip_prefix("fcp.").unwrap_or(family)
+            != contract.connector_id.strip_prefix("fcp.").unwrap_or(contract.connector_id)
+        {
+            return Err(Self::provider_config_error(index, name, format!(
+                "connector_id must belong to the {} connector family", contract.connector_id
+            )));
         }
+        // Preserve an explicitly pinned category/version exactly; the host verifies
+        // that exact target's installed manifest and authorization at dispatch time.
+        Ok(Some(parsed.as_str().to_owned()))
     }
 
     fn auth_policy_label(auth: &ProviderAuth) -> &'static str {
@@ -1145,7 +1239,8 @@ impl LlmRouterConnector {
                     "model": model.id,
                     "estimated_cost_usd": cost,
                     "estimated_input_tokens": input_tokens,
-                    "available": status != ProviderStatus::Unavailable,
+                    "available": status != ProviderStatus::Unavailable
+                        && Self::select_api_family(provider, model, None).is_some(),
                 }));
             }
         }
@@ -1216,6 +1311,13 @@ impl LlmRouterConnector {
                     "capabilities": capabilities,
                     "latency_p50_ms": latency,
                     "connector_id": p.connector_id,
+                    "dispatch_supported": provider_dispatch_contract(&p.name).is_some(),
+                    "dispatch_operations": provider_dispatch_contract(&p.name).map(|contract| {
+                        contract.operations.iter().map(|(family, operation)| json!({
+                            "api_family": family.as_str(),
+                            "operation": operation,
+                        })).collect::<Vec<_>>()
+                    }).unwrap_or_default(),
                     "endpoint_class": p.endpoint_class,
                     "auth_policy": Self::auth_policy_label(&p.auth),
                     "credential_reference_hash": Self::credential_reference_hash(&p.auth),
@@ -1390,7 +1492,7 @@ impl LlmRouterConnector {
             let (
                 base_url,
                 api_path_mode,
-                connector_id,
+                _descriptor_connector_id,
                 endpoint_class,
                 extra_headers,
                 passthrough_provider_models,
@@ -1530,6 +1632,7 @@ impl LlmRouterConnector {
                 }
             };
 
+            let connector_id = Self::configured_connector_id(pv, idx, &name)?;
             let priority = pv
                 .get("priority")
                 .and_then(|v| v.as_u64())

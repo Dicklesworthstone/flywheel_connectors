@@ -87,11 +87,51 @@ It also has built-in OpenAI-compatible gateway/provider descriptors:
 
 Fixed descriptors reject `base_url` overrides unless the provided URL normalizes to the descriptor URL. Gateway hosts are reserved for their descriptor names, so a custom provider cannot claim `gateway.ai.cloudflare.com`, `ai-gateway.vercel.sh`, Microsoft Foundry resource hosts, or the other fixed descriptor hosts.
 
+## Provider Dispatch Contracts
+
+A successful route returns a non-null `dispatch.connector_id`, a real published
+`dispatch.operation`, and `selected_api_family`. The host must resolve the
+installed connector, verify its operation contract, and authorize a separate
+invocation. Router credentials and capability tokens are never forwarded, and a
+routing decision grants no provider authority.
+
+| Provider | Connector | Supported dispatch API families |
+|----------|-----------|---------------------------------|
+| `openai` | `fcp.openai` | Chat, Responses, embeddings |
+| `anthropic` | `fcp.anthropic` | Chat, streaming |
+| `google-ai` | `fcp.google-ai` | Chat, streaming, embeddings |
+| `deepseek`, `groq` | Corresponding `fcp.<provider>` connector | Chat, streaming |
+| `xai` | `fcp.xai` | Chat, streaming, Responses |
+| `openrouter` | `fcp.openrouter` | Chat |
+| `moonshot`, `kimi`, `kimi-coding` | `fcp.moonshot` | Chat, streaming |
+| `qwen`, `together` | Corresponding `fcp.<provider>` connector | Chat, streaming, embeddings |
+| `microsoft-foundry` | `fcp.microsoft-foundry` | Chat, streaming, Responses, embeddings |
+
+The API family must be supported by both the configured model and the shipped
+connector. Unsupported candidates are removed before cost, latency, capability,
+or fallback selection. For example, an OpenRouter model configured with an
+`embeddings` flag cannot win an embeddings route because the OpenRouter
+connector does not publish that operation. Older model catalogs without API-family
+flags retain their implicit chat behavior for ordinary requests.
+
+An optional provider `connector_id` can pin an installed target in the same
+verified connector family, including a qualified canonical ID such as
+`openai:ai:v2`. The exact ID is preserved for host resolution. Mismatched families,
+malformed IDs, and arbitrary unverified provider-to-connector mappings are rejected
+during configuration.
+
+Cloudflare AI Gateway, Vercel AI Gateway, LiteLLM, and custom provider descriptors
+remain inspectable configuration entries, but cannot win a route without a
+verified inference connector contract. `list_providers` exposes
+`dispatch_supported` and the actual `dispatch_operations`; `estimate_cost`
+marks those unsupported routes unavailable. Configuration alone does not establish
+that a matching provider connector is installed, configured, or authorized.
+
 ## Drift Visible In This Checkout
 
 This README documents runtime truth and keeps current drift visible:
 
-- `llm-router.route` does not invoke upstream providers. It returns `dispatch_required = true`, a `dispatch_instruction`, provider, model, usage estimate, cost estimate, routing metadata, and provenance for the routing decision.
+- `llm-router.route` does not invoke upstream providers. It returns `dispatch_required = true`, a `dispatch_instruction`, a verified connector/operation target, provider, model, usage estimate, cost estimate, routing metadata, and provenance for the routing decision.
 - Runtime provenance marks the routing decision with `AI_GENERATED` taint even though no provider-generated content is returned.
 - Runtime has an HTTP client for OpenAI-compatible chat completions and model listing, but the connector operation path currently does not use it for inference dispatch.
 - Baseline allowed hosts include Anthropic and Google AI, but the connector's transport helper is OpenAI-compatible. This is harmless while route is selection-only, but it matters if dispatch is later added.
@@ -235,7 +275,7 @@ The verification surface captures:
 
 **Dedicated environment**:
 
-- Prefer configured gateway providers when routing across heterogeneous model vendors.
+- Configure supported provider connectors when routing across model vendors, and inspect `dispatch_supported` before relying on a gateway descriptor for execution.
 - Use `litellm` only with a public HTTPS gateway URL that passes the runtime policy.
 - Use `cloudflare-ai-gateway` with `account_id` and `gateway_id`; omit `base_url`.
 - Use `vercel-ai-gateway` with provider-prefixed model IDs unless relying on the built-in Claude aliases.
@@ -255,7 +295,7 @@ The verification surface captures:
 - If a fixed provider rejects `base_url`, omit the override or use the descriptor's exact URL.
 - If Microsoft Foundry configuration fails, ensure `base_url` ends `/openai/v1`, uses an Azure Foundry/OpenAI resource host, and uses `credential_id` rather than a raw API key.
 - If `litellm` rejects a URL, use HTTPS public DNS on port 443 with no userinfo, query, fragment, IP literal, private host, `.local` host, or custom path other than `/v1`.
-- If route fails for capability requirements, call `llm-router.list_providers` with `include_models = true` and verify each model's capabilities.
+- If route fails for capability requirements, call `llm-router.list_providers` with `include_models = true` and verify both the model's capabilities and the provider's `dispatch_operations`.
 - If route appears to succeed but no generated content is returned, dispatch the selected provider/model through the appropriate provider connector.
 - If `simulate` allows a request but policy should deny it, remember that current simulation only checks whether the connector is configured.
 

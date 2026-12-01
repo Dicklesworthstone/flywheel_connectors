@@ -6,6 +6,9 @@
 #![allow(clippy::unreadable_literal)]
 
 use fcp_llm_router::connector::LlmRouterConnector;
+use fcp_llm_router::types::{
+    ProviderApiFamily, provider_dispatch_contract, provider_dispatch_contracts,
+};
 use fcp_manifest::{ConnectorManifest, OperationSection};
 use serde_json::{Value, json};
 
@@ -297,6 +300,8 @@ async fn route_output_schema_matches_decision_result_contract() {
     for field in [
         "dispatch_required",
         "dispatch_instruction",
+        "dispatch",
+        "selected_api_family",
         "provider",
         "model",
         "usage",
@@ -319,7 +324,7 @@ async fn route_output_schema_matches_decision_result_contract() {
         result["dispatch_instruction"]
             .as_str()
             .unwrap()
-            .contains(".chat_completion")
+            .contains("google-ai.generate_content")
     );
     assert!(result.get("response").is_none());
 }
@@ -1501,7 +1506,7 @@ async fn route_microsoft_foundry_no_openrouter_fallback_is_explicit() {
         .await;
     assert!(denied.is_err());
 
-    let allowed = connector
+    let unsupported = connector
         .handle_invoke(json!({
             "operation": "llm-router.route",
             "capability_token": "test",
@@ -1511,10 +1516,27 @@ async fn route_microsoft_foundry_no_openrouter_fallback_is_explicit() {
                 "allow_openrouter_fallback": true
             }
         }))
+        .await;
+    assert!(
+        unsupported.is_err(),
+        "fallback permission must not invent an OpenRouter embeddings operation"
+    );
+
+    let allowed = connector
+        .handle_invoke(json!({
+            "operation": "llm-router.route",
+            "capability_token": "test",
+            "input": {
+                "messages": [{"role": "user", "content": "hello"}],
+                "api_family": "chat",
+                "strategy": "cost",
+                "allow_openrouter_fallback": true
+            }
+        }))
         .await
         .unwrap();
     assert_eq!(allowed["provider"], "openrouter");
-    assert_eq!(allowed["selected_api_family"], "embeddings");
+    assert_eq!(allowed["dispatch"]["operation"], "openrouter.chat.completions");
 }
 
 #[fcp_async_core::runtime::test]
@@ -2109,4 +2131,211 @@ async fn introspect_is_deterministic() {
 
     // Same operations in same order
     assert_eq!(r1["operations"], r2["operations"]);
+}
+
+
+fn dispatch_provider_config(name: &str) -> Value {
+    let mut provider = json!({
+        "name": name,
+        "credential_id": "synthetic-provider-credential",
+        "models": [{
+            "id": "fixture-model",
+            "capabilities": ["chat", "responses", "streaming", "embeddings"],
+            "context_window": 128000,
+            "cost_per_input_token": 0.000001,
+            "cost_per_output_token": 0.000002
+        }]
+    });
+    let base_url = match name {
+        "openai" => Some("https://api.openai.com"),
+        "anthropic" => Some("https://api.anthropic.com"),
+        "google-ai" => Some("https://generativelanguage.googleapis.com"),
+        "microsoft-foundry" => Some("https://fixture.openai.azure.com/openai/v1"),
+        "litellm" => Some("https://gateway.example.com/v1"),
+        _ => None,
+    };
+    if let Some(base_url) = base_url {
+        provider["base_url"] = json!(base_url);
+    }
+    json!({ "providers": [provider] })
+}
+
+fn dispatch_provider_manifest(provider: &str) -> ConnectorManifest {
+    let source = match provider {
+        "openai" => include_str!("../../openai/manifest.toml"),
+        "anthropic" => include_str!("../../anthropic/manifest.toml"),
+        "google-ai" => include_str!("../../google-ai/manifest.toml"),
+        "deepseek" => include_str!("../../deepseek/manifest.toml"),
+        "groq" => include_str!("../../groq/manifest.toml"),
+        "xai" => include_str!("../../xai/manifest.toml"),
+        "openrouter" => include_str!("../../openrouter/manifest.toml"),
+        "moonshot" => include_str!("../../moonshot/manifest.toml"),
+        "qwen" => include_str!("../../qwen/manifest.toml"),
+        "together" => include_str!("../../together/manifest.toml"),
+        "microsoft-foundry" => include_str!("../../microsoft-foundry/manifest.toml"),
+        other => panic!("missing shipped manifest fixture for {other}"),
+    };
+    // Each provider owns its hash/policy tests. This cross-crate check exercises
+    // the actual published operation contract, not a duplicate test catalog.
+    ConnectorManifest::parse_str_unchecked(source).expect("provider manifest should parse")
+}
+
+#[fcp_async_core::runtime::test]
+async fn every_dispatch_contract_routes_to_a_published_provider_operation() {
+    for contract in provider_dispatch_contracts() {
+        let manifest = dispatch_provider_manifest(contract.provider);
+        assert_eq!(manifest.connector.id.as_str(), contract.connector_id);
+        let mut connector = LlmRouterConnector::new();
+        connector
+            .handle_configure(dispatch_provider_config(contract.provider))
+            .await
+            .unwrap_or_else(|error| panic!("{} configure: {error}", contract.provider));
+
+        for &(family, operation) in contract.operations {
+            assert!(
+                manifest.provides.operations.contains_key(operation),
+                "{} does not publish {operation}",
+                contract.connector_id
+            );
+            let result = connector
+                .handle_invoke(json!({
+                    "operation": "llm-router.route",
+                    "capability_token": "test",
+                    "input": {
+                        "messages": [{"role": "user", "content": "hello"}],
+                        "preferred_provider": contract.provider,
+                        "api_family": family.as_str()
+                    }
+                }))
+                .await
+                .unwrap_or_else(|error| panic!("{} {family:?}: {error}", contract.provider));
+            assert_eq!(result["dispatch"]["connector_id"], contract.connector_id);
+            assert_eq!(result["dispatch"]["operation"], operation);
+            assert_eq!(result["selected_api_family"], family.as_str());
+            assert!(result["dispatch_instruction"].as_str().unwrap().contains("must authorize"));
+            assert!(!result.to_string().contains("synthetic-provider-credential"));
+        }
+    }
+}
+
+#[fcp_async_core::runtime::test]
+async fn unsupported_provider_family_cannot_win_even_with_claimed_model_capability() {
+    for (provider, family) in [
+        ("openai", ProviderApiFamily::Streaming),
+        ("anthropic", ProviderApiFamily::Responses),
+        ("anthropic", ProviderApiFamily::Embeddings),
+        ("google-ai", ProviderApiFamily::Responses),
+        ("openrouter", ProviderApiFamily::Streaming),
+        ("openrouter", ProviderApiFamily::Embeddings),
+        ("deepseek", ProviderApiFamily::Embeddings),
+        ("groq", ProviderApiFamily::Embeddings),
+        ("moonshot", ProviderApiFamily::Embeddings),
+    ] {
+        assert!(provider_dispatch_contract(provider).unwrap().operation(family).is_none());
+        let mut config = dispatch_provider_config(provider);
+        let mut foundry = dispatch_provider_config("microsoft-foundry");
+        foundry["providers"][0]["models"][0]["cost_per_input_token"] = json!(0.1);
+        foundry["providers"][0]["models"][0]["cost_per_output_token"] = json!(0.1);
+        config["providers"].as_array_mut().unwrap()
+            .push(foundry["providers"][0].clone());
+        let mut connector = LlmRouterConnector::new();
+        connector.handle_configure(config).await.unwrap();
+        let routed = connector.handle_invoke(json!({
+            "operation": "llm-router.route",
+            "capability_token": "test",
+            "input": {
+                "messages": [{"role": "user", "content": "hello"}],
+                "api_family": family.as_str(),
+                "allow_openrouter_fallback": true
+            }
+        })).await.unwrap();
+        assert_eq!(routed["provider"], "microsoft-foundry", "{provider} {family:?}");
+        assert_eq!(routed["routing_decision"]["candidates_evaluated"], 1);
+    }
+}
+
+#[fcp_async_core::runtime::test]
+async fn explicit_connector_targets_preserve_verified_qualified_ids() {
+    for target in ["fcp.openai", "openai", "openai:ai:v2", "fcp.openai:ai:2026.12"] {
+        let mut config = dispatch_provider_config("openai");
+        config["providers"][0]["connector_id"] = json!(target);
+        let mut connector = LlmRouterConnector::new();
+        connector.handle_configure(config).await.unwrap();
+        let result = connector.handle_invoke(json!({
+            "operation": "llm-router.route",
+            "capability_token": "test",
+            "input": { "messages": [{"role": "user", "content": "hello"}] }
+        })).await.unwrap();
+        assert_eq!(result["dispatch"]["connector_id"], target);
+        assert_eq!(result["dispatch"]["operation"], "openai.chat");
+    }
+    for target in [
+        json!("fcp.anthropic"), json!("fcp.openai:ai"), json!("fcp.openai::v1"),
+        json!("fcp.openai:ai:v1:extra"), json!("OpenAI"), json!(true), Value::Null,
+    ] {
+        let mut config = dispatch_provider_config("openai");
+        config["providers"][0]["connector_id"] = target;
+        let mut connector = LlmRouterConnector::new();
+        assert!(connector.handle_configure(config).await.is_err());
+    }
+}
+
+#[fcp_async_core::runtime::test]
+async fn gateway_without_a_connector_contract_is_listed_but_not_routable() {
+    let mut connector = LlmRouterConnector::new();
+    connector.handle_configure(dispatch_provider_config("litellm")).await.unwrap();
+    let inventory = connector.handle_invoke(json!({
+        "operation": "llm-router.list_providers", "capability_token": "test", "input": {}
+    })).await.unwrap();
+    assert_eq!(inventory["providers"][0]["dispatch_supported"], false);
+    assert_eq!(inventory["providers"][0]["connector_id"], Value::Null);
+    assert_eq!(inventory["providers"][0]["dispatch_operations"], json!([]));
+    let error = connector.handle_invoke(json!({
+        "operation": "llm-router.route", "capability_token": "test",
+        "input": { "messages": [{"role": "user", "content": "hello"}] }
+    })).await.unwrap_err();
+    assert!(error.to_string().contains("supported connector dispatch operation"));
+    let estimate = connector.handle_invoke(json!({
+        "operation": "llm-router.estimate_cost", "capability_token": "test",
+        "input": { "messages": [{"role": "user", "content": "hello"}] }
+    })).await.unwrap();
+    assert_eq!(estimate["estimates"][0]["available"], false);
+    assert!(estimate["recommended"].is_null());
+
+    let mut config = dispatch_provider_config("litellm");
+    config["providers"][0]["connector_id"] = json!("fcp.openai");
+    assert!(connector.handle_configure(config).await.is_err());
+}
+
+#[fcp_async_core::runtime::test]
+async fn moonshot_aliases_use_the_real_moonshot_contract() {
+    for name in ["kimi", "kimi-coding"] {
+        let mut connector = LlmRouterConnector::new();
+        connector.handle_configure(dispatch_provider_config(name)).await.unwrap();
+        let result = connector.handle_invoke(json!({
+            "operation": "llm-router.route", "capability_token": "test",
+            "input": {
+                "messages": [{"role": "user", "content": "hello"}],
+                "api_family": "streaming"
+            }
+        })).await.unwrap();
+        assert_eq!(result["provider"], name);
+        assert_eq!(result["dispatch"]["connector_id"], "fcp.moonshot");
+        assert_eq!(result["dispatch"]["operation"], "moonshot.chat.completions_stream");
+    }
+}
+
+#[fcp_async_core::runtime::test]
+async fn malformed_api_family_is_rejected() {
+    for family in [json!(true), json!(12), json!({}), Value::Null, json!("unknown")] {
+        let mut connector = configured_connector().await;
+        let result = connector.handle_invoke(json!({
+            "operation": "llm-router.route", "capability_token": "test",
+            "input": {
+                "messages": [{"role": "user", "content": "hello"}],
+                "api_family": family
+            }
+        })).await;
+        assert!(result.is_err());
+    }
 }

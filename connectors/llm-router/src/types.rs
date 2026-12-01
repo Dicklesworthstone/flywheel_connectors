@@ -120,6 +120,139 @@ impl ProviderApiFamily {
     }
 }
 
+/// Verified operation surface of a shipped provider connector.
+///
+/// This identifies the connector contract, not an authorized or running instance.
+/// The host must still resolve the target, verify its manifest, and authorize dispatch.
+#[derive(Debug, Clone, Copy)]
+pub struct ProviderDispatchContract {
+    pub provider: &'static str,
+    pub connector_id: &'static str,
+    pub operations: &'static [(ProviderApiFamily, &'static str)],
+}
+
+impl ProviderDispatchContract {
+    #[must_use]
+    pub fn operation(&self, family: ProviderApiFamily) -> Option<&'static str> {
+        self.operations
+            .iter()
+            .find_map(|(supported, operation)| (*supported == family).then_some(*operation))
+    }
+}
+
+const PROVIDER_DISPATCH_CONTRACTS: &[ProviderDispatchContract] = &[
+    ProviderDispatchContract {
+        provider: "openai",
+        connector_id: "fcp.openai",
+        operations: &[
+            (ProviderApiFamily::Chat, "openai.chat"),
+            (ProviderApiFamily::Responses, "openai.responses.create"),
+            (ProviderApiFamily::Embeddings, "openai.embeddings"),
+        ],
+    },
+    ProviderDispatchContract {
+        provider: "anthropic",
+        connector_id: "fcp.anthropic",
+        operations: &[
+            (ProviderApiFamily::Chat, "anthropic.message"),
+            (ProviderApiFamily::Streaming, "anthropic.message.stream"),
+        ],
+    },
+    ProviderDispatchContract {
+        provider: "google-ai",
+        connector_id: "fcp.google-ai",
+        operations: &[
+            (ProviderApiFamily::Chat, "google-ai.generate_content"),
+            (ProviderApiFamily::Streaming, "google-ai.generate_content_stream"),
+            (ProviderApiFamily::Embeddings, "google-ai.embed_content"),
+        ],
+    },
+    ProviderDispatchContract {
+        provider: "deepseek",
+        connector_id: "fcp.deepseek",
+        operations: &[
+            (ProviderApiFamily::Chat, "deepseek.chat.completions"),
+            (ProviderApiFamily::Streaming, "deepseek.chat.completions_stream"),
+        ],
+    },
+    ProviderDispatchContract {
+        provider: "groq",
+        connector_id: "fcp.groq",
+        operations: &[
+            (ProviderApiFamily::Chat, "groq.chat.completions"),
+            (ProviderApiFamily::Streaming, "groq.chat.completions_stream"),
+        ],
+    },
+    ProviderDispatchContract {
+        provider: "xai",
+        connector_id: "fcp.xai",
+        operations: &[
+            (ProviderApiFamily::Chat, "xai.chat.completions"),
+            (ProviderApiFamily::Streaming, "xai.chat.completions_stream"),
+            (ProviderApiFamily::Responses, "xai.responses.create"),
+        ],
+    },
+    ProviderDispatchContract {
+        provider: "openrouter",
+        connector_id: "fcp.openrouter",
+        operations: &[(ProviderApiFamily::Chat, "openrouter.chat.completions")],
+    },
+    ProviderDispatchContract {
+        provider: "moonshot",
+        connector_id: "fcp.moonshot",
+        operations: &[
+            (ProviderApiFamily::Chat, "moonshot.chat.completions"),
+            (ProviderApiFamily::Streaming, "moonshot.chat.completions_stream"),
+        ],
+    },
+    ProviderDispatchContract {
+        provider: "qwen",
+        connector_id: "fcp.qwen",
+        operations: &[
+            (ProviderApiFamily::Chat, "qwen.chat.completions"),
+            (ProviderApiFamily::Streaming, "qwen.chat.completions_stream"),
+            (ProviderApiFamily::Embeddings, "qwen.embeddings.create"),
+        ],
+    },
+    ProviderDispatchContract {
+        provider: "together",
+        connector_id: "fcp.together",
+        operations: &[
+            (ProviderApiFamily::Chat, "together.chat.completions"),
+            (ProviderApiFamily::Streaming, "together.chat.completions_stream"),
+            (ProviderApiFamily::Embeddings, "together.embeddings.create"),
+        ],
+    },
+    ProviderDispatchContract {
+        provider: "microsoft-foundry",
+        connector_id: "fcp.microsoft-foundry",
+        operations: &[
+            (ProviderApiFamily::Chat, "microsoft_foundry.chat.completions"),
+            (ProviderApiFamily::Streaming, "microsoft_foundry.chat.completions_stream"),
+            (ProviderApiFamily::Responses, "microsoft_foundry.responses.create"),
+            (ProviderApiFamily::Embeddings, "microsoft_foundry.embeddings.create"),
+        ],
+    },
+];
+
+#[must_use]
+pub const fn provider_dispatch_contracts() -> &'static [ProviderDispatchContract] {
+    PROVIDER_DISPATCH_CONTRACTS
+}
+
+/// Return a known provider contract; never synthesize connector or operation IDs.
+#[must_use]
+pub fn provider_dispatch_contract(provider: &str) -> Option<&'static ProviderDispatchContract> {
+    let canonical = match provider {
+        // These router descriptors use the same first-party Moonshot endpoint.
+        "kimi" | "kimi-coding" => "moonshot",
+        other => other,
+    };
+    PROVIDER_DISPATCH_CONTRACTS
+        .iter()
+        .find(|contract| contract.provider == canonical)
+}
+
 /// Budget enforcement mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

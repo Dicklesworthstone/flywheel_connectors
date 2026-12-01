@@ -5,7 +5,7 @@ min_mesh_version = "2.0.0"
 min_protocol = "fcp2-sym/2.0"
 protocol_features = []
 max_datagram_bytes = 65000
-interface_hash = "blake3-256:fcp.interface.v2:2d56c45522b522f51369859315ea83ba62c62ba026372c140206b456c40dec4d"
+interface_hash = "blake3-256:fcp.interface.v2:1332f64fd15a73c8accd5f1cf97ae37ae9cbfcbf3d136b8637053202c359622a"
 
 [connector]
 id = "fcp.llm-router"
@@ -97,6 +97,11 @@ type = "string"
 description = "Preferred model name; used as hint unless provider is unavailable"
 type = "string"
 
+[provides.operations."llm-router.route".input_schema.properties.api_family]
+description = "Required provider API family. Candidates must support it in both their model capabilities and the shipped connector contract."
+type = "string"
+enum = ["responses", "chat", "streaming", "embeddings", "chat_completions", "chat_streaming"]
+
 [provides.operations."llm-router.route".input_schema.properties.max_tokens]
 description = "Maximum output tokens to generate"
 type = "integer"
@@ -125,12 +130,14 @@ type = "array"
 
 [provides.operations."llm-router.route".input_schema.properties.required_capabilities.items]
 type = "string"
-enum = ["vision", "tool_use", "long_context", "code", "math", "streaming"]
+enum = ["responses", "chat", "vision", "tool_use", "long_context", "code", "math", "streaming", "embeddings"]
 
 [provides.operations."llm-router.route".output_schema]
 required = [
     "dispatch_required",
     "dispatch_instruction",
+    "dispatch",
+    "selected_api_family",
     "provider",
     "model",
     "usage",
@@ -146,6 +153,23 @@ type = "boolean"
 
 [provides.operations."llm-router.route".output_schema.properties.dispatch_instruction]
 description = "Human-readable instruction naming the selected provider connector and model to invoke for actual inference"
+type = "string"
+
+[provides.operations."llm-router.route".output_schema.properties.selected_api_family]
+type = "string"
+enum = ["responses", "chat", "streaming", "embeddings"]
+
+[provides.operations."llm-router.route".output_schema.properties.dispatch]
+description = "Verified connector family and operation for a separate host-authorized invocation. This decision does not grant authority or forward credentials."
+type = "object"
+required = ["connector_id", "operation"]
+
+[provides.operations."llm-router.route".output_schema.properties.dispatch.properties.connector_id]
+description = "Shipped connector ID or an explicitly configured canonical ID in the same connector family; the host resolves and verifies the installed target."
+type = "string"
+
+[provides.operations."llm-router.route".output_schema.properties.dispatch.properties.operation]
+description = "Actual operation ID published by the selected provider connector."
 type = "string"
 
 [provides.operations."llm-router.route".output_schema.properties.provider]
@@ -397,6 +421,26 @@ type = "array"
 type = "object"
 
 [provides.operations."llm-router.list_providers".output_schema.properties.providers.items.properties.name]
+type = "string"
+
+[provides.operations."llm-router.list_providers".output_schema.properties.providers.items.properties.connector_id]
+type = ["string", "null"]
+
+[provides.operations."llm-router.list_providers".output_schema.properties.providers.items.properties.dispatch_supported]
+description = "Whether a verified shipped connector contract is available for this provider."
+type = "boolean"
+
+[provides.operations."llm-router.list_providers".output_schema.properties.providers.items.properties.dispatch_operations]
+type = "array"
+
+[provides.operations."llm-router.list_providers".output_schema.properties.providers.items.properties.dispatch_operations.items]
+type = "object"
+required = ["api_family", "operation"]
+
+[provides.operations."llm-router.list_providers".output_schema.properties.providers.items.properties.dispatch_operations.items.properties.api_family]
+type = "string"
+
+[provides.operations."llm-router.list_providers".output_schema.properties.providers.items.properties.dispatch_operations.items.properties.operation]
 type = "string"
 
 [provides.operations."llm-router.list_providers".output_schema.properties.providers.items.properties.status]

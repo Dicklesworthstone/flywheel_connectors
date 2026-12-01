@@ -205,7 +205,11 @@ async fn local_non_mock_route_returns_dispatch_without_provider_socket_use() {
     assert_eq!(route["dispatch_required"], true);
     assert_eq!(route["provider"], "deepseek");
     assert_eq!(route["model"], "deepseek-chat");
-    assert_eq!(route["dispatch"]["operation"], "provider.chat_completion");
+    assert_eq!(route["dispatch"]["connector_id"], "fcp.deepseek");
+    assert_eq!(
+        route["dispatch"]["operation"],
+        "deepseek.chat.completions"
+    );
     assert_eq!(route["dispatch"]["auth_policy"], "api_key");
     assert!(route.get("response").is_none());
     assert_eq!(providers["providers"][0]["name"], "deepseek");
