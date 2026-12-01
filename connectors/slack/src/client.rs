@@ -384,8 +384,32 @@ impl SlackClient {
     /// Search messages across the workspace.
     #[instrument(skip(self))]
     pub async fn search_messages(&self, query: &str) -> SlackResult<SearchData> {
-        let params = [("query", query.to_string())];
-        let resp: SlackApiResponse<SearchData> =
+        self.fetch_search(query, None, None).await
+    }
+
+    pub(crate) async fn search_messages_page(
+        &self,
+        query: &str,
+        page: Option<u8>,
+        count: Option<u8>,
+    ) -> SlackResult<crate::types::SearchPage> {
+        self.fetch_search(query, page, count).await
+    }
+
+    async fn fetch_search<T: serde::de::DeserializeOwned>(
+        &self,
+        query: &str,
+        page: Option<u8>,
+        count: Option<u8>,
+    ) -> SlackResult<T> {
+        let mut params = vec![("query", query.to_owned())];
+        if let Some(page) = page {
+            params.push(("page", page.to_string()));
+        }
+        if let Some(count) = count {
+            params.push(("count", count.to_string()));
+        }
+        let resp: SlackApiResponse<T> =
             self.get_with_params("search.messages", &params).await?;
         Self::check_response(&resp)?;
         Self::expect_data(resp.data, "search.messages")

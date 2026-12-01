@@ -159,6 +159,39 @@ pub struct SearchMatches {
     pub matches: Vec<Message>,
 }
 
+/// A page of search hits with their source locations and provider paging metadata.
+#[derive(Debug, Deserialize)]
+pub(crate) struct SearchPage {
+    pub messages: SearchPageMatches,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct SearchPageMatches {
+    pub total: u32,
+    pub matches: Vec<SearchHit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paging: Option<serde_json::Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pagination: Option<serde_json::Map<String, Value>>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct SearchHit {
+    #[serde(flatten)]
+    pub message: Message,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<SearchChannel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permalink: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct SearchChannel {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
 /// Channel list response data.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChannelListData {

@@ -5,7 +5,7 @@ min_mesh_version = "2.0.0"
 min_protocol = "fcp2-sym/2.0"
 protocol_features = ["streaming"]
 max_datagram_bytes = 65000
-interface_hash = "blake3-256:fcp.interface.v2:2879a888a9a0cc1e8e2d5bde0b6d0e5cdcd6ad3131c1ba5a8eb76bc341daa5ab"
+interface_hash = "blake3-256:fcp.interface.v2:56960e59d80df0f3cc511d0e6436056837d3259208a4849567e831e4f1e334c8"
 
 [connector]
 id = "fcp.slack"
@@ -291,12 +291,31 @@ required = ["query"]
 type = "object"
 [provides.operations."slack.search_messages".input_schema.properties.query]
 type = "string"
+[provides.operations."slack.search_messages".input_schema.properties.page]
+type = "integer"
+minimum = 1
+maximum = 100
+[provides.operations."slack.search_messages".input_schema.properties.count]
+type = "integer"
+minimum = 1
+maximum = 100
 
 [provides.operations."slack.search_messages".output_schema]
 required = ["messages"]
 type = "object"
 [provides.operations."slack.search_messages".output_schema.properties.messages]
 type = "object"
+[provides.operations."slack.search_messages".output_schema.properties.messages.properties.matches]
+type = "array"
+description = "Matching messages with channel IDs and permalinks when supplied by Slack"
+[provides.operations."slack.search_messages".output_schema.properties.messages.properties.matches.items]
+type = "object"
+[provides.operations."slack.search_messages".output_schema.properties.messages.properties.pagination]
+type = "object"
+[provides.operations."slack.search_messages".output_schema.properties.messages.properties.paging]
+type = "object"
+[provides.operations."slack.search_messages".output_schema.properties.total]
+type = "integer"
 
 [provides.operations."slack.search_messages".network_constraints]
 host_allow = ["slack.com", "*.slack.com"]

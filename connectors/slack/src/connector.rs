@@ -903,12 +903,23 @@ impl SlackConnector {
                     json!({
                         "type": "object",
                         "required": ["query"],
-                        "properties": { "query": { "type": "string", "description": "Search query" } }
+                        "properties": {
+                            "query": { "type": "string", "description": "Search query" },
+                            "page": { "type": "integer", "minimum": 1, "maximum": 100 },
+                            "count": { "type": "integer", "minimum": 1, "maximum": 100 }
+                        }
                     }),
                     json!({
                         "type": "object",
                         "properties": {
-                            "messages": { "type": "object" },
+                            "messages": {
+                                "type": "object",
+                                "properties": {
+                                    "matches": { "type": "array", "items": { "type": "object" } },
+                                    "pagination": { "type": "object" },
+                                    "paging": { "type": "object" }
+                                }
+                            },
                             "total": { "type": "integer" }
                         }
                     }),
@@ -2268,8 +2279,10 @@ impl SlackConnector {
         let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
         let query = require_str(&input, "query")?;
 
+        let page = search_page_parameter(&input, "page")?;
+        let count = search_page_parameter(&input, "count")?;
         let results = client
-            .search_messages(query)
+            .search_messages_page(query, page, count)
             .await
             .map_err(|e: SlackError| e.to_fcp_error())?;
 
@@ -3841,6 +3854,8 @@ fn validate_simulate_input(operation: &str, input: &serde_json::Value) -> FcpRes
         }
         "slack.search_messages" => {
             require_str(input, "query")?;
+            search_page_parameter(input, "page")?;
+            search_page_parameter(input, "count")?;
         }
         "slack.get_user_info" => {
             require_str(input, "user")?;
@@ -3964,6 +3979,22 @@ fn resource_uris_for_operation(
     }
 
     Ok(resource_uris)
+}
+
+fn search_page_parameter(input: &Value, field: &str) -> FcpResult<Option<u8>> {
+    input
+        .get(field)
+        .map(|value| {
+            value
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .filter(|n| (1..=100).contains(n))
+                .ok_or_else(|| FcpError::InvalidRequest {
+                    code: 1003,
+                    message: format!("{field} must be an integer from 1 to 100"),
+                })
+        })
+        .transpose()
 }
 
 fn page_parameters(input: &Value) -> FcpResult<(Option<u32>, Option<&str>)> {
@@ -5332,6 +5363,19 @@ mod tests {
             }
             assert!(validate_simulate_input(operation, &json!({"channel":"C1"})).is_ok());
         }
+    }
+
+    #[test]
+    fn search_pagination_rejects_invalid_numbers() {
+        for field in ["page", "count"] {
+            for bad in [json!(0), json!(101), json!(-1), json!("2"), Value::Null] {
+                let mut input = json!({"query": "test"});
+                input[field] = bad;
+                assert!(validate_simulate_input("slack.search_messages", &input).is_err());
+            }
+        }
+        let input = json!({"query": "test", "page": 1, "count": 100});
+        assert!(validate_simulate_input("slack.search_messages", &input).is_ok());
     }
 
     #[test]

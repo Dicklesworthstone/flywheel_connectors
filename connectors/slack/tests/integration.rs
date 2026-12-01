@@ -1725,6 +1725,57 @@ async fn get_channel_history_happy_path() {
 }
 
 #[fcp_async_core::runtime::test]
+async fn search_messages_retains_page_and_source_location() {
+    let _ctx = AsyncTestContext::for_scenario("slack.search_messages.paging");
+    let server = StructuredFakeHttpServer::spawn(1, |_, request| {
+        let (path, query) = request.path.split_once('?').unwrap();
+        assert_eq!(path, "/search.messages");
+        let params: HashMap<String, String> = form_urlencoded::parse(query.as_bytes())
+            .into_owned()
+            .collect();
+        assert_eq!(params["query"], "in:general release + notes");
+        assert_eq!(params["count"], "5");
+        assert_eq!(params["page"], "2");
+        StructuredHttpResponse::json(
+            200,
+            &json!({
+                "ok": true,
+                "messages": {
+                    "total": 6,
+                    "matches": [{
+                        "text": "release notes",
+                        "ts": "1234567890.123456",
+                        "channel": { "id": "C01", "name": "general" },
+                        "permalink": "https://example.slack.com/archives/C01/p1234567890123456"
+                    }],
+                    "paging": { "page": 2, "pages": 2 },
+                    "pagination": { "page": 2, "page_count": 2 }
+                }
+            }),
+        )
+    });
+    let mut connector = SlackConnector::new();
+    setup_configure(&mut connector, server.url()).await;
+    let key = setup_handshake(&mut connector, &["slack.read"]).await;
+    let result = connector
+        .handle_invoke(invoke_request!({
+            "operation": "slack.search_messages",
+            "input": { "query": "in:general release + notes", "page": 2, "count": 5 },
+            "capability_token": generate_valid_token(&key, "slack.search_messages")
+        }))
+        .await
+        .unwrap();
+    assert_eq!(result["total"], 6);
+    let messages = &result["messages"];
+    assert_eq!(messages["pagination"]["page_count"], 2);
+    assert_eq!(messages["paging"]["page"], 2);
+    let hit = &messages["matches"][0];
+    assert_eq!(hit["ts"], "1234567890.123456");
+    assert_eq!(hit["channel"]["id"], "C01");
+    assert_eq!(hit["permalink"], "https://example.slack.com/archives/C01/p1234567890123456");
+}
+
+#[fcp_async_core::runtime::test]
 async fn search_messages_happy_path() {
     let _ctx = AsyncTestContext::for_scenario("slack.search_messages.happy_path");
     let mock_server = MockServer::start().await;
