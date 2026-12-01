@@ -6995,6 +6995,35 @@ impl HostAdminClient {
         })
     }
 
+    /// Check the contract selected during workflow setup before downstream
+    /// steps, local history or checkpoints can consume a successful result.
+    fn invoke_workflow(
+        &self,
+        command: &str,
+        request: &InvokeRequest,
+        output_contract: &jsonschema::Validator,
+    ) -> Result<InvokeResponse, DispatchOutcome> {
+        match self.invoke(request) {
+            Ok(response) if response.result.as_ref().is_some_and(|result| !output_contract.is_valid(result)) => {
+                let error = anyhow::anyhow!("unexpected workflow output");
+                let mut failure = invocation_cmd::InvokeOutcomeUnknown::from_request(
+                    request, &self.endpoint, &error,
+                ).dispatch(command);
+                failure.payload["error"]["cause"] = json!("output-contract-mismatch");
+                failure.payload["error"]["message"] = json!(
+                    "The successful response violated the selected operation's output schema. Inspect the original request before repeating any effects."
+                );
+                Err(failure)
+            }
+            Ok(response) => Ok(response),
+            Err(error) => Err(error.downcast_ref::<invocation_cmd::InvokeOutcomeUnknown>()
+                .map_or_else(
+                    || invocation_cmd::InvokeOutcomeUnknown::from_request(request, &self.endpoint, &error).dispatch(command),
+                    |unknown| unknown.dispatch(command),
+                )),
+        }
+    }
+
     fn preflight_guarded(
         &self,
         request: &HostGuardedInvokeRequest,
@@ -31924,6 +31953,7 @@ fn pipe_stage_deadline_outcome(stage: &str, phase: &str, mut evidence: Value) ->
 fn execute_pipe_stage(
     client: &HostAdminClient,
     resolved: &ResolvedHostOperation,
+    output_contract: &jsonschema::Validator,
     stage: &str,
     input: &Value,
     zone: &str,
@@ -32060,22 +32090,9 @@ fn execute_pipe_stage(
     evidence["deadline_ms"] = json!(request.deadline_ms);
     evidence["invoke_attempted"] = json!(true);
     let started = std::time::Instant::now();
-    let response = match client.invoke(&request) {
+    let response = match client.invoke_workflow("pipe", &request, output_contract) {
         Ok(response) => response,
-        Err(error) => {
-            let failure = error
-                .downcast_ref::<invocation_cmd::InvokeOutcomeUnknown>()
-                .map_or_else(
-                    || {
-                        invocation_cmd::InvokeOutcomeUnknown::from_request(
-                            &request,
-                            &client.endpoint,
-                            &error,
-                        )
-                        .dispatch("pipe")
-                    },
-                    |unknown| unknown.dispatch("pipe"),
-                );
+        Err(failure) => {
             evidence["status"] = json!("outcome_unknown");
             evidence["reason"] = json!("invoke-outcome-unknown");
             evidence["automatic_retry_allowed"] = json!(false);
@@ -32325,9 +32342,18 @@ fn pipe_dispatch(args: &PipeArgs, explicit_host: Option<&str>) -> Result<Dispatc
     } else {
         PipelinePlanMode::Run
     };
+    let source_output_contract = match compile_workflow_output("pipe", "source", &source.operation) {
+        Ok(contract) => contract,
+        Err(outcome) => return Ok(outcome),
+    };
+    let target_output_contract = match compile_workflow_output("pipe", "target", &target.operation) {
+        Ok(contract) => contract,
+        Err(outcome) => return Ok(outcome),
+    };
     let source_result = match execute_pipe_stage(
         &client,
         &source,
+        &source_output_contract,
         "source",
         &source_input,
         &zone,
@@ -32433,6 +32459,7 @@ fn pipe_dispatch(args: &PipeArgs, explicit_host: Option<&str>) -> Result<Dispatc
     let target_result = match execute_pipe_stage(
         &client,
         &target,
+        &target_output_contract,
         "target",
         &mapped.output,
         &zone,
@@ -33276,13 +33303,38 @@ const fn pipeline_error_can_trigger(error: &fcp_core::FcpError) -> bool {
     )
 }
 
+fn compile_workflow_output(
+    command: &str,
+    step: &str,
+    operation: &HostToolDescriptor,
+) -> Result<jsonschema::Validator, DispatchOutcome> {
+    fcp_manifest::compile_dynamic_schema(&operation.output_schema).map_err(|_| {
+        let mut outcome = pipeline_execution_failure(
+            command,
+            step,
+            "introspection",
+            "invalid-workflow-output-schema",
+            "The output schema could not be compiled locally. No workflow step was invoked.",
+            CliExitCode::Validation,
+        );
+        outcome.payload["invoke_attempted"] = json!(false);
+        outcome
+    })
+}
+
+struct ResolvedWorkflow {
+    operations: BTreeMap<String, ResolvedHostOperation>,
+    output_contracts: BTreeMap<String, jsonschema::Validator>,
+}
+
 fn resolve_live_pipeline_operations(
     command: &str,
     plan: &pipe::PipelinePlan,
     client: &HostAdminClient,
     catalog: &HostConnectorCatalog,
-) -> Result<BTreeMap<String, ResolvedHostOperation>, DispatchOutcome> {
+) -> Result<ResolvedWorkflow, DispatchOutcome> {
     let mut operations = BTreeMap::new();
+    let mut output_contracts = BTreeMap::new();
 
     for step in &plan.steps {
         if operations.contains_key(&step.operation) {
@@ -33304,10 +33356,15 @@ fn resolve_live_pipeline_operations(
             Ok(resolved) => resolved,
             Err(outcome) => return Err(outcome),
         };
+        let output_contract = compile_workflow_output(command, &step.id, &resolved.operation)?;
+        output_contracts.insert(step.operation.clone(), output_contract);
         operations.insert(step.operation.clone(), resolved);
     }
 
-    Ok(operations)
+    Ok(ResolvedWorkflow {
+        operations,
+        output_contracts,
+    })
 }
 
 fn parse_workflow_step_bindings(
@@ -33679,7 +33736,7 @@ fn live_pipeline_operation_metadata(
 fn execute_live_pipeline_plan(
     command: &str,
     plan: &pipe::PipelinePlan,
-    operations: &BTreeMap<String, ResolvedHostOperation>,
+    workflow: &ResolvedWorkflow,
     mode: PipelinePlanMode,
     host: &ResolvedHostConfig,
     zone: &str,
@@ -33688,6 +33745,7 @@ fn execute_live_pipeline_plan(
     mut run_budget: pipe::budget::ExecutionBudget,
     checkpoint_args: &WorkflowCheckpointArgs,
 ) -> Result<LivePipelineExecutionResult> {
+    let operations = &workflow.operations;
     for step in &plan.steps {
         anyhow::ensure!(
             auth_by_step.contains_key(&step.id),
@@ -33735,6 +33793,15 @@ fn execute_live_pipeline_plan(
             let binding = workflow_checkpoint_binding(command, plan, operations, host, zone)?;
             let checkpoint = if let Some(path) = &checkpoint_args.resume {
                 let checkpoint = pipe::checkpoint::RunCheckpoint::resume(path, &binding)?;
+                // Older checkpoints predate output validation. Recovered results
+                // also enter through the separate observational command.
+                for (id, output) in &checkpoint.snapshot().outputs {
+                    let step = steps_by_id.get(id.as_str()).context("unknown checkpoint step")?;
+                    anyhow::ensure!(
+                        workflow.output_contracts[&step.operation].is_valid(output),
+                        "saved output for step `{id}` violates its bound operation schema"
+                    );
+                }
                 anyhow::ensure!(
                     requested_run_key.is_none_or(|requested| requested == checkpoint.run_key()),
                     "the provided idempotency key conflicts with the checkpoint's original run namespace"
@@ -34502,24 +34569,15 @@ fn execute_live_pipeline_plan(
                     };
             }
             let started_at = std::time::Instant::now();
-            let response = match client.invoke(&invoke_request) {
+            let response = match client.invoke_workflow(
+                command,
+                &invoke_request,
+                &workflow.output_contracts[&step.operation],
+            ) {
                 Ok(response) => response,
-                Err(error) => {
+                Err(mut unknown) => {
                     error_steps += 1;
                     stopped_after = Some(step.id.clone());
-                    let mut unknown = error
-                        .downcast_ref::<invocation_cmd::InvokeOutcomeUnknown>()
-                        .map_or_else(
-                            || {
-                                invocation_cmd::InvokeOutcomeUnknown::from_request(
-                                    &invoke_request,
-                                    &host.endpoint,
-                                    &error,
-                                )
-                                .dispatch(command)
-                            },
-                            |unknown| unknown.dispatch(command),
-                        );
                     unknown.payload["failed_step"] = json!(&step.id);
                     attempts.push(json!({
                         "attempt": attempt_number,
@@ -35040,7 +35098,7 @@ fn recipe_run_dispatch(
         }
         Err(error) => return Err(error),
     };
-    let resolved_operations =
+    let workflow =
         match resolve_live_pipeline_operations("recipe", &plan, &client, &catalog) {
             Ok(operations) => operations,
             Err(outcome) => return Ok(outcome),
@@ -35048,7 +35106,7 @@ fn recipe_run_dispatch(
     if run_budget.remaining_ms(std::time::Instant::now()).is_err() {
         return Ok(workflow_setup_deadline_dispatch("recipe", "credentials"));
     }
-    let auth = resolve_workflow_auth(&args.auth, &plan, &resolved_operations);
+    let auth = resolve_workflow_auth(&args.auth, &plan, &workflow.operations);
     if run_budget.remaining_ms(std::time::Instant::now()).is_err() {
         return Ok(workflow_setup_deadline_dispatch("recipe", "credentials"));
     }
@@ -35073,14 +35131,14 @@ fn recipe_run_dispatch(
     };
     let estimate = pipe::estimate_pipeline(
         &plan,
-        &live_pipeline_operation_metadata(&resolved_operations),
+        &live_pipeline_operation_metadata(&workflow.operations),
     )
     .map_err(|error| anyhow::anyhow!("{error}"))?;
     let zone = resolved_zone(args.zone.as_deref(), &host);
     let execution = execute_live_pipeline_plan(
         "recipe",
         &plan,
-        &resolved_operations,
+        &workflow,
         mode,
         &host,
         &zone,
@@ -35592,7 +35650,7 @@ fn pipeline_run_dispatch(
         }
         Err(error) => return Err(error),
     };
-    let resolved_operations =
+    let workflow =
         match resolve_live_pipeline_operations("pipeline", &plan, &client, &catalog) {
             Ok(operations) => operations,
             Err(outcome) => return Ok(outcome),
@@ -35600,7 +35658,7 @@ fn pipeline_run_dispatch(
     if run_budget.remaining_ms(std::time::Instant::now()).is_err() {
         return Ok(workflow_setup_deadline_dispatch("pipeline", "credentials"));
     }
-    let auth = resolve_workflow_auth(&args.auth, &plan, &resolved_operations);
+    let auth = resolve_workflow_auth(&args.auth, &plan, &workflow.operations);
     if run_budget.remaining_ms(std::time::Instant::now()).is_err() {
         return Ok(workflow_setup_deadline_dispatch("pipeline", "credentials"));
     }
@@ -35625,14 +35683,14 @@ fn pipeline_run_dispatch(
     };
     let estimate = pipe::estimate_pipeline(
         &plan,
-        &live_pipeline_operation_metadata(&resolved_operations),
+        &live_pipeline_operation_metadata(&workflow.operations),
     )
     .map_err(|error| anyhow::anyhow!("{error}"))?;
     let zone = resolved_zone(args.zone.as_deref(), &host);
     let execution = execute_live_pipeline_plan(
         "pipeline",
         &plan,
-        &resolved_operations,
+        &workflow,
         mode,
         &host,
         &zone,
@@ -58136,6 +58194,47 @@ deny_ptrace = true
     }
 
     #[test]
+    fn execute_pipe_checks_both_output_contracts_before_releasing_source_data() {
+        let token = test_capability_token_arg();
+        for invalid_schema in [false, true] {
+            let mut routes = pipe_mock_catalog(false);
+            if invalid_schema {
+                // A broken target must be diagnosed before even invoking the source.
+                routes[2].1["tools"][0]["output_schema"] = json!({"$ref":"urn:unavailable:result"});
+            } else {
+                routes[1].1["tools"][0]["output_schema"] = json!({
+                    "type": "object", "required": ["title"], "properties": {"title": {"type": "integer"}}
+                });
+                routes.extend([
+                    ("POST /rpc/preflight".to_owned(), mock_preflight_response_json(true)),
+                    ("POST /rpc/invoke".to_owned(), mock_invoke_response_json(json!({"title":"private-unusable-output"}))),
+                ]);
+            }
+            let expected = routes.len();
+            let (host, server, log) = spawn_mock_host_sequence_with_body_log(routes);
+            let (code, payload) = execute_json(&[
+                "fwc", "--json", "--host", &host, "pipe", "github.search_issues", "slack.post_message",
+                "--input", r#"{"query":"open"}"#, "--map", "title -> text", "--include-intermediate",
+                "--source-capability-token", &token, "--capability-token", &token,
+            ]);
+            server.join().unwrap();
+            assert_eq!(log.lock().unwrap().len(), expected);
+            assert!(!payload.to_string().contains("private-unusable-output"));
+            if invalid_schema {
+                assert_eq!(code, CliExitCode::Validation.into(), "{payload}");
+                assert_eq!(payload["error"]["type"], "invalid-workflow-output-schema");
+                assert_eq!(payload["invoke_attempted"], false);
+            } else {
+                assert_eq!(code, CliExitCode::Transport.into(), "{payload}");
+                assert_eq!(payload["error"]["cause"], "output-contract-mismatch");
+                assert_eq!(payload["inspection"]["operation_id"], payload["execution"]["source"]["request_id"]);
+                assert_eq!(payload["automatic_retry_allowed"], false);
+                assert!(payload["execution"].get("target").is_none());
+            }
+        }
+    }
+
+    #[test]
     fn pipe_run_namespace_rejects_invalid_keys() {
         for key in [
             "".to_owned(),
@@ -59771,7 +59870,7 @@ input = {{ query = "independent" }}
         let (catalog, _) = client.catalog(None).unwrap();
         let operations =
             super::resolve_live_pipeline_operations("pipeline", &plan, &client, &catalog)
-                .unwrap_or_else(|outcome| panic!("{}", outcome.payload));
+                .unwrap_or_else(|outcome| panic!("{}", outcome.payload)).operations;
         let binding = super::workflow_checkpoint_binding(
             "pipeline",
             &plan,
@@ -59880,7 +59979,7 @@ input = { query = "{{steps.first-read.output.title}}" }
         let (catalog, _) = client.catalog(None).unwrap();
         let operations =
             super::resolve_live_pipeline_operations("pipeline", plan, &client, &catalog)
-                .unwrap_or_else(|outcome| panic!("{}", outcome.payload));
+                .unwrap_or_else(|outcome| panic!("{}", outcome.payload)).operations;
         let binding =
             super::workflow_checkpoint_binding("pipeline", plan, &operations, &host, "z:work")
                 .unwrap();
@@ -60070,13 +60169,18 @@ input = { query = "{{steps.first-read.output.title}}" }
 
     #[test]
     fn execute_pipeline_resume_refuses_uncertain_or_changed_scope_before_dispatch() {
-        for case in ["pending", "namespace", "zone", "contract"] {
+        for case in ["pending", "namespace", "zone", "contract", "legacy-output"] {
             let tempdir = TempDir::new().unwrap();
             let (path, plan) = workflow_checkpoint_fixture(tempdir.path());
             let checkpoint_path = tempdir.path().join("run.checkpoint.json");
             let token = test_capability_token_arg();
             let mut catalog = pipe_mock_catalog(false);
             catalog.truncate(2);
+            if case == "legacy-output" {
+                // Seed and resume bind the same schema. The old checkpoint's
+                // saved successful response lacks this declared property.
+                catalog[1].1["tools"][0]["output_schema"] = json!({"required": ["unavailable"]});
+            }
             let mut routes = catalog.clone();
             routes.extend(catalog);
             if case == "contract" {
@@ -61818,6 +61922,7 @@ input = {{ query = "independent" }}
             ("invoke", malformed),
             ("invoke", mixed_error),
             ("invoke", wrong_type),
+            ("invoke", mock_invoke_response_json(json!("private-reflected-diagnostic"))),
             (
                 "invoke",
                 json!({"id": "fixture", "type": "response", "status": "ok"}),
