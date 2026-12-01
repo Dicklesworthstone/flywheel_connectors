@@ -112,9 +112,9 @@ use fcp_kernel::{
     ApprovalMode, ConnectorHealth, ConnectorId, HandshakeRequest, HandshakeResponse,
     HealthSnapshot, HealthState, Introspection, InvokeRequest, InvokeResponse,
     InvokeRouteProvenance, InvokeStatus, LifecycleError, LifecycleManager, LifecycleState,
-    LifecycleStatus, OperationId, RateLimitDeclarations, RateLimitEnforcement,
-    RateLimitPool, RateLimitScope, RateLimitUnit, RequestId, ResponseMetadata, SelfCheckReport,
-    SimulateRequest, SimulateResponse,
+    LifecycleStatus, OperationId, RateLimitDeclarations, RateLimitEnforcement, RateLimitPool,
+    RateLimitScope, RateLimitUnit, RequestId, ResponseMetadata, SelfCheckReport, SimulateRequest,
+    SimulateResponse,
 };
 use fcp_manifest::{
     ConnectorManifest, HostEgressContext, HostEgressDecisionMetadata, HostEgressHttpHeader,
@@ -5134,7 +5134,9 @@ impl SubprocessRegistry {
                 request.operation.as_str(),
                 limit,
             );
-            return self.rate_limiters.enforce(request, principal, &[&pool], mode);
+            return self
+                .rate_limiters
+                .enforce(request, principal, &[&pool], mode);
         }
         Ok(())
     }
@@ -5419,7 +5421,9 @@ impl ConfiguredRateLimitPool {
 fn parse_configured_rate_limits(value: &Value) -> HostResult<RateLimitDeclarations> {
     if value.get("limits").is_some() || value.get("tool_pool_map").is_some() {
         if value.as_object().is_some_and(|fields| {
-            fields.keys().any(|key| key != "limits" && key != "tool_pool_map")
+            fields
+                .keys()
+                .any(|key| key != "limits" && key != "tool_pool_map")
         }) {
             return Err(HostError::InvalidFilter(
                 "unknown field in configured canonical rate_limits declaration".into(),
@@ -9771,17 +9775,15 @@ async fn verify_live_request_for_target(
             .check_capability_usage(request, capability_key, principal)
             .await?;
     }
-    state
-        .registry
-        .enforce_invoke_rate_limits(
-            request,
-            &introspection,
-            allow_snapshot
-                .as_ref()
-                .and_then(|snapshot| snapshot.manifest_constraints.rate_limits.as_deref()),
-            principal,
-            rate_limit_mode,
-        )?;
+    state.registry.enforce_invoke_rate_limits(
+        request,
+        &introspection,
+        allow_snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.manifest_constraints.rate_limits.as_deref()),
+        principal,
+        rate_limit_mode,
+    )?;
 
     // Membership may have changed while persisted policy or quota was awaited.
     enforce_live_holder_proof(state, request, verified_claims)?;
@@ -22022,21 +22024,24 @@ deny_ptrace = true
         pool.scope = RateLimitScope::Global;
         let mut request = operation_network_request("op.a");
         registry
-            .rate_limiters.enforce(&request, "alice", &[&pool], RateLimitMode::Consume)
+            .rate_limiters
+            .enforce(&request, "alice", &[&pool], RateLimitMode::Consume)
             .unwrap();
 
         request.zone_id = ZoneId::private();
         request.operation = OperationId::from_static("op.b");
         for mode in [RateLimitMode::Inspect, RateLimitMode::Consume] {
             let error = registry
-                .rate_limiters.enforce(&request, "bob", &[&pool], mode)
+                .rate_limiters
+                .enforce(&request, "bob", &[&pool], mode)
                 .expect_err("another zone must observe the spent global token");
             assert!(matches!(error, HostError::PreflightFailed(_)));
         }
 
         request.connector_id = ConnectorId::from_static("fcp.test:other:1.0.0");
         registry
-            .rate_limiters.enforce(&request, "bob", &[&pool], RateLimitMode::Consume)
+            .rate_limiters
+            .enforce(&request, "bob", &[&pool], RateLimitMode::Consume)
             .expect("a pool name is local to its declaring connector");
         assert_eq!(registry.rate_limiters.buckets.len(), 2);
     }
@@ -22053,22 +22058,26 @@ deny_ptrace = true
         let request = operation_network_request("op.a");
         let mut pool = host_rate_limit_test_pool();
         registry
-            .rate_limiters.enforce(&request, "alice", &[&pool], RateLimitMode::Consume)
+            .rate_limiters
+            .enforce(&request, "alice", &[&pool], RateLimitMode::Consume)
             .unwrap();
         for mode in [RateLimitMode::Inspect, RateLimitMode::Consume] {
             let error = registry
-                .rate_limiters.enforce(&request, "bob", &[&pool], mode)
+                .rate_limiters
+                .enforce(&request, "bob", &[&pool], mode)
                 .expect_err("new identity must not evict spent quota");
             assert!(matches!(error, HostError::Unavailable(_)));
             let error = registry
-                .rate_limiters.enforce(&request, "alice", &[&pool], mode)
+                .rate_limiters
+                .enforce(&request, "alice", &[&pool], mode)
                 .expect_err("the original principal remains rate limited");
             assert!(matches!(error, HostError::PreflightFailed(_)));
         }
         pool.enforcement = RateLimitEnforcement::Soft;
         assert!(matches!(
             registry
-                .rate_limiters.enforce(&request, "bob", &[&pool], RateLimitMode::Consume),
+                .rate_limiters
+                .enforce(&request, "bob", &[&pool], RateLimitMode::Consume),
             Err(HostError::Unavailable(_))
         ));
         assert_eq!(registry.rate_limiters.buckets.len(), 1);
@@ -22082,12 +22091,17 @@ deny_ptrace = true
         let mut exhausted = first.clone();
         exhausted.id = "exhausted".into();
 
-        store.enforce(&request, "alice", &[&exhausted], RateLimitMode::Consume).unwrap();
+        store
+            .enforce(&request, "alice", &[&exhausted], RateLimitMode::Consume)
+            .unwrap();
         for mode in [RateLimitMode::Inspect, RateLimitMode::Consume] {
-            let error = store.enforce(&request, "alice", &[&first, &exhausted], mode).unwrap_err();
+            let error = store
+                .enforce(&request, "alice", &[&first, &exhausted], mode)
+                .unwrap_err();
             assert!(error.to_string().contains("exhausted"));
         }
-        store.enforce(&request, "alice", &[&first], RateLimitMode::Consume)
+        store
+            .enforce(&request, "alice", &[&first], RateLimitMode::Consume)
             .expect("a refused compound reservation cannot debit an earlier pool");
     }
 
@@ -22103,7 +22117,12 @@ deny_ptrace = true
         let start = std::sync::Barrier::new(2);
         let reserve = |independent: &RateLimitPool| {
             start.wait();
-            store.enforce(&request, "alice", &[independent, &shared], RateLimitMode::Consume)
+            store.enforce(
+                &request,
+                "alice",
+                &[independent, &shared],
+                RateLimitMode::Consume,
+            )
         };
         let (left_result, right_result) = std::thread::scope(|scope| {
             let left_thread = scope.spawn(|| reserve(&left));
@@ -22112,7 +22131,8 @@ deny_ptrace = true
         });
         assert_ne!(left_result.is_ok(), right_result.is_ok());
         let unspent = if left_result.is_err() { &left } else { &right };
-        store.enforce(&request, "alice", &[unspent], RateLimitMode::Consume)
+        store
+            .enforce(&request, "alice", &[unspent], RateLimitMode::Consume)
             .expect("losing contender retains its independent quota");
     }
 
@@ -22127,10 +22147,17 @@ deny_ptrace = true
         let mut second = first.clone();
         second.id = "second".into();
         assert!(matches!(
-            store.enforce(&request, "alice", &[&first, &second], RateLimitMode::Consume),
+            store.enforce(
+                &request,
+                "alice",
+                &[&first, &second],
+                RateLimitMode::Consume
+            ),
             Err(HostError::Unavailable(_))
         ));
-        store.enforce(&request, "alice", &[&first], RateLimitMode::Consume).unwrap();
+        store
+            .enforce(&request, "alice", &[&first], RateLimitMode::Consume)
+            .unwrap();
     }
 
     #[test]
@@ -22400,8 +22427,9 @@ output_schema = {{ type = "object" }}
     }
 
     fn manifest_echo_rate_limits(unit: &str) -> String {
-        let mut manifest = ConnectorManifest::parse_str(&manifest_authority_fixture("safe", "none"))
-            .expect("manifest fixture");
+        let mut manifest =
+            ConnectorManifest::parse_str(&manifest_authority_fixture("safe", "none"))
+                .expect("manifest fixture");
         manifest.rate_limits = Some(
             toml::from_str(&format!(
                 r#"
@@ -22428,13 +22456,23 @@ unit = {unit:?}
         std::fs::write(&path, manifest_echo_rate_limits("requests")).unwrap();
         let signing_key = fcp_crypto::ed25519::Ed25519SigningKey::generate();
         let catalog = dispatcher_introspection("test.echo", "cap.test.echo", SafetyTier::Safe);
-        let (state, invokes, _) = manifest_authority_dispatcher(&path, vec![catalog], &signing_key).await;
+        let (state, invokes, _) =
+            manifest_authority_dispatcher(&path, vec![catalog], &signing_key).await;
         let connector = ConnectorId::from_static(MANIFEST_AUTHORITY_TEST_CONNECTOR);
         let descriptor = state.discovery.introspect(&connector).await.unwrap();
-        let echo = descriptor.tools.iter().find(|tool| tool.name == "test.echo").unwrap();
+        let echo = descriptor
+            .tools
+            .iter()
+            .find(|tool| tool.name == "test.echo")
+            .unwrap();
         assert_eq!(echo.rate_limits, ["shared"]);
-        let first = warm_pool_test_invoke_request(MANIFEST_AUTHORITY_TEST_CONNECTOR, &signing_key, "first");
-        let second = warm_pool_test_invoke_request(MANIFEST_AUTHORITY_TEST_CONNECTOR, &signing_key, "second");
+        let first =
+            warm_pool_test_invoke_request(MANIFEST_AUTHORITY_TEST_CONNECTOR, &signing_key, "first");
+        let second = warm_pool_test_invoke_request(
+            MANIFEST_AUTHORITY_TEST_CONNECTOR,
+            &signing_key,
+            "second",
+        );
         let Json(result) = invoke_handler(State(Arc::clone(&state)), HeaderMap::new(), Json(first))
             .await
             .expect("first request has quota");
@@ -22442,7 +22480,10 @@ unit = {unit:?}
         let (_, reason) = invoke_handler(State(state), HeaderMap::new(), Json(second))
             .await
             .expect_err("shared manifest budget exhausted");
-        assert!(reason.contains("rate limit pool `shared` exceeded"), "{reason}");
+        assert!(
+            reason.contains("rate limit pool `shared` exceeded"),
+            "{reason}"
+        );
         assert_eq!(invokes.load(Ordering::SeqCst), 1);
     }
 
@@ -22453,8 +22494,13 @@ unit = {unit:?}
         std::fs::write(&path, manifest_echo_rate_limits("tokens")).unwrap();
         let signing_key = fcp_crypto::ed25519::Ed25519SigningKey::generate();
         let catalog = dispatcher_introspection("test.echo", "cap.test.echo", SafetyTier::Safe);
-        let (state, invokes, _) = manifest_authority_dispatcher(&path, vec![catalog], &signing_key).await;
-        let request = warm_pool_test_invoke_request(MANIFEST_AUTHORITY_TEST_CONNECTOR, &signing_key, "token budget");
+        let (state, invokes, _) =
+            manifest_authority_dispatcher(&path, vec![catalog], &signing_key).await;
+        let request = warm_pool_test_invoke_request(
+            MANIFEST_AUTHORITY_TEST_CONNECTOR,
+            &signing_key,
+            "token budget",
+        );
         let (_, reason) = invoke_handler(State(state), HeaderMap::new(), Json(request))
             .await
             .expect_err("one request is not one provider token");
@@ -22464,7 +22510,8 @@ unit = {unit:?}
 
     #[test]
     fn manifest_inline_limits_share_named_pools_and_preserve_independent_caps() {
-        let mut manifest = ConnectorManifest::parse_str(&manifest_echo_rate_limits("requests")).unwrap();
+        let mut manifest =
+            ConnectorManifest::parse_str(&manifest_echo_rate_limits("requests")).unwrap();
         for (name, expected) in [
             (Some("shared"), vec!["shared"]),
             (None, vec!["shared", "operation:test.echo"]),
@@ -22473,10 +22520,86 @@ unit = {unit:?}
             if let Some(name) = name {
                 inline["pool_name"] = json!(name);
             }
-            manifest.provides.operations.get_mut("test.echo").unwrap().rate_limit =
-                Some(serde_json::from_value(inline).unwrap());
-            let limits = admitted_rate_limits::from_manifest(&manifest).unwrap().unwrap();
+            manifest
+                .provides
+                .operations
+                .get_mut("test.echo")
+                .unwrap()
+                .rate_limit = Some(serde_json::from_value(inline).unwrap());
+            let limits = admitted_rate_limits::from_manifest(&manifest)
+                .unwrap()
+                .unwrap();
             assert_eq!(limits.tool_pool_map["test.echo"], expected);
+        }
+    }
+
+    #[test]
+    fn standalone_inline_scope_partitions_only_explicit_per_zone_quota() {
+        for (scope, shared) in [
+            (None, true),
+            (Some("per_connector"), true),
+            (Some("per_zone"), false),
+        ] {
+            let limit: fcp_core::RateLimit = serde_json::from_value(json!({
+                "max": 1, "per_ms": 3_600_000, "scope": scope,
+            }))
+            .unwrap();
+            let store = HostRateLimiterStore::default();
+            let mut request = operation_network_request("op.a");
+            let pool = admitted_rate_limits::inline_pool(
+                request.connector_id.as_str(),
+                request.operation.as_str(),
+                &limit,
+            );
+            store
+                .enforce(&request, "alice", &[&pool], RateLimitMode::Consume)
+                .unwrap();
+            request.zone_id = ZoneId::private();
+            let other_zone = store.enforce(&request, "bob", &[&pool], RateLimitMode::Consume);
+            assert_eq!(other_zone.is_err(), shared, "scope {scope:?}");
+            // Connector-wide is still local to this connector's deployment.
+            request.connector_id = ConnectorId::from_static("fcp.test:other:1.0.0");
+            store
+                .enforce(&request, "alice", &[&pool], RateLimitMode::Consume)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn named_inline_alias_inherits_only_when_scope_is_unspecified() {
+        let mut manifest =
+            ConnectorManifest::parse_str(&manifest_echo_rate_limits("requests")).unwrap();
+        for (scope, accepted) in [
+            (None, true),
+            (Some("per_zone"), true),
+            (Some("per_connector"), false),
+        ] {
+            let inline =
+                json!({"max": 1, "per_ms": 3_600_000, "pool_name": "shared", "scope": scope});
+            manifest
+                .provides
+                .operations
+                .get_mut("test.echo")
+                .unwrap()
+                .rate_limit = Some(serde_json::from_value(inline).unwrap());
+            let limits = admitted_rate_limits::from_manifest(&manifest);
+            if accepted {
+                let limits = limits.unwrap().unwrap();
+                assert_eq!(limits.tool_pool_map["test.echo"], ["shared"]);
+                let shared = limits
+                    .limits
+                    .iter()
+                    .find(|pool| pool.id == "shared")
+                    .unwrap();
+                assert_eq!(shared.scope, RateLimitScope::Instance);
+            } else {
+                assert!(
+                    limits
+                        .unwrap_err()
+                        .to_string()
+                        .contains("conflicting rate limit definitions")
+                );
+            }
         }
     }
 
@@ -22486,7 +22609,8 @@ unit = {unit:?}
         let manifest = ConnectorManifest::parse_str(&raw).unwrap();
         let mut config = dispatcher_test_config(MANIFEST_AUTHORITY_TEST_CONNECTOR);
         for alias in ["rate_limits", "rateLimits", "budget"] {
-            let mut catalog = ManifestOperationConstraintCatalog::from_manifest(&manifest, "fixture").unwrap();
+            let mut catalog =
+                ManifestOperationConstraintCatalog::from_manifest(&manifest, "fixture").unwrap();
             let section = json!({
                 "pools": [{"id": "local", "requests": 3, "window_ms": 60_000}],
                 "operation_pools": {"test.echo": ["local"]},
@@ -22497,9 +22621,13 @@ unit = {unit:?}
                 json!({(alias): section})
             });
             admitted_rate_limits::apply_config(&mut catalog, &config).unwrap();
-            assert_eq!(catalog.rate_limits.as_ref().unwrap().tool_pool_map["test.echo"], ["shared", "local"]);
+            assert_eq!(
+                catalog.rate_limits.as_ref().unwrap().tool_pool_map["test.echo"],
+                ["shared", "local"]
+            );
         }
-        let mut catalog = ManifestOperationConstraintCatalog::from_manifest(&manifest, "fixture").unwrap();
+        let mut catalog =
+            ManifestOperationConstraintCatalog::from_manifest(&manifest, "fixture").unwrap();
         config.config = Some(json!({
             "rate_limits": {
                 "pools": [{"id": "shared", "requests": 10, "window_ms": 3_600_000}],
@@ -22507,7 +22635,14 @@ unit = {unit:?}
             }
         }));
         assert!(admitted_rate_limits::apply_config(&mut catalog, &config).is_err());
-        let shared = catalog.rate_limits.as_ref().unwrap().limits.iter().find(|pool| pool.id == "shared").unwrap();
+        let shared = catalog
+            .rate_limits
+            .as_ref()
+            .unwrap()
+            .limits
+            .iter()
+            .find(|pool| pool.id == "shared")
+            .unwrap();
         assert_eq!(shared.config.requests, 1);
     }
 

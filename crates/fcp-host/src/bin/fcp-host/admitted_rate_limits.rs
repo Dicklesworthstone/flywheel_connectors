@@ -9,8 +9,9 @@ pub(super) fn inline_pool(
     limit: &fcp_core::RateLimit,
 ) -> RateLimitPool {
     let scope = match limit.parsed_scope() {
-        fcp_core::OperationRateLimitScope::PerConnector
-        | fcp_core::OperationRateLimitScope::PerZone => RateLimitScope::Instance,
+        // A global pool key is still bound to this connector on this executor.
+        fcp_core::OperationRateLimitScope::PerConnector => RateLimitScope::Global,
+        fcp_core::OperationRateLimitScope::PerZone => RateLimitScope::Instance,
         fcp_core::OperationRateLimitScope::PerPrincipal => RateLimitScope::Credential,
     };
     RateLimitPool {
@@ -18,7 +19,9 @@ pub(super) fn inline_pool(
             .pool_name
             .clone()
             .unwrap_or_else(|| format!("operation:{operation}")),
-        description: format!("Inline rate limit for connector `{connector_id}` operation `{operation}`"),
+        description: format!(
+            "Inline rate limit for connector `{connector_id}` operation `{operation}`"
+        ),
         config: fcp_kernel::RateLimitConfig {
             requests: limit.max,
             window: Duration::from_millis(limit.per_ms),
@@ -93,15 +96,34 @@ pub(super) fn from_manifest(
     manifest: &ConnectorManifest,
 ) -> HostResult<Option<Arc<RateLimitDeclarations>>> {
     let mut catalog = PoolCatalog::default();
-    if let Some(section) = &manifest.rate_limits {
-        catalog.extend(section.to_declarations())?;
-    }
+    let declared = manifest
+        .rate_limits
+        .as_ref()
+        .map(|section| section.to_declarations())
+        .unwrap_or_default();
+    let named_scopes: HashMap<_, _> = declared
+        .limits
+        .iter()
+        .map(|pool| (pool.id.clone(), pool.scope))
+        .collect();
+    catalog.extend(declared)?;
     // An operation can declare both a shared provider pool and its own cap.
     // Several shipped manifests also restate an identical named shared quota
     // inline. Deduplicate that mapping so one call incurs exactly one debit.
     for (operation, authority) in &manifest.provides.operations {
         if let Some(limit) = &authority.rate_limit {
-            let pool = inline_pool(manifest.connector.id.as_str(), operation, limit.as_inner());
+            let limit = limit.as_inner();
+            let mut pool = inline_pool(manifest.connector.id.as_str(), operation, limit);
+            // An omitted scope on a named alias inherits the declared pool's
+            // scope. An explicit incompatible scope must fail the merge.
+            if limit.scope.is_none()
+                && let Some(scope) = limit
+                    .pool_name
+                    .as_ref()
+                    .and_then(|name| named_scopes.get(name))
+            {
+                pool.scope = *scope;
+            }
             catalog.map_pool(operation, pool.id.clone());
             catalog.add_pool(pool)?;
         }
@@ -168,7 +190,10 @@ impl HostRateLimiterStore {
                 continue;
             }
             pool.validate().map_err(|error| {
-                HostError::PreflightFailed(format!("invalid rate limit pool `{}`: {error}", pool.id))
+                HostError::PreflightFailed(format!(
+                    "invalid rate limit pool `{}`: {error}",
+                    pool.id
+                ))
             })?;
             let key = HostRateLimitBucketKey::new(request, principal, pool);
             reservations.push((pool, self.bucket_for(key, pool)?));
