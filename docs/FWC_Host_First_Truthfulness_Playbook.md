@@ -95,6 +95,16 @@ The current discovery provenance contract in `crates/fwc/src/catalog.rs` disting
 
 Anything in the first two buckets is authoritative. Everything else is an offline or static view and must carry a freshness caveat.
 
+## Connector Versions In Workflows
+
+Pipe endpoints, mapped operations, and pipeline or recipe steps resolve against the selected catalog. A reference such as `github.issues.get` uses a connector alias and an operation selector. Dotted connector names also work, including `test.mesh-remote.mesh.echo`. The longest exact connector alias determines the boundary, and the operation must resolve uniquely on that connector.
+
+Use `::` between a full canonical connector ID and its operation. For example, a pipeline step can contain `operation = "fcp.github:enterprise:v1::issues.get"` when the selected host advertises that exact connector ID. The same reference can be passed to `fwc map` or either positional endpoint of `fwc pipe`. Read the current ID and operation selectors from `fwc show` and `fwc ops`.
+
+The explicit separator distinguishes version dots from operation namespaces. Fully qualified IDs require this form. Missing versions and ambiguous aliases return selection errors. If multiple versions share an alias, select the full canonical ID. An operation lookup failure stays bound to the selected connector.
+
+Offline pipeline estimates use the same reference syntax against the workspace catalog. Runtime execution resolves current host metadata and applies each step's existing authorization and preflight checks.
+
 ## Outcome And Remediation Matrix
 
 These states are not interchangeable. Operators and agents should read them as different classes of truth.

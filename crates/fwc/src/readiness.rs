@@ -1660,10 +1660,18 @@ impl DiscoveryCatalog {
             .collect()
     }
 
+    /// Split a workflow reference against the same aliases used by discovery.
+    pub(crate) fn split_operation_reference<'a>(&self, reference: &'a str) -> Option<(&'a str, &'a str)> {
+        split_operation_reference(reference, |selector| {
+            let normalized = normalize_connector_selector(selector);
+            self.connectors.iter().any(|connector| connector.matches_selector(&normalized))
+        })
+    }
+
+    /// Resolve one exact or unambiguous abbreviated connector selector.
     ///
     /// # Errors
-    ///
-    /// Returns an error if the operation fails.
+    /// Returns a selection error when no connector or several connectors match.
     pub fn resolve_connector(&self, selector: &str) -> Result<&DiscoveredConnector, SelectorError> {
         let normalized = normalize_connector_selector(selector);
         let exact = self
@@ -3141,6 +3149,44 @@ fn pluralize_object(object: &str) -> String {
     }
 }
 
+/// Resolve the boundary between a connector selector and an operation.
+///
+/// Full versioned identities require an explicit separator because a dotted
+/// suffix can belong to either a version or an operation. The exact identity
+/// must be in the catalog. Dotted aliases use the longest exact catalog prefix.
+pub(crate) fn split_operation_reference(
+    reference: &str,
+    mut matches_exact_connector: impl FnMut(&str) -> bool,
+) -> Option<(&str, &str)> {
+    let reference = reference.trim();
+    if let Some((connector, operation)) = reference.split_once("::") {
+        let connector = connector.trim();
+        let operation = operation.trim();
+        return (!connector.is_empty()
+            && !operation.is_empty()
+            && !operation.contains("::")
+            && (!connector.contains(':') || matches_exact_connector(connector)))
+            .then_some((connector, operation));
+    }
+    if reference.matches(':').count() >= 2 {
+        return None;
+    }
+    for (boundary, _) in reference.match_indices('.').rev() {
+        let connector = reference[..boundary].trim();
+        let operation = reference[boundary + 1..].trim();
+        if !connector.is_empty()
+            && !operation.is_empty()
+            && matches_exact_connector(connector)
+        {
+            return Some((connector, operation));
+        }
+    }
+    let (connector, operation) = reference.split_once('.')?;
+    let connector = connector.trim();
+    let operation = operation.trim();
+    (!connector.is_empty() && !operation.is_empty()).then_some((connector, operation))
+}
+
 #[must_use]
 pub fn normalize_connector_selector(selector: &str) -> String {
     selector
@@ -4300,6 +4346,49 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn workflow_reference_uses_catalog_boundaries_and_preserves_namespaces() {
+        let aliases = [
+            "github",
+            "test",
+            "test.mesh-remote",
+            "fcp.test.mesh-remote:utility:1",
+            "fcp.test.mesh-remote:utility:1.0.0",
+            "fcp.test.mesh-remote:utility:10.0.0",
+        ];
+        for (reference, expected) in [
+            ("github.issues.create", Some(("github", "issues.create"))),
+            ("git.issues.create", Some(("git", "issues.create"))),
+            ("test.mesh-remote.mesh.echo", Some(("test.mesh-remote", "mesh.echo"))),
+            ("fcp.test.mesh-remote:utility:1.0.0.mesh.echo", None),
+            (
+                "fcp.test.mesh-remote:utility:1.0.0::mesh.echo",
+                Some(("fcp.test.mesh-remote:utility:1.0.0", "mesh.echo")),
+            ),
+            ("test::mesh-remote.mesh.echo", Some(("test", "mesh-remote.mesh.echo"))),
+            ("github::tenant:read", Some(("github", "tenant:read"))),
+            ("github.tenant:read", Some(("github", "tenant:read"))),
+            (
+                "fcp.test.mesh-remote:utility:1::mesh.echo",
+                Some(("fcp.test.mesh-remote:utility:1", "mesh.echo")),
+            ),
+            ("fcp.test.mesh-remote:utility:1.mesh.echo", None),
+            ("fcp.test.mesh-remote:utility:2.0.0.mesh.echo", None),
+            ("fcp.test.mesh-remote:utility:2.0.0::mesh.echo", None),
+            ("fcp.test.mesh-remote:utility:1.0.1.mesh.echo", None),
+            ("github::", None),
+            ("::issues.create", None),
+            ("github::issues::create", None),
+            ("github", None),
+        ] {
+            assert_eq!(
+                split_operation_reference(reference, |selector| aliases.contains(&selector)),
+                expected,
+                "{reference}",
+            );
+        }
+    }
 
     /// All seven `CommandAvailability` variants for exhaustive testing.
     const ALL_AVAILABILITY: [CommandAvailability; 7] = [

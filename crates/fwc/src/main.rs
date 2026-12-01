@@ -3395,10 +3395,12 @@ struct ApprovalsArgs {
 
 #[derive(Args, Debug, Serialize)]
 struct PipeArgs {
-    /// Source operation (e.g. `github.list_issues`).
+    /// Source operation, e.g. `github.list_issues`.
+    /// Use `<canonical-id>::<operation>` to pin a connector version.
     source: String,
 
-    /// Target operation (e.g. `slack.send_message`).
+    /// Target operation, e.g. `slack.send_message`.
+    /// Dotted connector aliases resolve against the selected host catalog.
     target: String,
 
     /// Field mapping expression (e.g. `"title -> text, body -> desc"`).
@@ -3601,7 +3603,8 @@ struct PipelineRefArgs {
 
 #[derive(Args, Debug, Serialize)]
 struct PipelineRunArgs {
-    /// Pipeline name or explicit TOML path.
+    /// Pipeline name or explicit TOML path. Step operations accept connector.operation
+    /// or canonical-connector-id::operation for a specific connector version.
     pipeline: String,
 
     /// Bind a pipeline parameter as KEY=VALUE.
@@ -3629,7 +3632,8 @@ struct MapArgs {
     /// Flush NDJSON identities, results and final accounting as they arrive.
     #[arg(long, conflicts_with_all = ["json", "template", "template_file", "extract", "token_stats"])]
     stream: bool,
-    /// Operation to apply to every input (e.g. `github.get_issue`).
+    /// Operation to apply to every input, e.g. `github.get_issue`.
+    /// Use `<canonical-id>::<operation>` to pin a connector version.
     operation: String,
 
     /// Inline JSON array of inputs.
@@ -29066,10 +29070,12 @@ struct ResolvedHostOperation {
 }
 
 fn parse_operation_reference(reference: &str) -> Option<(&str, &str)> {
-    let (connector, operation) = reference.split_once('.')?;
+    let (connector, operation) = reference
+        .split_once("::")
+        .or_else(|| reference.split_once('.'))?;
     let connector = connector.trim();
     let operation = operation.trim();
-    if connector.is_empty() || operation.is_empty() {
+    if connector.is_empty() || operation.is_empty() || operation.contains("::") {
         return None;
     }
     Some((connector, operation))
@@ -29083,13 +29089,13 @@ fn invalid_operation_reference_dispatch(command: &str, reference: &str) -> Dispa
             "error": {
                 "type": "invalid-operation-reference",
                 "message": format!(
-                    "`{reference}` must use `<connector>.<operation>` syntax so `fwc` can resolve the target against the live host."
+                    "`{reference}` must identify a catalog connector and an operation. Use `<connector>.<operation>` or `<canonical-id>::<operation>` for an explicit version."
                 ),
                 "recoverable": true,
             },
             "next_actions": [
                 format!("fwc schema {reference}"),
-                "Use a selector like `github.issues.get` or `slack.chat.post_message`.".to_owned(),
+                "Use a selector like `github.issues.get` or `fcp.github:enterprise:v1::issues.get`.".to_owned(),
             ],
         }),
         exit_code: CliExitCode::Validation,
@@ -29257,9 +29263,16 @@ fn resolve_host_operation_from_catalog(
     command: &str,
     client: &HostAdminClient,
     catalog: &HostConnectorCatalog,
-    connector_selector: &str,
-    operation_selector: &str,
+    reference: &str,
 ) -> Result<ResolvedHostOperation, DispatchOutcome> {
+    let Some((connector_selector, operation_selector)) =
+        readiness::split_operation_reference(reference, |selector| {
+            let normalized = normalize_connector_selector(selector);
+            catalog.connectors.iter().any(|connector| connector.aliases.contains(&normalized))
+        })
+    else {
+        return Err(invalid_operation_reference_dispatch(command, reference));
+    };
     let connector = match catalog.resolve_connector(connector_selector) {
         Ok(connector) => connector.clone(),
         Err(error) => {
@@ -29271,7 +29284,8 @@ fn resolve_host_operation_from_catalog(
         }
     };
     let introspection = client
-        .introspect(connector.summary.id.as_str())
+        .introspect_with_provenance(connector.summary.id.as_str())
+        .map(|(introspection, _)| introspection)
         .map_err(|error| {
             if error.is::<pipe::budget::DeadlineExpired>() {
                 return workflow_setup_deadline_dispatch(command, "introspection");
@@ -32270,10 +32284,10 @@ fn pipe_dispatch(args: &PipeArgs, explicit_host: Option<&str>) -> Result<Dispatc
         Ok(mapping) => mapping,
         Err(message) => return Ok(pipe_error("mapping", "invalid-mapping", message)),
     };
-    let Some((source_connector, source_operation)) = parse_operation_reference(&args.source) else {
+    if parse_operation_reference(&args.source).is_none() {
         return Ok(invalid_operation_reference_dispatch("pipe", &args.source));
     };
-    let Some((target_connector, target_operation)) = parse_operation_reference(&args.target) else {
+    if parse_operation_reference(&args.target).is_none() {
         return Ok(invalid_operation_reference_dispatch("pipe", &args.target));
     };
     let input_text = if let Some(input) = &args.input {
@@ -32369,8 +32383,7 @@ fn pipe_dispatch(args: &PipeArgs, explicit_host: Option<&str>) -> Result<Dispatc
         "pipe",
         &client,
         &catalog,
-        source_connector,
-        source_operation,
+        &args.source,
     ) {
         Ok(operation) => operation,
         Err(_) if run_budget.remaining_ms(std::time::Instant::now()).is_err() => {
@@ -32386,8 +32399,7 @@ fn pipe_dispatch(args: &PipeArgs, explicit_host: Option<&str>) -> Result<Dispatc
         "pipe",
         &client,
         &catalog,
-        target_connector,
-        target_operation,
+        &args.target,
     ) {
         Ok(operation) => operation,
         Err(_) if run_budget.remaining_ms(std::time::Instant::now()).is_err() => {
@@ -33454,18 +33466,11 @@ fn resolve_live_pipeline_operations(
         if operations.contains_key(&step.operation) {
             continue;
         }
-        let Some((connector_selector, operation_selector)) = step.operation.split_once('.') else {
-            return Err(invalid_operation_reference_dispatch(
-                command,
-                &step.operation,
-            ));
-        };
         let resolved = match resolve_host_operation_from_catalog(
             command,
             client,
             catalog,
-            connector_selector,
-            operation_selector,
+            &step.operation,
         ) {
             Ok(resolved) => resolved,
             Err(outcome) => return Err(outcome),
@@ -35448,7 +35453,7 @@ fn resolve_recipe_operation_metadata(
             continue;
         }
 
-        let Some((connector_selector, operation_selector)) = step.operation.split_once('.') else {
+        let Some((connector_selector, operation_selector)) = catalog.split_operation_reference(&step.operation) else {
             let next_actions = recipe_next_actions(recipe);
             return Err(recipe_error_dispatch(
                 subcommand,
@@ -36015,7 +36020,7 @@ fn resolve_pipeline_operation_metadata(
             continue;
         }
 
-        let Some((connector_selector, operation_selector)) = step.operation.split_once('.') else {
+        let Some((connector_selector, operation_selector)) = catalog.split_operation_reference(&step.operation) else {
             return Err(pipeline_error_dispatch(
                 subcommand,
                 "invalid-pipeline-operation-reference",
@@ -36189,8 +36194,7 @@ fn map_dispatch_with_stream(
             ],
         ));
     };
-    let Some((connector_selector, operation_selector)) = parse_operation_reference(&args.operation)
-    else {
+    if parse_operation_reference(&args.operation).is_none() {
         return Ok(invalid_operation_reference_dispatch("map", &args.operation));
     };
     let client = HostAdminClient::new(&host.endpoint)?.with_read_budget(run_budget);
@@ -36210,8 +36214,7 @@ fn map_dispatch_with_stream(
         "map",
         &client,
         &catalog,
-        connector_selector,
-        operation_selector,
+        &args.operation,
     ) {
         Ok(resolved) => resolved,
         Err(_) if run_budget.remaining_ms(std::time::Instant::now()).is_err() => {
@@ -58015,6 +58018,151 @@ deny_ptrace = true
                 mock_introspection_response_with_tools(slack, vec![target]),
             ),
         ]
+    }
+
+    #[test]
+    fn workflow_commands_bind_qualified_connector_versions_on_the_wire() {
+        let id = "fcp.test.mesh-remote:utility:1.0.0";
+        let selected = mock_connector_summary_custom_json(id, "Remote", 1, "safe");
+        let other = mock_connector_summary_custom_json(
+            "fcp.test.mesh-remote:utility:10.0.0", "Remote", 1, "safe",
+        );
+        let short = mock_connector_summary_custom_json("fcp.test:utility:v1", "Test", 1, "safe");
+        let tool = mock_tool_descriptor_json(
+            "mesh.echo", "mesh.read", "low", "safe", "strict", None,
+            json!({"type": "object", "properties": {"message": {"type": "string"}}, "required": ["message"]}),
+            json!({"type": "object"}),
+        );
+        let explicit = format!("{id}::mesh.echo");
+        let alternate = "test.mesh-remote:utility:1.0.0::mesh.echo";
+        let token = test_capability_token_arg();
+        let directory = TempDir::new().unwrap();
+        let _history = super::install_test_history_path(directory.path().join("history.jsonl"));
+        let pipeline = directory.path().join("qualified.toml");
+        fs::write(&pipeline, format!(r#"
+[pipeline]
+name = "qualified"
+[[steps]]
+id = "first"
+operation = "{explicit}"
+input = {{ message = "hello" }}
+[[steps]]
+id = "second"
+operation = "{alternate}"
+depends_on = ["first"]
+input = {{ message = "{{{{steps.first.output.message}}}}" }}
+"#)).unwrap();
+        let pipeline_path = pipeline.display().to_string();
+
+        for command in ["pipe", "map", "pipeline"] {
+            let mut routes = vec![(
+                "POST /rpc/discover".to_owned(),
+                mock_discovery_response_with_connectors(vec![selected.clone(), other.clone(), short.clone()]),
+            )];
+            let introspection_count = if command == "map" { 1 } else { 2 };
+            for _ in 0..introspection_count {
+                routes.push((
+                    format!("GET /rpc/introspect/{id}"),
+                    mock_introspection_response_with_tools(selected.clone(), vec![tool.clone()]),
+                ));
+            }
+            if command == "map" {
+                routes.push(("POST /rpc/batch".to_owned(), mock_batch_response_json(&["item-1"])));
+            } else {
+                for _ in 0..2 {
+                    routes.push(("POST /rpc/preflight".to_owned(), mock_preflight_response_json(true)));
+                    routes.push(("POST /rpc/invoke".to_owned(), mock_invoke_response_json(json!({"message": "hello"}))));
+                }
+            }
+            let (host, server, log) = spawn_mock_host_sequence_with_body_log(routes);
+            let mut args = vec!["fwc", "--json", "--host", &host, command];
+            match command {
+                "pipe" => args.extend([explicit.as_str(), alternate, "--map", "message -> message", "--input", r#"{"message":"hello"}"#]),
+                "map" => args.extend([alternate, "--inputs", r#"[{"message":"hello"}]"#]),
+                _ => args.extend(["run", pipeline_path.as_str()]),
+            }
+            args.extend(["--capability-token", token.as_str()]);
+            let (exit, payload) = execute_json(&args);
+            server.join().unwrap();
+            assert_eq!(exit, CliExitCode::Success.into(), "{command}: {payload}");
+            for (route, body) in log.lock().unwrap().iter() {
+                if route == "POST /rpc/invoke" || route == "POST /rpc/batch" {
+                    let value: Value = serde_json::from_str(body).unwrap();
+                    let requests = if route == "POST /rpc/batch" {
+                        value["operations"].as_array().unwrap().iter().map(|member| &member["request"]).collect::<Vec<_>>()
+                    } else {
+                        vec![&value]
+                    };
+                    for request in requests {
+                        assert_eq!(request["connector_id"], id);
+                        assert_eq!(request["operation"], "mesh.echo");
+                        assert_eq!(request["input"]["message"], "hello");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn workflow_reference_refuses_ambiguous_or_missing_versions_before_dispatch() {
+        let id = "fcp.test.mesh-remote:utility:10.0.0";
+        let selected = mock_connector_summary_custom_json(id, "Remote", 1, "safe");
+        let other = mock_connector_summary_custom_json(
+            "fcp.test.mesh-remote:utility:20.0.0", "Remote", 1, "safe",
+        );
+        for reference in [
+            "test.mesh-remote.mesh.echo",
+            "fcp.test.mesh-remote:utility:1.0.0::mesh.echo",
+            "fcp.test.mesh-remote:utility:1.mesh.echo",
+            "fcp.test.mesh-remote:utility:10.0.0.mesh.echo",
+        ] {
+            let (host, server) = spawn_mock_host_sequence(vec![(
+                "POST /rpc/discover".to_owned(),
+                mock_discovery_response_with_connectors(vec![selected.clone(), other.clone()]),
+            )]);
+            let (exit, payload) = execute_json(&[
+                "fwc", "--json", "--host", &host, "map", reference,
+                "--inputs", r#"[{}]"#, "--capability-token", &test_capability_token_arg(),
+            ]);
+            server.join().unwrap();
+            assert_ne!(exit, CliExitCode::Success.into(), "{payload}");
+        }
+    }
+
+    #[test]
+    fn workflow_reference_never_switches_connectors_after_selecting_a_namespace() {
+        let id = "fcp.test.mesh-remote:utility:1.0.0";
+        let selected = mock_connector_summary_custom_json(id, "Remote", 1, "safe");
+        let short = mock_connector_summary_custom_json("fcp.test:utility:v1", "Test", 1, "safe");
+        let tool = mock_tool_descriptor_json(
+            "mesh.echo", "mesh.read", "low", "safe", "strict", None,
+            json!({"type": "object"}), json!({"type": "object"}),
+        );
+        for wrong_identity in [false, true] {
+            let introspection = mock_introspection_response_with_tools(
+                if wrong_identity { short.clone() } else { selected.clone() },
+                vec![tool.clone()],
+            );
+            let (host, server) = spawn_mock_host_sequence(vec![
+                (
+                    "POST /rpc/discover".to_owned(),
+                    mock_discovery_response_with_connectors(vec![selected.clone(), short.clone()]),
+                ),
+                (format!("GET /rpc/introspect/{id}"), introspection),
+            ]);
+            let reference = if wrong_identity {
+                "test.mesh-remote.mesh.echo"
+            } else {
+                "test.mesh-remote.missing.operation"
+            };
+            let outcome = execute(&[
+                "fwc".to_owned(), "--json".to_owned(), "--host".to_owned(), host,
+                "map".to_owned(), reference.to_owned(), "--inputs".to_owned(), "[{}]".to_owned(),
+                "--capability-token".to_owned(), test_capability_token_arg(),
+            ]).unwrap();
+            server.join().unwrap();
+            assert_ne!(outcome.exit_code, CliExitCode::Success.into(), "{}", outcome.text);
+        }
     }
 
     #[test]
