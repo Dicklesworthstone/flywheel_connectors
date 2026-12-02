@@ -528,6 +528,9 @@ impl WebhookIngressError {
 /// 503; malformed outcomes and unrelated external failures are 502.
 /// A successfully authenticated Slack URL-verification result may return only
 /// its bounded challenge as HTTP 200 JSON. No other provider data is reflected.
+/// An explicit Slack form admission returns `(StatusCode::OK, Value::Null)` as
+/// an internal empty-body marker. HTTP callers must emit zero body bytes for
+/// that pair, never serialize it as JSON `null`.
 #[must_use]
 pub fn response_for(response: &InvokeResponse) -> (StatusCode, Value) {
     if response.r#type != "response" {
@@ -582,6 +585,22 @@ pub fn response_for(response: &InvokeResponse) -> (StatusCode, Value) {
 fn admitted_response(result: &Value) -> Option<(StatusCode, Value)> {
     if result.get("accepted").and_then(Value::as_bool) != Some(true) {
         return None;
+    }
+    if let Some(acknowledgement) = result.get("acknowledgement") {
+        // Only this exact authenticated receiver contract can select an empty
+        // provider response. A marker attached to an event, verification or
+        // ordinary duplicate must fail closed rather than fall through.
+        let acknowledgement = acknowledgement.as_object()?;
+        if result.as_object()?.len() != 4
+            || result.get("status_code").and_then(Value::as_u64) != Some(200)
+            || result.get("duplicate").and_then(Value::as_bool).is_none()
+            || acknowledgement.len() != 2
+            || acknowledgement.get("provider")?.as_str()? != "slack"
+            || acknowledgement.get("kind")?.as_str()? != "empty"
+        {
+            return None;
+        }
+        return Some((StatusCode::OK, Value::Null));
     }
     match result.get("status_code").and_then(Value::as_u64)? {
         202 if result.get("verification").is_none() && result.get("duplicate").is_none() => {
@@ -1759,6 +1778,141 @@ mod tests {
         );
         inconsistent.error = Some(FcpError::InvalidSignature);
         assert_eq!(response_for(&inconsistent).0, StatusCode::BAD_GATEWAY);
+    }
+
+    fn slack_empty_acknowledgement_result(duplicate: bool) -> Value {
+        json!({
+            "accepted": true,
+            "status_code": 200,
+            "acknowledgement": {"provider": "slack", "kind": "empty"},
+            "duplicate": duplicate,
+        })
+    }
+
+    #[test]
+    fn slack_form_admission_and_duplicate_select_an_empty_body() {
+        for duplicate in [false, true] {
+            let response = InvokeResponse::ok(
+                RequestId::random(),
+                slack_empty_acknowledgement_result(duplicate),
+            );
+            assert_eq!(response_for(&response), (StatusCode::OK, Value::Null));
+        }
+    }
+
+    #[test]
+    fn malformed_slack_acknowledgements_cannot_select_a_success_response() {
+        for (pointer, replacement) in [
+            ("/accepted", json!(false)),
+            ("/accepted", json!("true")),
+            ("/status_code", json!(202)),
+            ("/status_code", json!(403)),
+            ("/status_code", json!("200")),
+            ("/status_code", json!(200.0)),
+            ("/duplicate", Value::Null),
+            ("/duplicate", json!("false")),
+            ("/duplicate", json!(0)),
+            ("/acknowledgement", Value::Null),
+            ("/acknowledgement", json!("empty")),
+            ("/acknowledgement", json!(["slack", "empty"])),
+            ("/acknowledgement/provider", json!("github")),
+            ("/acknowledgement/provider", json!(true)),
+            ("/acknowledgement/kind", json!("url_verification")),
+            ("/acknowledgement/kind", json!("redirect")),
+        ] {
+            let mut result = slack_empty_acknowledgement_result(false);
+            *result.pointer_mut(pointer).expect("fixture field") = replacement;
+            let (status, body) = response_for(&InvokeResponse::ok(RequestId::random(), result));
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{pointer}");
+            assert_eq!(body["reason_code"], "invalid_receiver_response");
+        }
+        for field in ["accepted", "status_code", "duplicate"] {
+            let mut result = slack_empty_acknowledgement_result(false);
+            result.as_object_mut().unwrap().remove(field);
+            assert_eq!(
+                response_for(&InvokeResponse::ok(RequestId::random(), result)).0,
+                StatusCode::BAD_GATEWAY,
+                "missing {field}",
+            );
+        }
+        for field in ["provider", "kind"] {
+            let mut result = slack_empty_acknowledgement_result(false);
+            result["acknowledgement"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert_eq!(
+                response_for(&InvokeResponse::ok(RequestId::random(), result)).0,
+                StatusCode::BAD_GATEWAY,
+                "missing {field}",
+            );
+        }
+    }
+
+    #[test]
+    fn slack_acknowledgement_markers_cannot_mix_with_other_reply_contracts() {
+        for duplicate in [false, true] {
+            for (field, value) in [
+                ("event", json!({"payload": "private-event"})),
+                ("ingest_log", json!({"signature": "private-signature"})),
+                (
+                    "verification",
+                    json!({
+                        "provider": "slack", "kind": "url_verification",
+                        "challenge": "private-challenge",
+                    }),
+                ),
+                (
+                    "headers",
+                    json!({"location": "https://private.example.test"}),
+                ),
+            ] {
+                let mut result = slack_empty_acknowledgement_result(duplicate);
+                result[field] = value;
+                let (status, body) = response_for(&InvokeResponse::ok(RequestId::random(), result));
+                assert_eq!(status, StatusCode::BAD_GATEWAY, "{field}");
+                assert!(!body.to_string().contains("private-"));
+            }
+        }
+        for (field, value) in [
+            ("challenge", json!("private-challenge")),
+            ("body", json!("private-body")),
+            ("status_code", json!(200)),
+        ] {
+            let mut result = slack_empty_acknowledgement_result(false);
+            result["acknowledgement"][field] = value;
+            let (status, body) = response_for(&InvokeResponse::ok(RequestId::random(), result));
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{field}");
+            assert!(!body.to_string().contains("private-"));
+        }
+        for mut result in [
+            json!({"accepted": true, "status_code": 202, "event": {}}),
+            json!({"accepted": true, "status_code": 200, "duplicate": true}),
+            slack_verification_result(json!("private-challenge")),
+        ] {
+            // An unrecognized marker cannot silently fall through to any
+            // pre-existing JSON success contract.
+            result["acknowledgement"] = Value::Null;
+            let (status, body) = response_for(&InvokeResponse::ok(RequestId::random(), result));
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+            assert!(!body.to_string().contains("private-"));
+        }
+    }
+
+    #[test]
+    fn slack_empty_acknowledgement_requires_a_canonical_success() {
+        let mut response = InvokeResponse::ok(
+            RequestId::random(),
+            slack_empty_acknowledgement_result(false),
+        );
+        response.error = Some(FcpError::InvalidSignature);
+        assert_eq!(response_for(&response).0, StatusCode::BAD_GATEWAY);
+        response.error = None;
+        response.status = InvokeStatus::Error;
+        assert_eq!(response_for(&response).0, StatusCode::BAD_GATEWAY);
+        response.status = InvokeStatus::Ok;
+        response.r#type = "event".to_owned();
+        assert_eq!(response_for(&response).0, StatusCode::BAD_GATEWAY);
     }
 
     fn slack_verification_result(challenge: Value) -> Value {

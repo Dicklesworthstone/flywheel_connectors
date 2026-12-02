@@ -318,9 +318,36 @@ Retention is bounded to `1000` event bodies per endpoint, `16 MiB` per endpoint,
 | slack | `X-Slack-Signature` | `slack-signature-v0` | Requires `X-Slack-Request-Timestamp`, signs `v0:{timestamp}:{raw_body}`, enforces tolerance |
 | twilio | `X-Twilio-Signature` | `twilio-hmac-sha1` | Form: Base64 HMAC-SHA1 over the exact URL plus sorted field names and values. JSON: HMAC-SHA1 over the exact URL, with its `bodySHA256` binding the raw body. |
 
+Slack intake accepts JSON events and native `application/x-www-form-urlencoded`
+slash commands and interactions. Commands retain their decoded string fields;
+an interaction's sole `payload` field is decoded into its native JSON object.
+Supported types are `block_actions`, `interactive_message`, `shortcut`,
+`message_action`, `view_submission`, and `view_closed`. Suggestions and unknown
+interaction types are rejected because this receiver cannot produce their
+specialized synchronous replies. Modal submissions receive a plain
+acknowledgement; custom validation or modal-update responses are not supported.
+
+Slack forms require the exact raw `body` without `payload` or `params` aliases.
+The parser rejects duplicate decoded field names, invalid percent escapes,
+invalid UTF-8, mixed command/interaction envelopes, and more than 1024 fields.
+JSON and forms have disjoint grammars so changing the unsigned Content-Type
+cannot reinterpret signed JSON as a command. The original bytes, including
+percent escapes and `+`, remain authoritative for signatures and replay.
+
+After durable acceptance or confirmed authenticated replay, the connector
+returns `accepted: true`, `status_code: 200`,
+`acknowledgement: {provider: "slack", kind: "empty"}`, and a boolean `duplicate`.
+The host translates only this exact contract into an empty HTTP 200 response.
+No payload, `response_url`, or user-selected reply is reflected or invoked.
+Slack requires acknowledgement within three seconds; configure the host's total
+budget and storage performance accordingly. The receiver never acknowledges
+before persistence merely to meet that timing requirement. See Slack's
+[command contract](https://docs.slack.dev/interactivity/implementing-slash-commands/)
+and [interaction contract](https://docs.slack.dev/interactivity/handling-user-interaction/).
+
 Twilio adapters should pass the original body and externally visible URL. The URL's scheme, host, effective port, and path must match the configured endpoint; query parameters remain part of the exact signed URL. Configure `public_base_url` to the provider-visible base, including `/webhooks` when using the host HTTP adapter.
 
-Native form bodies decode percent escapes and `+` spaces with strict UTF-8 validation. Repeated values are sorted and deduplicated to match Twilio's signing rules; stored fields are strings or arrays of distinct strings. An optional `params` object must describe that same authenticated field set and cannot replace a different body or payload. Form intake accepts at most `1024` fields and bounds the expanded canonical signing data to `16 MiB` before copying repeated names and values; the configured body-size limit still applies.
+Native Twilio form bodies decode percent escapes and `+` spaces with strict UTF-8 validation. Repeated values are sorted and deduplicated to match Twilio's signing rules; stored fields are strings or arrays of distinct strings. An optional `params` object must describe that same authenticated field set and cannot replace a different body or payload. Form intake accepts at most `1024` fields and bounds the expanded canonical signing data to `16 MiB` before copying repeated names and values; the configured body-size limit still applies.
 
 Twilio JSON intake requires `body` with the exact original bytes and exactly one valid `bodySHA256` query parameter. Reserializing the same JSON value changes its hash. Nonempty form `params` are rejected for JSON, and a form request containing `bodySHA256` is rejected so changing Content-Type cannot bypass body authentication.
 
@@ -335,7 +362,7 @@ The host HTTP adapter supplies its own fresh `delivery_id`, so HTTP deliveries u
 
 Twilio resource SIDs identify a message or call, not an individual delivery. Without an explicit delivery ID, successive status callbacks for one SID receive distinct IDs when their payload changes, while equivalent retries remain duplicates.
 
-Replay checks also use a separate identity derived after successful signature verification. Input delivery/request IDs and the listed transport headers remain public metadata; changing or removing them cannot make previously accepted authenticated content new. A known authenticated identity returns exactly `{"accepted":true,"status_code":200,"duplicate":true}` from the connector. It adds no journal record, event, cursor sequence, or unsigned-ID alias, and does not invent original event metadata. Durable reopening and event-body eviction preserve this proof of prior acceptance. New authenticated content using a retained public ID still returns `409`.
+Replay checks also use a separate identity derived after successful signature verification. Input delivery/request IDs and the listed transport headers remain public metadata; changing or removing them cannot make previously accepted authenticated content new. A known authenticated identity returns exactly `{"accepted":true,"status_code":200,"duplicate":true}` from the connector, or the empty-acknowledgement contract above for Slack forms. It adds no journal record, event, cursor sequence, or unsigned-ID alias, and does not invent original event metadata. Durable reopening and event-body eviction preserve this proof of prior acceptance. New authenticated content using a retained public ID still returns `409`.
 
 For ordinary events from generic, GitHub, Stripe, and Slack endpoints, the authenticated identity hashes the exact raw body. Stripe and Slack timestamps are excluded, so a retry re-signed at another valid timestamp remains a duplicate. Identical authenticated content is conservatively treated as the same delivery within an endpoint, even if a sender assigns a fresh public ID.
 

@@ -416,7 +416,7 @@ when a delivery outcome is uncertain.
 ## Authentication, acknowledgment, and replay
 
 The adapter supports the receiver's existing provider verification profiles:
-generic HMAC, GitHub, Stripe, Slack, and Twilio. JSON and Twilio form bodies
+generic HMAC, GitHub, Stripe, Slack, and Twilio. JSON, Slack form, and Twilio form bodies
 are forwarded unchanged. Twilio JSON keeps the exact query containing its
 `bodySHA256`; Twilio form verification uses the receiver's canonical field
 rules. See the [signature contract](../../connectors/webhook-receiver/README.md#signature-and-event-id-behavior).
@@ -429,6 +429,17 @@ digest recognizes previously accepted ordinary event payloads even when the HTTP
 attempt has a new host identity. It confirms prior acceptance without creating
 another event or reserving the retry's delivery identity. Slack URL verification has the control-exchange
 behavior described below.
+
+Slack slash commands and supported interactions receive a zero-byte HTTP 200
+after the receiver durably records the delivery or proves that the same signed
+body was previously accepted. A retry creates no second event or journal record,
+including after receiver restart. The adapter requires an exact receiver
+acknowledgement contract; provider fields cannot select an arbitrary response.
+Decoded command fields and interaction payloads remain available through
+`webhook.events.poll`. This route does not invoke `response_url`, return dynamic
+select options, or supply custom modal validation responses. Slack's three-second
+acknowledgement limit requires an appropriate end-to-end host timeout and storage
+latency; persistence is never skipped to return an early success.
 
 Ordinary event replies contain only `accepted`, `status_code`, and `reason_code`.
 An accepted event delivery returns:

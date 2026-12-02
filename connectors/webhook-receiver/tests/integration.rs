@@ -2102,6 +2102,167 @@ async fn events_ingest_accepts_slack_signature() {
 }
 
 #[fcp_async_core::runtime::test]
+#[cfg(unix)]
+async fn slack_forms_are_durably_admitted_and_acknowledged_once_across_restart() {
+    let storage = DurableReceiverFixture::new();
+    let mut c = setup_connector_with_config(storage.config(true)).await;
+    let endpoint = create_endpoint(&mut c, "/hooks/slack", "slack", "slack_secret").await;
+    let timestamp = unix_seconds();
+    let payload = json!({
+        "type": "block_actions",
+        "user": {"id": "U123"},
+        "actions": [{"action_id": "approve", "value": "release + ready"}],
+    });
+    let encoded = percent_encoding::utf8_percent_encode(
+        &payload.to_string(),
+        percent_encoding::NON_ALPHANUMERIC,
+    )
+    .to_string();
+    let bodies = [
+        "command=%2Fdeploy&text=release+%2B+ready&trigger_id=123".to_owned(),
+        format!("payload={encoded}"),
+    ];
+    for (index, body) in bodies.iter().enumerate() {
+        let mut headers = slack_signature_headers("slack_secret", body, timestamp);
+        headers["Content-Type"] = json!("application/x-www-form-urlencoded; charset=utf-8");
+        let accepted = ingest(
+            &mut c,
+            "/hooks/slack",
+            headers,
+            body,
+            &format!("slack-form-{index}"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            accepted,
+            json!({
+                "accepted": true, "status_code": 200,
+                "acknowledgement": {"provider": "slack", "kind": "empty"},
+                "duplicate": false,
+            })
+        );
+    }
+    drop(c);
+    let mut c = setup_connector_with_config(storage.config(false)).await;
+    for (index, body) in bodies.iter().enumerate() {
+        // Slack may sign the same delivery at a fresh timestamp, and HTTP
+        // retries deliberately carry new unsigned delivery/request identities.
+        let mut headers = slack_signature_headers("slack_secret", body, timestamp + 1);
+        headers["Content-Type"] = json!("application/x-www-form-urlencoded");
+        let duplicate = ingest(
+            &mut c,
+            "/hooks/slack",
+            headers,
+            body,
+            &format!("retry-form-{index}"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            duplicate,
+            json!({
+                "accepted": true, "status_code": 200,
+                "acknowledgement": {"provider": "slack", "kind": "empty"},
+                "duplicate": true,
+            })
+        );
+    }
+    let page = c
+        .handle_invoke(json!({
+            "operation_id": "webhook.events.poll",
+            "input": {"endpoint_id": endpoint["endpoint_id"], "start": "earliest"},
+        }))
+        .await
+        .unwrap();
+    let events = page["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["payload"]["command"], "/deploy");
+    assert_eq!(events[0]["payload"]["text"], "release + ready");
+    assert_eq!(events[1]["payload"], payload);
+}
+
+#[fcp_async_core::runtime::test]
+async fn slack_forms_preserve_exact_signature_freshness_and_fcp_authority() {
+    let mut c = setup_connector().await;
+    create_endpoint(&mut c, "/hooks/slack", "slack", "slack_secret").await;
+    let body = "command=%2Fdeploy&text=release+ready";
+    let timestamp = unix_seconds();
+    let mut headers = slack_signature_headers("slack_secret", body, timestamp);
+    headers["Content-Type"] = json!("application/x-www-form-urlencoded");
+    // Decodes identically, but the signed bytes are different.
+    assert!(matches!(
+        ingest(
+            &mut c,
+            "/hooks/slack",
+            headers.clone(),
+            "command=%2Fdeploy&text=release%20ready",
+            "changed"
+        )
+        .await,
+        Err(FcpError::External {
+            status_code: Some(401),
+            ..
+        })
+    ));
+    let mut stale = slack_signature_headers("slack_secret", body, timestamp - 3600);
+    stale["Content-Type"] = headers["Content-Type"].clone();
+    assert!(matches!(
+        ingest(&mut c, "/hooks/slack", stale, body, "stale").await,
+        Err(FcpError::External {
+            status_code: Some(401),
+            ..
+        })
+    ));
+    let mut request = c
+        .request(json!({
+            "operation_id": "webhook.events.ingest",
+            "input": {"method": "POST", "path": "/hooks/slack", "body": body, "headers": headers},
+        }))
+        .unwrap();
+    request.zone_id = ZoneId::public();
+    assert!(c.inner.handle_invoke(json!(request)).await.is_err());
+    let recent = c
+        .handle_invoke(json!({"operation_id": "webhook.events.recent", "input": {}}))
+        .await
+        .unwrap();
+    assert_eq!(recent["events"].as_array().unwrap().len(), 0);
+    let accepted = ingest(&mut c, "/hooks/slack", headers, body, "valid")
+        .await
+        .unwrap();
+    assert_eq!(accepted["duplicate"], false);
+}
+
+#[fcp_async_core::runtime::test]
+async fn slack_forms_cannot_bypass_durable_admission_or_reinterpret_signed_json() {
+    let mut c = setup_connector_with_config(json!({
+        "public_base_url": "https://hooks.flywheel.test", "allow_ephemeral_ingest": false,
+    }))
+    .await;
+    create_endpoint(&mut c, "/hooks/slack", "slack", "slack_secret").await;
+    let body = "command=%2Fdeploy&text=ready";
+    let mut headers = slack_signature_headers("slack_secret", body, unix_seconds());
+    headers["Content-Type"] = json!("application/x-www-form-urlencoded");
+    assert!(
+        ingest(&mut c, "/hooks/slack", headers, body, "no-storage")
+            .await
+            .is_err()
+    );
+    let mut c = setup_connector().await;
+    create_endpoint(&mut c, "/hooks/slack", "slack", "slack_secret").await;
+    let json_body = r#"{"type":"event_callback","text":"&command=/pretend&text=forged"}"#;
+    let mut headers = slack_signature_headers("slack_secret", json_body, unix_seconds());
+    headers["Content-Type"] = json!("application/x-www-form-urlencoded");
+    assert!(matches!(
+        ingest(&mut c, "/hooks/slack", headers, json_body, "polyglot").await,
+        Err(FcpError::External {
+            status_code: Some(400),
+            ..
+        })
+    ));
+}
+
+#[fcp_async_core::runtime::test]
 async fn slack_url_verification_retries_do_not_store_events_or_consume_replay_ids() {
     let mut c = setup_connector().await;
     let endpoint = create_endpoint(&mut c, "/hooks/slack", "slack", "slack_secret").await;

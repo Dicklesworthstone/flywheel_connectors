@@ -386,7 +386,7 @@ pub(super) fn routes(
 async fn receive(
     State(service): State<Arc<Service>>,
     request: Request<Body>,
-) -> (StatusCode, Json<Value>) {
+) -> axum::response::Response {
     let started = Instant::now();
     let host = &service.host;
     let (status, body) = service
@@ -405,7 +405,18 @@ async fn receive(
         duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         "webhook ingress completed"
     );
-    (status, Json(body))
+    http_response((status, body))
+}
+
+/// The shared adapter uses only `(200, null)` for a verified empty Slack
+/// acknowledgement. Keep that internal marker off the wire; every other
+/// outcome retains the ordinary JSON response contract.
+fn http_response((status, body): (StatusCode, Value)) -> axum::response::Response {
+    if status == StatusCode::OK && body.is_null() {
+        axum::response::IntoResponse::into_response(status)
+    } else {
+        axum::response::IntoResponse::into_response((status, Json(body)))
+    }
 }
 
 #[cfg(test)]
@@ -521,6 +532,116 @@ mod tests {
             .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(body.get("challenge").is_none());
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn webhook_http_response_preserves_json_contracts() {
+        for (status, value) in [
+            (StatusCode::ACCEPTED, json!({"accepted": true})),
+            (
+                StatusCode::OK,
+                json!({"challenge": "authenticated-challenge"}),
+            ),
+            (StatusCode::OK, json!({"reason_code": "already_accepted"})),
+            (StatusCode::BAD_GATEWAY, json!({"accepted": false})),
+            (StatusCode::SERVICE_UNAVAILABLE, Value::Null),
+        ] {
+            let expected = serde_json::to_vec(&value).unwrap();
+            let response = http_response((status, value));
+            assert_eq!(response.status(), status);
+            assert_eq!(response.headers()["content-type"], "application/json");
+            let bytes = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .expect("bounded HTTP body");
+            assert_eq!(bytes.as_ref(), expected);
+        }
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn webhook_slack_form_acknowledgements_are_empty_over_http() {
+        const FORM: &str = "command=%2Fdeploy&text=release+now&user_id=U123";
+        let runtime = Arc::new(runtime(1024, 15_000, 8));
+        let deliveries = Arc::new(AtomicUsize::new(0));
+        let route_runtime = Arc::clone(&runtime);
+        let route_deliveries = Arc::clone(&deliveries);
+        let app = Router::new().route(
+            WEBHOOK_INGRESS_ROUTE,
+            post(move |request: Request<Body>| {
+                let runtime = Arc::clone(&route_runtime);
+                let deliveries = Arc::clone(&route_deliveries);
+                async move {
+                    http_response(
+                        runtime
+                            .receive(request, |invocation, _| async move {
+                                assert_eq!(invocation.input["body"], FORM);
+                                assert_eq!(
+                                    invocation.input["headers"]["content-type"],
+                                    "application/x-www-form-urlencoded"
+                                );
+                                let attempt = deliveries.fetch_add(1, Ordering::AcqRel);
+                                let mut result = json!({
+                                    "accepted": true,
+                                    "status_code": 200,
+                                    "acknowledgement": {"provider": "slack", "kind": "empty"},
+                                    "duplicate": attempt != 0,
+                                });
+                                if attempt == 2 {
+                                    result["event"] = json!({"text": "private-event"});
+                                }
+                                Ok(InvokeResponse::ok(invocation.id, result))
+                            })
+                            .await,
+                    )
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = fcp_async_core::channel::watch::channel(false);
+        let server = task::spawn(async move { serve_tcp(listener, app, shutdown_rx).await });
+
+        for attempt in 0..3 {
+            let mut stream = fcp_async_core::net::TcpStream::connect(address)
+                .await
+                .expect("connect to webhook HTTP listener");
+            let request = format!(
+                "POST /webhooks/incoming HTTP/1.1\r\n\
+                 Host: {address}\r\n\
+                 Content-Type: application/x-www-form-urlencoded\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\r\n{FORM}",
+                FORM.len(),
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            let mut wire = Vec::new();
+            fcp_async_core::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut wire))
+                .await
+                .expect("bounded HTTP response")
+                .expect("read HTTP response");
+            let wire = String::from_utf8(wire).unwrap();
+            let (head, body) = wire.split_once("\r\n\r\n").expect("HTTP framing");
+            if attempt < 2 {
+                assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+                assert!(body.is_empty(), "Slack must receive zero bytes: {body:?}");
+                assert!(!head.to_ascii_lowercase().contains("application/json"));
+            } else {
+                assert!(head.starts_with("HTTP/1.1 502 Bad Gateway"), "{head}");
+                assert!(head.to_ascii_lowercase().contains("application/json"));
+                let rejected: Value = serde_json::from_str(body).unwrap();
+                assert_eq!(rejected["reason_code"], "invalid_receiver_response");
+                assert!(!body.contains("private-event"));
+            }
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        shutdown_tx.send(true).unwrap();
+        fcp_async_core::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("bounded HTTP shutdown")
+            .expect("join HTTP server")
+            .expect("HTTP server shutdown");
+        assert_eq!(deliveries.load(Ordering::Acquire), 3);
+        assert_eq!(runtime.active.load(Ordering::Acquire), 0);
     }
 
     #[fcp_async_core::runtime::test]

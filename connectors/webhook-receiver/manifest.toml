@@ -5,7 +5,7 @@ min_mesh_version = "2.0.0"
 min_protocol = "fcp2-sym/2.0"
 protocol_features = []
 max_datagram_bytes = 65000
-interface_hash = "blake3-256:fcp.interface.v2:29e73fbee8e8a78d460315e90ecc0b4e71631f64e844f2a17a66c1c1adcbf43b"
+interface_hash = "blake3-256:fcp.interface.v2:0d4b6dd29c0f46f7d1a9aa70bd7fac83446a51a89ffaf46b0f36eef94f04e0b6"
 
 [connector]
 id = "fcp.webhook-receiver"
@@ -360,7 +360,7 @@ required = [
 type = "object"
 
 [provides.operations."webhook.events.ingest".input_schema.properties.body]
-description = "Raw JSON or Twilio form body string exactly as received"
+description = "Raw JSON, Twilio form, or Slack command/interaction form body exactly as received"
 type = "string"
 
 [provides.operations."webhook.events.ingest".input_schema.properties.body_size_bytes]
@@ -400,7 +400,7 @@ description = "Webhook request path to route to a registered endpoint"
 type = "string"
 
 [provides.operations."webhook.events.ingest".input_schema.properties.payload]
-description = "Parsed payload fallback; raw body is required for Twilio JSON verification"
+description = "Parsed payload fallback; raw body is required for Twilio JSON and Slack forms"
 type = "object"
 
 [provides.operations."webhook.events.ingest".input_schema.properties.source_ip]
@@ -477,6 +477,30 @@ const = 200
 
 [provides.operations."webhook.events.ingest".output_schema.oneOf.properties.duplicate]
 const = true
+
+[[provides.operations."webhook.events.ingest".output_schema.oneOf]]
+required = ["accepted", "status_code", "acknowledgement", "duplicate"]
+additionalProperties = false
+
+[provides.operations."webhook.events.ingest".output_schema.oneOf.properties.accepted]
+const = true
+
+[provides.operations."webhook.events.ingest".output_schema.oneOf.properties.status_code]
+const = 200
+
+[provides.operations."webhook.events.ingest".output_schema.oneOf.properties.duplicate]
+type = "boolean"
+
+[provides.operations."webhook.events.ingest".output_schema.oneOf.properties.acknowledgement]
+type = "object"
+required = ["provider", "kind"]
+additionalProperties = false
+
+[provides.operations."webhook.events.ingest".output_schema.oneOf.properties.acknowledgement.properties.provider]
+const = "slack"
+
+[provides.operations."webhook.events.ingest".output_schema.oneOf.properties.acknowledgement.properties.kind]
+const = "empty"
 
 [provides.operations."webhook.events.ingest".network_constraints]
 host_allow = ["localhost.localdomain"]

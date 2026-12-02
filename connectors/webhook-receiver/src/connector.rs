@@ -307,6 +307,13 @@ struct IngestBody {
     body_bytes: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyFormat {
+    Json,
+    TwilioForm,
+    SlackForm,
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct SignatureProof {
     provider: String,
@@ -1459,11 +1466,12 @@ impl WebhookReceiverConnector {
         in_flight_count: u64,
         now_ms: u64,
     ) -> Result<serde_json::Value, WebhookReceiverError> {
-        let body = ingest_body(
-            input,
-            config.max_body_bytes,
-            endpoint.provider == WebhookProvider::Twilio && is_form_content_type(headers),
-        )?;
+        let body_format = match (endpoint.provider, is_form_content_type(headers)) {
+            (WebhookProvider::Twilio, true) => BodyFormat::TwilioForm,
+            (WebhookProvider::Slack, true) => BodyFormat::SlackForm,
+            _ => BodyFormat::Json,
+        };
+        let body = ingest_body(input, config.max_body_bytes, body_format)?;
         let signature = verify_endpoint_signature(
             endpoint,
             headers,
@@ -1482,6 +1490,7 @@ impl WebhookReceiverConnector {
         // repeat a fresh authenticated challenge without creating an event.
         if endpoint.provider == WebhookProvider::Slack
             && endpoint.signature_algorithm == "slack-signature-v0"
+            && body_format == BodyFormat::Json
             && body.payload.get("type").and_then(Value::as_str) == Some("url_verification")
         {
             let challenge = body
@@ -1527,11 +1536,21 @@ impl WebhookReceiverConnector {
             signature_valid: true,
             source_ip: source_ip.clone(),
         };
-        if self
+        let admission = self
             .store
-            .admit_authenticated_event(event, signature.replay_digest)?
-            == AuthenticatedAdmission::AlreadyAccepted
-        {
+            .admit_authenticated_event(event, signature.replay_digest)?;
+        if body_format == BodyFormat::SlackForm {
+            // The host may emit Slack's empty HTTP acknowledgement only after
+            // durable admission or proof that these authenticated bytes were
+            // accepted before. Provider data never chooses the response body.
+            return Ok(json!({
+                "accepted": true,
+                "status_code": 200,
+                "acknowledgement": { "provider": "slack", "kind": "empty" },
+                "duplicate": admission == AuthenticatedAdmission::AlreadyAccepted,
+            }));
+        }
+        if admission == AuthenticatedAdmission::AlreadyAccepted {
             // The retained digest proves prior acceptance even when its event
             // body has been evicted. Do not invent the original ID or time from
             // this retry's unsigned metadata or publish another event.
@@ -1780,9 +1799,9 @@ fn validate_ingest_content_type(
         .trim()
         .to_ascii_lowercase();
     let json_like = media_type == "application/json" || media_type.ends_with("+json");
-    let twilio_form =
-        provider == WebhookProvider::Twilio && media_type == "application/x-www-form-urlencoded";
-    if json_like || twilio_form {
+    let provider_form = matches!(provider, WebhookProvider::Twilio | WebhookProvider::Slack)
+        && media_type == "application/x-www-form-urlencoded";
+    if json_like || provider_form {
         Ok(())
     } else {
         Err(WebhookReceiverError::UnsupportedMediaType {
@@ -1794,11 +1813,21 @@ fn validate_ingest_content_type(
 fn ingest_body(
     input: &serde_json::Value,
     max_bytes: usize,
-    form_encoded: bool,
+    format: BodyFormat,
 ) -> Result<IngestBody, WebhookReceiverError> {
     if optional_usize_field(input, "body_size_bytes")?.is_some_and(|size| size > max_bytes) {
         return Err(WebhookReceiverError::PayloadTooLarge {
             message: format!("webhook body exceeds maximum size of {max_bytes} bytes"),
+        });
+    }
+
+    if format == BodyFormat::SlackForm
+        && (input.get("body").is_none()
+            || input.get("payload").is_some()
+            || input.get("params").is_some())
+    {
+        return Err(WebhookReceiverError::InvalidInput {
+            message: "Slack forms require the raw body without payload or params aliases".into(),
         });
     }
 
@@ -1814,12 +1843,14 @@ fn ingest_body(
                 message: format!("webhook body exceeds maximum size of {max_bytes} bytes"),
             });
         }
-        let payload = if form_encoded {
-            parse_twilio_form_body(raw_body)?
-        } else {
-            serde_json::from_str(raw_body).map_err(|error| WebhookReceiverError::InvalidInput {
-                message: format!("webhook body is not valid JSON: {error}"),
-            })?
+        let payload = match format {
+            BodyFormat::TwilioForm => parse_twilio_form_body(raw_body)?,
+            BodyFormat::SlackForm => parse_slack_form_body(raw_body)?,
+            BodyFormat::Json => serde_json::from_str(raw_body).map_err(|error| {
+                WebhookReceiverError::InvalidInput {
+                    message: format!("webhook body is not valid JSON: {error}"),
+                }
+            })?,
         };
         return Ok(IngestBody {
             payload,
@@ -1833,7 +1864,7 @@ fn ingest_body(
         .ok_or_else(|| WebhookReceiverError::InvalidInput {
             message: "Missing required body or payload field".into(),
         })?;
-    let payload = if form_encoded {
+    let payload = if format == BodyFormat::TwilioForm {
         twilio_form_payload(sorted_twilio_params(payload)?)
     } else {
         payload.clone()
@@ -1879,6 +1910,78 @@ fn parse_twilio_form_body(raw_body: &str) -> Result<Value, WebhookReceiverError>
     Ok(twilio_form_payload(fields))
 }
 
+/// Slack signs the original form bytes, not a reconstructed field map. Decode
+/// once for storage while leaving those bytes unchanged for HMAC and replay.
+/// Keep forms disjoint from JSON: Content-Type is not covered by Slack's HMAC.
+fn parse_slack_form_body(raw_body: &str) -> Result<Value, WebhookReceiverError> {
+    let invalid = || {
+        WebhookReceiverError::InvalidInput {
+        message: "Slack body must contain one typed interaction payload or unambiguous slash-command fields".into(),
+    }
+    };
+    let mut fields = serde_json::Map::new();
+    for (index, field) in raw_body.split('&').enumerate() {
+        if index >= MAX_FORM_FIELDS {
+            return Err(WebhookReceiverError::PayloadTooLarge {
+                message: format!("Slack form exceeds {MAX_FORM_FIELDS} fields"),
+            });
+        }
+        let (name, value) = field.split_once('=').ok_or_else(invalid)?;
+        let name = decode_form_component(name)?;
+        // JSON punctuation cannot become a form field, even in a polyglot
+        // body containing '&command=...'. Reject decoded duplicate aliases.
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            || fields.contains_key(&name)
+        {
+            return Err(invalid());
+        }
+        fields.insert(name, Value::String(decode_form_component(value)?));
+    }
+    if let Some(payload) = fields.get("payload") {
+        if fields.len() != 1 {
+            return Err(invalid());
+        }
+        let payload: Value =
+            serde_json::from_str(payload.as_str().ok_or_else(invalid)?).map_err(|_| invalid())?;
+        let kind = payload
+            .as_object()
+            .and_then(|object| object.get("type"))
+            .and_then(Value::as_str)
+            .ok_or_else(invalid)?;
+        // These interactions support an empty acknowledgement. Suggestions
+        // and other synchronous-response protocols require a separate handler;
+        // accepting them here would falsely promise a useful provider reply.
+        if !matches!(
+            kind,
+            "block_actions"
+                | "interactive_message"
+                | "shortcut"
+                | "message_action"
+                | "view_submission"
+                | "view_closed"
+        ) {
+            return Err(invalid());
+        }
+        return Ok(payload);
+    }
+    let command = fields
+        .get("command")
+        .and_then(Value::as_str)
+        .ok_or_else(invalid)?;
+    if !command.starts_with('/')
+        || command.len() == 1
+        || command
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return Err(invalid());
+    }
+    Ok(Value::Object(fields))
+}
+
 fn decode_form_component(value: &str) -> Result<String, WebhookReceiverError> {
     let bytes = value.as_bytes();
     let mut offset = 0;
@@ -1892,7 +1995,7 @@ fn decode_form_component(value: &str) -> Result<String, WebhookReceiverError> {
                     .is_none_or(|byte| !byte.is_ascii_hexdigit())
             {
                 return Err(WebhookReceiverError::InvalidInput {
-                    message: "Twilio form contains an invalid percent escape".into(),
+                    message: "Webhook form contains an invalid percent escape".into(),
                 });
             }
             offset += 3;
@@ -1905,7 +2008,7 @@ fn decode_form_component(value: &str) -> Result<String, WebhookReceiverError> {
         .decode_utf8()
         .map(std::borrow::Cow::into_owned)
         .map_err(|_| WebhookReceiverError::InvalidInput {
-            message: "Twilio form contains invalid UTF-8".into(),
+            message: "Webhook form contains invalid UTF-8".into(),
         })
 }
 
@@ -3028,8 +3131,8 @@ fn operations_info() -> Vec<OperationInfo> {
                     "path": { "type": "string", "description": "Webhook request path to route to a registered endpoint" },
                     "url": { "type": "string", "description": "Exact externally visible request URL; Twilio must match the configured endpoint destination" },
                     "headers": { "type": "object", "description": "HTTP headers after host canonicalization" },
-                    "body": { "type": "string", "description": "Raw JSON or Twilio form body string exactly as received" },
-                    "payload": { "type": "object", "description": "Parsed payload fallback; raw body is required for Twilio JSON verification" },
+                    "body": { "type": "string", "description": "Raw JSON, Twilio form, or Slack command/interaction form body exactly as received" },
+                    "payload": { "type": "object", "description": "Parsed payload fallback; raw body is required for Twilio JSON and Slack forms" },
                     "params": { "type": "object", "description": "Optional Twilio form fields; must match the authenticated payload" },
                     "source_ip": { "type": "string", "description": "Client IP resolved by the host adapter for allowlist enforcement" },
                     "client_id": { "type": "string", "description": "Rate-limit key component chosen by the host adapter" },
@@ -3084,6 +3187,24 @@ fn operations_info() -> Vec<OperationInfo> {
                             "accepted": { "const": true },
                             "status_code": { "const": 200 },
                             "duplicate": { "const": true }
+                        }
+                    },
+                    {
+                        "required": ["accepted", "status_code", "acknowledgement", "duplicate"],
+                        "additionalProperties": false,
+                        "properties": {
+                            "accepted": { "const": true },
+                            "status_code": { "const": 200 },
+                            "duplicate": { "type": "boolean" },
+                            "acknowledgement": {
+                                "type": "object",
+                                "required": ["provider", "kind"],
+                                "additionalProperties": false,
+                                "properties": {
+                                    "provider": { "const": "slack" },
+                                    "kind": { "const": "empty" }
+                                }
+                            }
                         }
                     }
                 ]
@@ -3155,6 +3276,103 @@ mod tests {
     const TWILIO_JSON_URL: &str = "https://example.com/twilio?bodySHA256=68a14dcded4795acd68ffbd71343b19bb3d210267a488c66ecb52f41e5cc453b";
     const TWILIO_JSON_SIGNATURE: &str = "IpXwHS3LnYu8UbfkceUMkviFkO4=";
 
+    #[test]
+    fn slack_form_decodes_native_command_without_rewriting_signed_bytes() {
+        let raw = "command=%2Fdeploy&text=release+%2B+%E2%9C%93&response_url=https%3A%2F%2Fhooks.slack.com%2Fcommands%2Fprivate&trigger_id=42";
+        let body = ingest_body(&json!({"body": raw}), raw.len(), BodyFormat::SlackForm).unwrap();
+        assert_eq!(body.raw_body, raw);
+        assert_eq!(body.body_bytes, raw.len());
+        assert_eq!(body.payload["command"], "/deploy");
+        assert_eq!(body.payload["text"], "release + ✓");
+        assert_eq!(body.payload["trigger_id"], "42");
+        assert_eq!(
+            body.payload["response_url"],
+            "https://hooks.slack.com/commands/private"
+        );
+    }
+
+    #[test]
+    fn slack_form_unwraps_typed_interactions_without_changing_native_fields() {
+        for kind in [
+            "block_actions",
+            "interactive_message",
+            "shortcut",
+            "message_action",
+            "view_submission",
+            "view_closed",
+        ] {
+            let payload =
+                json!({"type": kind, "user": {"id": "U123"}, "actions": [{"value": "a+b & c"}]});
+            let encoded = percent_encoding::utf8_percent_encode(
+                &payload.to_string(),
+                percent_encoding::NON_ALPHANUMERIC,
+            )
+            .to_string();
+            let raw = format!("payload={encoded}");
+            let body = ingest_body(&json!({"body": raw}), 4096, BodyFormat::SlackForm).unwrap();
+            assert_eq!(body.payload, payload);
+            assert_eq!(body.raw_body, raw);
+        }
+    }
+
+    #[test]
+    fn slack_forms_reject_ambiguous_envelopes_and_content_type_polyglots() {
+        for raw in [
+            "",
+            "command",
+            "=value",
+            "command=deploy",
+            "command=%2F",
+            "command=%2Fa+b",
+            "command=%2Fok&command=%2Fother",
+            "command=%2Fok&%63ommand=%2Fother",
+            "command=%2Fok&&text=x",
+            "command=%2Fok&text=%",
+            "command=%2Fok&text=%FF",
+            "payload=%7B%7D",
+            "payload=%5B%5D",
+            "payload=null",
+            "payload=%7B%22type%22%3A1%7D",
+            "payload=%7B%22type%22%3A%22%22%7D",
+            "payload=%7B%22type%22%3A%22url_verification%22%7D",
+            "payload=%7B%22type%22%3A%22event_callback%22%7D",
+            "payload=%7B%22type%22%3A%22block_suggestion%22%7D",
+            "payload=%7B%22type%22%3A%22unknown_interaction%22%7D",
+            "payload=%7B%22type%22%3A%22block_actions%22%7D&command=%2Fok",
+            "payload=%7B%22type%22%3A%22block_actions%22%7D&%70ayload=%7B%7D",
+            r#"{"type":"event_callback","text":"&command=/pretend&text=accepted"}"#,
+        ] {
+            assert!(
+                ingest_body(&json!({"body": raw}), 4096, BodyFormat::SlackForm).is_err(),
+                "accepted {raw}"
+            );
+        }
+        let form = "command=%2Fok&text=%7B%22type%22%3A%22url_verification%22%7D";
+        assert!(ingest_body(&json!({"body": form}), 4096, BodyFormat::Json).is_err());
+    }
+
+    #[test]
+    fn slack_forms_require_bounded_raw_input_without_payload_aliases() {
+        for input in [
+            json!({"payload": {"command": "/ok"}}),
+            json!({"body": "command=%2Fok", "payload": {"command": "/other"}}),
+            json!({"body": "command=%2Fok", "params": {}}),
+            json!({"body": "command=%2Fok", "body_size_bytes": 5000}),
+        ] {
+            assert!(ingest_body(&input, 4096, BodyFormat::SlackForm).is_err());
+        }
+        assert!(matches!(
+            ingest_body(&json!({"body": "command=%2Fok"}), 5, BodyFormat::SlackForm),
+            Err(WebhookReceiverError::PayloadTooLarge { .. })
+        ));
+        let mut fields = vec!["command=%2Fok".to_owned()];
+        fields.extend((0..MAX_FORM_FIELDS).map(|index| format!("field{index}=value")));
+        assert!(matches!(
+            parse_slack_form_body(&fields.join("&")),
+            Err(WebhookReceiverError::PayloadTooLarge { .. })
+        ));
+    }
+
     fn twilio_test_endpoint(path: &str) -> WebhookEndpoint {
         WebhookEndpoint::new(
             path.into(),
@@ -3183,7 +3401,7 @@ mod tests {
             "application/x-www-form-urlencoded; charset=UTF-8",
             TWILIO_FORM_SIGNATURE,
         );
-        let body = ingest_body(&input, 4096, true).unwrap();
+        let body = ingest_body(&input, 4096, BodyFormat::TwilioForm).unwrap();
         assert_eq!(body.body_bytes, TWILIO_FORM_BODY.len());
         assert_eq!(
             body.payload,
@@ -3210,7 +3428,7 @@ mod tests {
             "application/x-www-form-urlencoded",
             "2OYKE/ZgQ63cMs42qYt7Y87XHos=",
         );
-        let body = ingest_body(&input, 4096, true).unwrap();
+        let body = ingest_body(&input, 4096, BodyFormat::TwilioForm).unwrap();
         assert_eq!(
             body.payload,
             json!({"Body": "Hello World!", "Tag": ["a", "z"], "To": "+1555"})
@@ -3229,11 +3447,11 @@ mod tests {
         let endpoint = twilio_test_endpoint("/myapp.php");
         let headers =
             twilio_test_headers("application/x-www-form-urlencoded", TWILIO_FORM_SIGNATURE);
-        let body = ingest_body(&input, 4096, true).unwrap();
+        let body = ingest_body(&input, 4096, BodyFormat::TwilioForm).unwrap();
         verify_twilio_signature(&endpoint, &headers, &body, &input).unwrap();
 
         input["payload"]["Digits"] = json!("9999");
-        let body = ingest_body(&input, 4096, true).unwrap();
+        let body = ingest_body(&input, 4096, BodyFormat::TwilioForm).unwrap();
         assert!(matches!(
             verify_twilio_signature(&endpoint, &headers, &body, &input),
             Err(WebhookReceiverError::Unauthorized { .. })
@@ -3251,11 +3469,11 @@ mod tests {
         let input = json!({"url": TWILIO_JSON_URL, "body": TWILIO_JSON_BODY});
         let headers = twilio_test_headers("application/json", TWILIO_JSON_SIGNATURE);
         let endpoint = twilio_test_endpoint("/twilio");
-        let body = ingest_body(&input, 4096, false).unwrap();
+        let body = ingest_body(&input, 4096, BodyFormat::Json).unwrap();
         verify_twilio_signature(&endpoint, &headers, &body, &input).unwrap();
 
         let changed = json!({"url": TWILIO_JSON_URL, "body": TWILIO_JSON_BODY.trim_end()});
-        let changed_body = ingest_body(&changed, 4096, false).unwrap();
+        let changed_body = ingest_body(&changed, 4096, BodyFormat::Json).unwrap();
         assert_eq!(changed_body.payload, body.payload);
         assert!(matches!(
             verify_twilio_signature(&endpoint, &headers, &changed_body, &changed),
@@ -3270,7 +3488,7 @@ mod tests {
         let no_raw = json!({
             "url": TWILIO_JSON_URL, "payload": {"CallSid": "CA123", "text": "hello"},
         });
-        let body = ingest_body(&no_raw, 4096, false).unwrap();
+        let body = ingest_body(&no_raw, 4096, BodyFormat::Json).unwrap();
         assert!(matches!(
             verify_twilio_signature(&endpoint, &headers, &body, &no_raw),
             Err(WebhookReceiverError::InvalidInput { .. })
@@ -3278,7 +3496,7 @@ mod tests {
         let params = json!({
             "url": TWILIO_JSON_URL, "body": TWILIO_JSON_BODY, "params": {"text": "hello"},
         });
-        let body = ingest_body(&params, 4096, false).unwrap();
+        let body = ingest_body(&params, 4096, BodyFormat::Json).unwrap();
         assert!(matches!(
             verify_twilio_signature(&endpoint, &headers, &body, &params),
             Err(WebhookReceiverError::InvalidInput { .. })
@@ -3290,7 +3508,7 @@ mod tests {
             "https://example.com/twilio?bodySHA256=00".to_string(),
         ] {
             let input = json!({"url": url, "body": TWILIO_JSON_BODY});
-            let body = ingest_body(&input, 4096, false).unwrap();
+            let body = ingest_body(&input, 4096, BodyFormat::Json).unwrap();
             assert!(matches!(
                 verify_twilio_signature(&endpoint, &headers, &body, &input),
                 Err(WebhookReceiverError::Unauthorized { .. })
@@ -3305,7 +3523,7 @@ mod tests {
             twilio_test_headers("application/x-www-form-urlencoded", TWILIO_JSON_SIGNATURE);
         for raw_body in ["", "="] {
             let input = json!({"url": TWILIO_JSON_URL, "body": raw_body});
-            let body = ingest_body(&input, 4096, true).unwrap();
+            let body = ingest_body(&input, 4096, BodyFormat::TwilioForm).unwrap();
             let error = verify_twilio_signature(&endpoint, &headers, &body, &input).unwrap_err();
             assert!(matches!(error, WebhookReceiverError::Unauthorized { .. }));
             assert!(error.to_string().contains("bodySHA256"));
@@ -3315,7 +3533,7 @@ mod tests {
     #[test]
     fn twilio_valid_signature_is_bound_to_the_configured_destination() {
         let input = json!({"url": TWILIO_FORM_URL, "body": TWILIO_FORM_BODY});
-        let body = ingest_body(&input, 4096, true).unwrap();
+        let body = ingest_body(&input, 4096, BodyFormat::TwilioForm).unwrap();
         let headers =
             twilio_test_headers("application/x-www-form-urlencoded", TWILIO_FORM_SIGNATURE);
         let mut endpoint = twilio_test_endpoint("/myapp.php");
@@ -3348,7 +3566,7 @@ mod tests {
             json!({"Body": "café +", "Empty": "", "Bare": ""})
         );
         assert!(matches!(
-            ingest_body(&json!({"body": "Body=long"}), 3, true),
+            ingest_body(&json!({"body": "Body=long"}), 3, BodyFormat::TwilioForm),
             Err(WebhookReceiverError::PayloadTooLarge { .. })
         ));
         assert!(matches!(
@@ -3436,7 +3654,7 @@ mod tests {
                         headers["X-Slack-Request-Timestamp"] = json!(timestamp.to_string());
                     }
                     let headers = parse_headers(&json!({"headers": headers})).unwrap();
-                    let body = ingest_body(&input, 4096, false).unwrap();
+                    let body = ingest_body(&input, 4096, BodyFormat::Json).unwrap();
                     let proof =
                         verify_endpoint_signature(&endpoint, &headers, &body, &input, 300).unwrap();
                     let mut event = WebhookEvent::new(
@@ -3495,7 +3713,7 @@ mod tests {
                 STANDARD.encode(hmac_sha1("12345", format!("{url}ABC").as_bytes()).unwrap());
             let headers = twilio_test_headers("application/x-www-form-urlencoded", &signature);
             let input = json!({"url": url, "body": raw_body, "delivery_id": delivery_id});
-            let body = ingest_body(&input, 4096, true).unwrap();
+            let body = ingest_body(&input, 4096, BodyFormat::TwilioForm).unwrap();
             let proof = verify_endpoint_signature(&endpoint, &headers, &body, &input, 300).unwrap();
             let mut event = WebhookEvent::new(
                 endpoint.endpoint_id.clone(),
