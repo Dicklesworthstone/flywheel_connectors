@@ -15,7 +15,7 @@
 
 This document fixes the operator-facing contract for `fcp.webhook-receiver`. The connector currently exposes a host-forwarded webhook ingestion surface implemented in this crate: endpoint create/list/delete/rotate, verified event ingestion, cursor-based replay with retention-loss detection, recent event inspection, health reporting, and provider-specific signature checks for generic, GitHub, Stripe, Slack, and Twilio-style deliveries.
 
-The connector provides a bounded webhook intake buffer backed by an explicitly configured encrypted local journal. It commits endpoint changes, verified events, and replay state before returning success. Canonical mesh replication and state handoff remain separate work; it is not a queue service, retry worker, webhook delivery sender, subscription manager, provider API client, or secret vault.
+The connector provides a bounded webhook intake buffer backed by an explicitly configured encrypted local journal. It commits endpoint changes, verified events, and replay state before returning success. Opted-in native deployments support local checkpoint handoff for restart, disable, and enable while preserving that journal. Canonical mesh replication and cross-deployment migration remain separate work; it is not a queue service, retry worker, webhook delivery sender, subscription manager, provider API client, or secret vault.
 
 `fcp-host` provides an opt-in HTTP adapter at `POST /webhooks/{*path}`. It forwards the original provider body through the normal host invocation path to `webhook.events.ingest`, using an explicitly configured receiver, zone, public URL, and capability. Authenticated Slack URL-verification requests receive HTTP `200` containing only their challenge. See [Generic webhook HTTP ingress](../../docs/configuration/webhook_receiver_ingress.md) for configuration, proxy requirements, resource limits, and provider response limitations.
 
@@ -56,10 +56,10 @@ Important runtime truths the contract preserves:
 - Every invoke verifies the signed capability against negotiated capabilities, zone, operation, and the actual instance returned by handshake. Signed call and byte ceilings are charged before dispatch through the SDK's bounded admission path.
 - Endpoint creation, deletion, and secret rotation additionally require a signed execution approval in `approval_tokens`, verified against the separately configured `approval_public_key`.
 - `simulate` consumes a canonical signed `SimulateRequest` and checks authority without charging an invocation. Endpoint mutations report a missing approval because that request type carries no approval evidence.
-- Every configure attempt invalidates prior authority and detaches live state before opening the selected store. Durable recovery must complete before configuration succeeds; an invalid path, key, zone, namespace, or journal leaves the connector unauthorized. Committed files are preserved.
+- An unmanaged configure attempt invalidates prior authority and detaches live state before opening the selected store. Durable recovery must complete before configuration succeeds; an invalid path, key, zone, namespace, or journal leaves the connector unauthorized. Managed checkpoint deployments refuse reconfiguration after initial configuration and retain writer custody instead. Committed files are preserved.
 - Handshake requires a canonical `HandshakeRequest`, accepts protocol `2.0` or `2.0.0`, negotiates only manifest-declared capabilities, rejects forbidden zones, echoes the nonce, and returns a fresh actual `instance_id`. Empty requested capabilities grant no access. Failed handshakes revoke the previous session.
-- Rehandshake within the same zone rotates instance authority while preserving receiver state. A durable store is bound to its configured zone and public namespace; reconfiguration cannot rebind those retained secrets and payloads to a different scope.
-- `health()` returns a canonical `HealthSnapshot` with `details.configured`, `details.handshaken`, and `details.instance_id`, enabling the host to prepare an instance-bound session. Ready means local authenticated intake is available. Public ingress remains separately reported as unbound because the connector cannot attest the host route, proxy, DNS, or TLS mapping.
+- Rehandshake within the same zone rotates instance authority while preserving receiver state. Once checkpoint custody begins, or after a checkpoint has been restored, rehandshake is refused to preserve the instance named by custody evidence. A durable store is bound to its configured zone and public namespace; reconfiguration cannot rebind those retained secrets and payloads to a different scope.
+- `health()` returns a canonical `HealthSnapshot` with `details.configured`, `details.handshaken`, and `details.instance_id`, enabling the host to prepare an instance-bound session. During native checkpoint handoff, canonical ready-instance discovery remains available while invocation is gated; `details.native_checkpoint` distinguishes `awaiting_restore`, `restored_paused`, and `quiesced` phases. Public ingress remains separately reported as unbound because the connector cannot attest the host route, proxy, DNS, or TLS mapping.
 - The JSON-RPC transport returns a canonical `InvokeResponse` with the invocation ID inside the outer JSON-RPC response, including typed operation errors.
 - `doctor()` is degraded in the current no-native-listener build because native ingress listener and gateway binding checks fail non-critically.
 - `self_check()` is degraded for local/non-public base URLs and for the current unbound gateway-ingress mode.
@@ -149,6 +149,72 @@ Restart and same-store reconfiguration preserve endpoint IDs, signing secrets, b
 This persistence protects local restart and detects journal rollback relative to the separately synchronized identity. It does not replicate data to another host, establish a canonical writer lease, or detect replacement of the entire directory by an older otherwise-valid copy. Existing host singleton ownership, lease fencing, and stateful replacement restrictions continue to apply.
 
 Without `storage`, endpoint setup and read operations remain available, but ordinary event ingest is refused. Authenticated Slack URL verification can still return its challenge because it creates no event. Development fixtures can explicitly set `allow_ephemeral_ingest: true`; health reports the ephemeral mode, and restart or reconfiguration discards its accepted events, replay protection, and cursors.
+
+## Native Checkpoint Handoff
+
+The standard `checkpoint` and `restore` control methods integrate this receiver
+with the host's [native checkpoint lifecycle](../../docs/connector-checkpoint-handoff.md).
+This supports an unchanged local Linux native singleton deployment. Provision
+the encrypted store first, then start the managed deployment with
+`storage.initialize: false`, its exact executable SHA-256 pin, one allowed
+zone, the admitted singleton-writer manifest, and these managed environment
+settings:
+
+```json
+{
+  "FCP_HOST_NATIVE_CHECKPOINT_PROTOCOL": "fcp.checkpoint.v1",
+  "FCP_CONNECTOR_STATE": "/var/lib/fcp/webhook-receiver-work"
+}
+```
+
+Use the same state directory as `config.storage.directory`. The host injects
+the deployment binding and, for replacements, the checkpoint identity. Do not
+set `FCP_CHECKPOINT_DEPLOYMENT_DIGEST` or `FCP_CHECKPOINT_RESTORE_ID` yourself in
+managed inventory. Host lifecycle state must remain persistent. The admitted
+configuration, public namespace, zone, encryption key path, manifest, and binary
+remain unchanged across the handoff.
+
+A checkpoint closes invocation and simulation admission, synchronizes the
+encrypted journal and its authenticated identity, and retains the exclusive
+writer lock. It returns a small commitment to the exact journal frontier;
+endpoint secrets, cursor authentication keys, and event bodies stay encrypted
+in local storage. Checkpoint size does not grow with retained event data.
+Retries of the same custody request return the same checkpoint and recheck
+storage ownership. Failed synchronization leaves the source quiesced and
+fenced; configure, rehandshake, and a different custody request cannot reopen it.
+
+The host retains this checkpoint before retiring the exact source process.
+A fresh candidate opens and authenticates the whole existing journal, retains
+its writer lock, and refuses every invocation until `restore` verifies the
+startup-pinned checkpoint, fresh session instance, deployment, state schema,
+and exact recovered frontier. A valid but older or newer journal is refused.
+This host-retained frontier detects replacement by an older complete directory
+during that handoff, in addition to ordinary journal integrity checks.
+
+Restoration preserves endpoint secrets, queued events, arrival sequences,
+retention gaps, both replay indexes, and existing polling cursors. Replay
+identities do not expire when payloads are evicted or a process restarts.
+Successful restoration keeps the candidate paused; later work still requires
+fresh instance-bound capability tokens and normal host admission. Old source
+tokens remain invalid. A restored process cannot be restored again after its
+first admitted invocation or change the instance recorded by its restore
+receipt. Request/error counters and intake rate windows remain process-local.
+
+Use the ordinary authenticated host lifecycle actions `restart`, `disable`,
+`enable`, and `uninstall`; do not call these private control methods through
+public webhook ingress. Ephemeral receivers, create-only initialization,
+changed configuration or binaries, cross-host movement, mesh replica activation,
+and WASI handoff are outside this contract. If an earlier managed deployment
+used `initialize: true`, provision and admit an ordinary reopening deployment
+before opting into checkpoint handoff.
+
+Focused adapter regressions use real encrypted files and exclusive writer
+locks, including rollback, failed storage, old capabilities, bounded custody,
+and schema/binding rejection:
+
+```sh
+cargo test -p fcp-webhook-receiver connector::handoff::tests
+```
 
 ## Runtime And Ingress Invariants
 

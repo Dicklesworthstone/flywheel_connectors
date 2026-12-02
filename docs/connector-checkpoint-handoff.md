@@ -1,6 +1,6 @@
 # Native connector checkpoint handoff
 
-The host can restart, disable, and uninstall an opted-in native singleton writer while retaining its durable state. Enabling a previously disabled deployment restores that checkpoint into a fresh process before granting execution authority. The built-in adapter supports Telegram polling; other connectors must implement the same checkpoint and restore contract before opting in.
+The host can restart, disable, and uninstall an opted-in native singleton writer while retaining its durable state. Enabling a previously disabled deployment restores that checkpoint into a fresh process before granting execution authority. Built-in adapters support Telegram polling and the durable webhook receiver; other connectors must implement the same checkpoint and restore contract before opting in.
 
 This is a local, same-deployment lifecycle operation. The executable, admitted manifest, credentials, state directory, zone, arguments, and other managed configuration remain exactly bound to the checkpoint. Changing those settings, upgrading a binary, moving state between hosts, activating a mesh replica, and handing off CRDT or warm-pool runtimes require separate migration support.
 
@@ -99,6 +99,25 @@ The checkpoint digest detects corruption and binds the envelope. It is not an ex
 
 For Telegram polling, the payload contains its durable bot/zone-bound polling checkpoint. Unacknowledged updates remain eligible for replay; a handoff cannot advance the cursor merely because an event was written to stdout. Webhook replay state is not covered by this adapter.
 
+For the webhook receiver, the payload commits to the exact authenticated frontier
+of its encrypted durable journal. Registered endpoints, retained events, cursor
+positions, and replay digests stay in that journal. They are not copied into the
+host's checkpoint envelope, so large event histories and endpoint signing secrets
+do not enlarge or leak through lifecycle metadata. The fresh process must open
+the same store with its original encryption key, authenticate the entire journal,
+and prove that its store identity, scope, chain head, record ordinal, and byte
+length match the checkpoint. Truncating, replacing, or advancing the journal
+invalidates the handoff.
+
+The receiver retains its exclusive journal lock after checkpoint and after
+restore. It refuses invocation while quiesced and refuses a restore candidate's
+invocation until the pinned checkpoint has been restored. A fresh handshake and
+capability authorization are still required; a checkpoint does not transfer old
+session tokens. This adapter preserves durable replay protection and event
+history, while existing process-local rate-limit windows are outside the journal
+commitment. See the [webhook receiver configuration](../connectors/webhook-receiver/README.md)
+for encrypted storage settings and adapter-specific verification.
+
 ## Retry and recovery
 
 A failed or cancelled transition can leave the deployment denied. Inspect its desired/observed state and retained checkpoint custody before retrying the explicit lifecycle action.
@@ -127,7 +146,7 @@ A restore candidate must enforce its startup checkpoint-id pin, reject the old s
 
 The envelope limit is 64 KiB of JSON including metadata and its content id. Restore messages allow 1 KiB of wrapper overhead. Each request carries a remaining deadline from 1 to 30,000 milliseconds; the host also enforces the overall lifecycle deadline. Adapters may impose a smaller payload limit.
 
-See [the core protocol](../crates/fcp-core/src/connector_checkpoint.rs) and [Telegram's adapter](../connectors/telegram/src/connector/handoff.rs) for the typed contract and implementation.
+See [the core protocol](../crates/fcp-core/src/connector_checkpoint.rs), [Telegram's adapter](../connectors/telegram/src/connector/handoff.rs), and [the webhook receiver's adapter](../connectors/webhook-receiver/src/connector/handoff.rs) for the typed contract and implementations.
 
 ## Focused verification
 
@@ -137,6 +156,7 @@ The protocol tests exercise content, scope, custody, size, and restore-receipt v
 cargo test -p fcp-core connector_checkpoint
 cargo test -p fcp-telegram shared_
 cargo test -p fcp-telegram connector::handoff::tests
+cargo test -p fcp-webhook-receiver connector::handoff::tests
 cargo test -p fcp-host --lib native_checkpoint::tests
 cargo build -p fcp-host --bin fcp-test-connector
 cargo test -p fcp-host --bin fcp-host native_checkpoint::tests -- --test-threads=1

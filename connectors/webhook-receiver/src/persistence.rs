@@ -38,6 +38,21 @@ pub struct DurableStoreConfig {
     pub initialize: bool,
 }
 
+/// A bounded reference to the exact authenticated local state in host custody.
+///
+/// This contains no signing secrets, event bodies, or cursor authentication
+/// material. Restoring it requires reopening the same encrypted journal with
+/// its independently provisioned key and retaining the exclusive writer lock.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct JournalCheckpoint {
+    store_id: [u8; 16],
+    scope: [u8; 32],
+    head: [u8; 32],
+    records: u64,
+    bytes: u64,
+}
+
 fn unavailable(message: &str) -> WebhookReceiverError {
     WebhookReceiverError::Persistence {
         message: message.to_owned(),
@@ -59,7 +74,9 @@ mod native {
     use subtle::ConstantTimeEq;
     use zeroize::Zeroizing;
 
-    use super::{DurableStoreConfig, PathBuf, WebhookReceiverResult, ZoneId, unavailable};
+    use super::{
+        DurableStoreConfig, JournalCheckpoint, PathBuf, WebhookReceiverResult, ZoneId, unavailable,
+    };
     use crate::client::{PersistedRecord, StoreRecovery, WebhookStore};
 
     const JOURNAL_NAME: &str = "state.journal";
@@ -270,14 +287,18 @@ mod native {
                 // Upgrade a legacy store or adopt a complete authenticated mutation
                 // whose acknowledgement was interrupted. Sync even on recovery:
                 // a process-only crash may leave complete, dirty journal pages.
-                journal.file.sync_all()
+                journal
+                    .file
+                    .sync_all()
                     .map_err(|_| unavailable("cannot synchronize recovered receiver state"))?;
                 journal.publish_heads([head, head])?;
                 journal.check_identity()?;
             }
             // A process may have exited after the atomic identity replacement
             // but before its directory sync, even when the heads already match.
-            journal.directory_file.sync_all()
+            journal
+                .directory_file
+                .sync_all()
                 .map_err(|_| unavailable("cannot synchronize recovered receiver directory"))?;
             Ok(journal)
         }
@@ -294,6 +315,33 @@ mod native {
                 return Err(unavailable("writer is fenced until the store is reopened"));
             }
             let result = self.check_identity();
+            if result.is_err() {
+                self.fenced = true;
+            }
+            result
+        }
+
+        /// Flush and bind the current encrypted frontier without releasing
+        /// writer custody or rewriting a potentially large event checkpoint.
+        /// A fresh opener authenticates every frame before reproducing this
+        /// value; a different valid journal head cannot satisfy the handoff.
+        pub(crate) fn handoff_checkpoint(&mut self) -> WebhookReceiverResult<JournalCheckpoint> {
+            self.verify_current()?;
+            let result = (|| {
+                self.file
+                    .sync_all()
+                    .and_then(|()| self.identity_file.sync_all())
+                    .and_then(|()| self.directory_file.sync_all())
+                    .map_err(|_| unavailable("cannot synchronize the handoff frontier"))?;
+                self.check_identity()?;
+                Ok(JournalCheckpoint {
+                    store_id: self.store_id,
+                    scope: self.scope,
+                    head: self.frames.previous_digest,
+                    records: self.frames.ordinal,
+                    bytes: self.frames.bytes,
+                })
+            })();
             if result.is_err() {
                 self.fenced = true;
             }
@@ -403,15 +451,18 @@ mod native {
             let bytes = sealed_identity_bytes(&self.key, &self.store_id, &self.scope, heads);
             let mut staging = tempfile::NamedTempFile::new_in(&self.directory)
                 .map_err(|_| unavailable("cannot stage the journal commit frontier"))?;
-            staging.write_all(&bytes)
+            staging
+                .write_all(&bytes)
                 .and_then(|()| staging.as_file().sync_all())
                 .map_err(|_| unavailable("cannot synchronize the journal commit frontier"))?;
             verify_named_file(staging.as_file(), staging.path(), self.owner)?;
             self.check_identity()?;
-            self.identity_file = staging.persist(self.directory.join(IDENTITY_NAME))
+            self.identity_file = staging
+                .persist(self.directory.join(IDENTITY_NAME))
                 .map_err(|_| unavailable("commit frontier publication outcome is uncertain"))?;
             self.identity = bytes.to_vec();
-            self.directory_file.sync_all()
+            self.directory_file
+                .sync_all()
                 .map_err(|_| unavailable("commit frontier synchronization outcome is uncertain"))
         }
 
@@ -455,7 +506,9 @@ mod native {
                     .map_err(|_| unavailable("journal frame length is unavailable"))?;
                 let frame_length = u32::from_be_bytes(prefix) as usize;
                 if !(NONCE_BYTES + TAG_BYTES..=MAX_FRAME_BYTES).contains(&frame_length) {
-                    return Err(unavailable("journal frame length exceeds its format bounds"));
+                    return Err(unavailable(
+                        "journal frame length exceeds its format bounds",
+                    ));
                 }
                 if frame_length as u64 > length - frames.bytes - 4 {
                     break;
@@ -529,9 +582,11 @@ mod native {
             self.check_identity_at(length)?;
             let mut evidence = tempfile::NamedTempFile::new_in(&self.directory)
                 .map_err(|_| unavailable("cannot stage interrupted append evidence"))?;
-            self.file.seek(SeekFrom::Start(frames.bytes))
+            self.file
+                .seek(SeekFrom::Start(frames.bytes))
                 .map_err(|_| unavailable("cannot locate the interrupted append"))?;
-            evidence.write_all(b"FCPWHT01")
+            evidence
+                .write_all(b"FCPWHT01")
                 .and_then(|()| evidence.write_all(&frames.header))
                 .and_then(|()| evidence.write_all(&frames.bytes.to_be_bytes()))
                 .map_err(|_| unavailable("cannot write interrupted append metadata"))?;
@@ -541,7 +596,9 @@ mod native {
             if copied != tail_bytes {
                 return Err(unavailable("interrupted append changed during recovery"));
             }
-            evidence.as_file().sync_all()
+            evidence
+                .as_file()
+                .sync_all()
                 .map_err(|_| unavailable("cannot synchronize interrupted append evidence"))?;
             verify_named_file(evidence.as_file(), evidence.path(), self.owner)?;
             self.check_identity_at(length)?;
@@ -553,14 +610,17 @@ mod native {
                 Ok(_) => {
                     let previous = open_private(&evidence_path, self.owner, false)?;
                     let mut prefix = [0; 8 + HEADER_BYTES + 8];
-                    previous.read_exact_at(&mut prefix, 0)
+                    previous
+                        .read_exact_at(&mut prefix, 0)
                         .map_err(|_| unavailable("interrupted append evidence name is occupied"))?;
                     if &prefix[..8] != b"FCPWHT01"
                         || &prefix[8..16] != JOURNAL_MAGIC
                         || prefix[16..32] != self.store_id
                         || prefix[48..8 + HEADER_BYTES] != self.scope
                     {
-                        return Err(unavailable("interrupted append evidence belongs to another file"));
+                        return Err(unavailable(
+                            "interrupted append evidence belongs to another file",
+                        ));
                     }
                     verify_named_file(&previous, &evidence_path, self.owner)?;
                     evidence.persist(&evidence_path)
@@ -571,11 +631,13 @@ mod native {
                 Err(_) => return Err(unavailable("cannot inspect interrupted append evidence")),
             }
             .map_err(|_| unavailable("cannot publish interrupted append evidence"))?;
-            self.directory_file.sync_all()
+            self.directory_file
+                .sync_all()
                 .map_err(|_| unavailable("cannot synchronize interrupted append directory"))?;
             verify_named_file(&evidence, &evidence_path, self.owner)?;
             self.check_identity_at(length)?;
-            self.file.set_len(frames.bytes)
+            self.file
+                .set_len(frames.bytes)
                 .and_then(|()| self.file.sync_all())
                 .map_err(|_| unavailable("cannot durably remove the unacknowledged partial append"))
         }
@@ -598,13 +660,18 @@ mod native {
             )?;
             let mut identity = [0; SEALED_IDENTITY_BYTES];
             let stored = &mut identity[..self.identity.len()];
-            if self.identity_file.metadata()
-                .map_err(|_| unavailable("store identity metadata is unavailable"))?.len()
+            if self
+                .identity_file
+                .metadata()
+                .map_err(|_| unavailable("store identity metadata is unavailable"))?
+                .len()
                 != self.identity.len() as u64
                 || self.identity_file.read_exact_at(stored, 0).is_err()
                 || stored != self.identity.as_slice()
             {
-                return Err(unavailable("store identity changed outside the owned writer"));
+                return Err(unavailable(
+                    "store identity changed outside the owned writer",
+                ));
             }
             verify_named_file(&self.file, &self.directory.join(JOURNAL_NAME), self.owner)?;
             if self
@@ -707,7 +774,8 @@ mod native {
         heads: Heads,
     ) -> [u8; SEALED_IDENTITY_BYTES] {
         let signing_key = Zeroizing::new(blake3::derive_key(
-            "fcp.webhook.persistence.commit-frontier.v2", key.as_bytes(),
+            "fcp.webhook.persistence.commit-frontier.v2",
+            key.as_bytes(),
         ));
         let mut bytes = [0; SEALED_IDENTITY_BYTES];
         bytes[..8].copy_from_slice(b"FCPWHI02");
@@ -1129,12 +1197,16 @@ mod native {
         fn recovery_requires_every_acknowledged_delivery_even_at_an_exact_frame_boundary() {
             let (_root, config) = fixture();
             let mut store = WebhookStore::open_durable(&config, BASE).unwrap();
-            let endpoint = store.create_endpoint("/hooks/test".into(), SECRET.into(), vec![]).unwrap();
+            let endpoint = store
+                .create_endpoint("/hooks/test".into(), SECRET.into(), vec![])
+                .unwrap();
             let path = config.directory.join(JOURNAL_NAME);
             let marker = config.directory.join(IDENTITY_NAME);
             let old_log = fs::read(&path).unwrap();
             let old_marker = fs::read(&marker).unwrap();
-            store.record_authenticated_event(event(&endpoint.endpoint_id, "accepted"), [17; 32]).unwrap();
+            store
+                .record_authenticated_event(event(&endpoint.endpoint_id, "accepted"), [17; 32])
+                .unwrap();
             drop(store);
             let full_log = fs::read(&path).unwrap();
             fs::write(&path, &old_log).unwrap();
@@ -1147,7 +1219,8 @@ mod native {
             fs::write(&marker, old_marker).unwrap();
             let mut reopened = WebhookStore::open_durable(&reopen(&config), BASE).unwrap();
             assert!(matches!(
-                reopened.record_authenticated_event(event(&endpoint.endpoint_id, "new-id"), [17; 32]),
+                reopened
+                    .record_authenticated_event(event(&endpoint.endpoint_id, "new-id"), [17; 32]),
                 Err(WebhookReceiverError::DuplicateEvent { .. })
             ));
             drop(reopened);
@@ -1301,15 +1374,23 @@ mod native {
                 let evidence = fs::read(config.directory.join(INTERRUPTED_APPEND_NAME)).unwrap();
                 assert_eq!(&evidence[..8], b"FCPWHT01");
                 assert_eq!(&evidence[8..8 + HEADER_BYTES], &original[..HEADER_BYTES]);
-                assert_eq!(&evidence[8 + HEADER_BYTES..16 + HEADER_BYTES], &(original.len() as u64).to_be_bytes());
+                assert_eq!(
+                    &evidence[8 + HEADER_BYTES..16 + HEADER_BYTES],
+                    &(original.len() as u64).to_be_bytes()
+                );
                 assert_eq!(&evidence[16 + HEADER_BYTES..], suffix);
                 assert!(matches!(
-                    reopened.record_authenticated_event(event(&endpoint.endpoint_id, "retry"), [19; 32]),
+                    reopened.record_authenticated_event(
+                        event(&endpoint.endpoint_id, "retry"),
+                        [19; 32]
+                    ),
                     Err(WebhookReceiverError::DuplicateEvent { .. })
                 ));
             }
             let mut reopened = WebhookStore::open_durable(&reopen(&config), BASE).unwrap();
-            reopened.record_authenticated_event(event(&endpoint.endpoint_id, "next"), [20; 32]).unwrap();
+            reopened
+                .record_authenticated_event(event(&endpoint.endpoint_id, "next"), [20; 32])
+                .unwrap();
             drop(reopened);
             let recovered = WebhookStore::open_durable(&reopen(&config), BASE).unwrap();
             assert_eq!(recovered.replay_event_count(), 2);
@@ -1432,6 +1513,12 @@ impl DurableJournal {
     }
 
     pub(crate) fn verify_current(&mut self) -> WebhookReceiverResult<()> {
+        Err(unavailable(
+            "protected durable receiver storage requires Unix",
+        ))
+    }
+
+    pub(crate) fn handoff_checkpoint(&mut self) -> WebhookReceiverResult<JournalCheckpoint> {
         Err(unavailable(
             "protected durable receiver storage requires Unix",
         ))

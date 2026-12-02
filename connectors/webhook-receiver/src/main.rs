@@ -102,6 +102,8 @@ async fn handle_message(
         "introspect" => connector.handle_introspect().await,
         "invoke" => invoke_message(connector, params).await,
         "simulate" => connector.handle_simulate(params).await,
+        "checkpoint" => connector.handle_checkpoint(params).await,
+        "restore" => connector.handle_restore(params).await,
         "shutdown" => connector.handle_shutdown(params).await,
         _ => Err(fcp_core::FcpError::InvalidRequest {
             code: 1002,

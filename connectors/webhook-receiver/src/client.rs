@@ -18,7 +18,7 @@ use tracing::debug;
 
 use crate::{
     error::{WebhookReceiverError, WebhookReceiverResult},
-    persistence::{DurableJournal, DurableStoreConfig},
+    persistence::{DurableJournal, DurableStoreConfig, JournalCheckpoint},
     types::{EndpointSummary, WebhookEndpoint, WebhookEvent, WebhookProvider},
 };
 
@@ -292,6 +292,15 @@ impl WebhookStore {
     #[must_use]
     pub fn durable_zone(&self) -> Option<&ZoneId> {
         self.journal.as_ref().map(DurableJournal::zone)
+    }
+
+    /// Bind local checkpoint custody to authenticated durable state. The
+    /// journal remains attached, including after a failed synchronization.
+    pub(crate) fn handoff_checkpoint(&mut self) -> WebhookReceiverResult<JournalCheckpoint> {
+        self.journal
+            .as_mut()
+            .ok_or_else(|| invalid_persisted_state("handoff requires durable storage"))?
+            .handoff_checkpoint()
     }
 
     /// Get the current public base URL.

@@ -1,5 +1,9 @@
 //! FCP Webhook Receiver Connector implementation.
 
+mod handoff;
+
+use handoff::NativeHandoff;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -443,6 +447,7 @@ pub struct WebhookReceiverConnector {
     session_id: Option<String>,
     authority: Option<StandaloneSession>,
     bound_zone: Option<ZoneId>,
+    native_handoff: NativeHandoff,
     started_at: Instant,
     request_count: AtomicU64,
     error_count: AtomicU64,
@@ -461,6 +466,7 @@ impl WebhookReceiverConnector {
             session_id: None,
             authority: None,
             bound_zone: None,
+            native_handoff: NativeHandoff::from_environment(),
             started_at: Instant::now(),
             request_count: AtomicU64::new(0),
             error_count: AtomicU64::new(0),
@@ -483,6 +489,8 @@ impl WebhookReceiverConnector {
         &mut self,
         params: serde_json::Value,
     ) -> FcpResult<serde_json::Value> {
+        self.native_handoff
+            .require_configure(self.config.is_some())?;
         self.invalidate_authority();
         self.config = None;
         self.base.set_configured(false);
@@ -492,6 +500,7 @@ impl WebhookReceiverConnector {
         self.ingress_state = IngressState::default();
         self.bound_zone = None;
         let config = WebhookReceiverConfig::from_params(&params)?;
+        self.native_handoff.require_configuration(&config)?;
         let store = if let Some(storage) = &config.storage {
             WebhookStore::open_durable(storage, &config.public_base_url)
                 .map_err(|error| error.to_fcp_error())?
@@ -527,6 +536,7 @@ impl WebhookReceiverConnector {
         &mut self,
         params: serde_json::Value,
     ) -> FcpResult<serde_json::Value> {
+        self.native_handoff.require_handshake()?;
         self.invalidate_authority();
         if self.config.is_none() {
             return Err(FcpError::NotConfigured);
@@ -632,6 +642,7 @@ impl WebhookReceiverConnector {
                 "configured": configured,
                 "handshaken": handshaken,
                 "instance_id": instance_id,
+                "native_checkpoint": self.native_handoff.phase(),
                 "storage": self.storage_health(),
             })),
             rate_limit: None,
@@ -903,6 +914,7 @@ impl WebhookReceiverConnector {
         &mut self,
         params: serde_json::Value,
     ) -> FcpResult<serde_json::Value> {
+        self.native_handoff.require_execution()?;
         self.base.check_ready()?;
         let request: InvokeRequest = serde_json::from_value(params)
             .map_err(|_| invalid_request("Invalid FCP invoke request"))?;
@@ -920,6 +932,7 @@ impl WebhookReceiverConnector {
         // StandaloneSession performs verify_bound, enforces negotiated scope,
         // and charges signed usage before any endpoint mutation or event read.
         let witness = authority.admit_bounded(&request, &resources, MAX_INVOKE_RESPONSE_BYTES)?;
+        self.native_handoff.mark_execution_started();
         self.invoke_authorized(request, witness).await
     }
 
@@ -969,6 +982,7 @@ impl WebhookReceiverConnector {
 
     /// Handle the `simulate` method.
     pub async fn handle_simulate(&self, params: serde_json::Value) -> FcpResult<serde_json::Value> {
+        self.native_handoff.require_execution()?;
         self.base.check_ready()?;
         self.require_storage_ready()?;
         let request: SimulateRequest = serde_json::from_value(params)
@@ -1054,6 +1068,7 @@ impl WebhookReceiverConnector {
         _params: serde_json::Value,
     ) -> FcpResult<serde_json::Value> {
         info!("Webhook Receiver connector shutting down");
+        self.native_handoff.shutdown();
         self.invalidate_authority();
         self.store.clear();
         self.ingress_state = IngressState::default();

@@ -3916,3 +3916,261 @@ async fn authority_simulate_verifies_without_mutation_or_call_charge() {
     c.inner.handle_invoke(json!(request)).await.unwrap();
     assert_eq!(c.inner.handle_health().await.unwrap()["requests"], 1);
 }
+
+#[cfg(unix)]
+mod native_checkpoint_transport {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Child, ChildStdin, Command, Stdio};
+    use std::sync::mpsc::{self, Receiver};
+    use std::thread::JoinHandle;
+    use std::time::{Duration as StdDuration, Instant};
+
+    use fcp_core::{
+        CONNECTOR_HANDOFF_DEPLOYMENT_DIGEST_ENV, CONNECTOR_HANDOFF_RESTORE_ID_ENV,
+        ConnectorCheckpoint, ConnectorCheckpointBinding, ConnectorCheckpointRequest,
+        ConnectorRestoreReceipt, ConnectorRestoreRequest, InstanceId,
+    };
+
+    use super::*;
+
+    const DEPLOYMENT: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+    /// The actual native executable with bounded JSON-RPC reply waits. The
+    /// reader thread owns only stdout; dropping the fixture reaps its exact
+    /// child before joining the reader, even when a regression panics.
+    struct Process {
+        child: Child,
+        input: Option<ChildStdin>,
+        replies: Receiver<String>,
+        reader: Option<JoinHandle<()>>,
+        id: u64,
+    }
+
+    impl Process {
+        fn start(fixture: &DurableReceiverFixture, restore_id: Option<ObjectId>) -> Self {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_fcp-webhook-receiver"));
+            command
+                .env(CONNECTOR_HANDOFF_DEPLOYMENT_DIGEST_ENV, DEPLOYMENT)
+                .env("FCP_CONNECTOR_STATE", &fixture.directory)
+                .env("RUST_LOG", "off")
+                .env_remove(CONNECTOR_HANDOFF_RESTORE_ID_ENV)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            if let Some(restore_id) = restore_id {
+                command.env(CONNECTOR_HANDOFF_RESTORE_ID_ENV, restore_id.to_string());
+            }
+            let mut child = command.spawn().unwrap();
+            let input = child.stdin.take().unwrap();
+            let output = child.stdout.take().unwrap();
+            let (sender, replies) = mpsc::channel();
+            let reader = std::thread::spawn(move || {
+                for line in BufReader::new(output).lines() {
+                    let Ok(line) = line else { break };
+                    if sender.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+            Self {
+                child,
+                input: Some(input),
+                replies,
+                reader: Some(reader),
+                id: 0,
+            }
+        }
+
+        fn rpc(&mut self, method: &str, params: serde_json::Value) -> serde_json::Value {
+            self.id += 1;
+            let input = self.input.as_mut().unwrap();
+            writeln!(
+                input,
+                "{}",
+                json!({
+                    "jsonrpc": "2.0", "id": self.id, "method": method, "params": params,
+                })
+            )
+            .unwrap();
+            input.flush().unwrap();
+            let line = self
+                .replies
+                .recv_timeout(StdDuration::from_secs(30))
+                .expect("native receiver response exceeded its deadline");
+            let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(reply["id"], self.id);
+            reply
+        }
+
+        fn configure_and_handshake(
+            &mut self,
+            fixture: &DurableReceiverFixture,
+            key: &Ed25519SigningKey,
+        ) -> InstanceId {
+            assert!(
+                self.rpc("configure", fixture.config(false))
+                    .get("error")
+                    .is_none()
+            );
+            let reply = self.rpc("handshake", json!(handshake_request(key)));
+            assert!(reply.get("error").is_none());
+            serde_json::from_value(reply["result"]["instance_id"].clone()).unwrap()
+        }
+
+        fn stop(&mut self) {
+            assert!(self.rpc("shutdown", json!({})).get("error").is_none());
+            drop(self.input.take());
+            let deadline = Instant::now() + StdDuration::from_secs(5);
+            loop {
+                if let Some(status) = self.child.try_wait().unwrap() {
+                    assert!(status.success());
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "native receiver did not exit after stdin closed"
+                );
+                std::thread::sleep(StdDuration::from_millis(10));
+            }
+            self.reader.take().unwrap().join().unwrap();
+        }
+    }
+
+    impl Drop for Process {
+        fn drop(&mut self) {
+            drop(self.input.take());
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            if let Some(reader) = self.reader.take() {
+                let _ = reader.join();
+            }
+        }
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn native_process_handoff_keeps_accepted_deliveries_and_requires_fresh_authority() {
+        let fixture = DurableReceiverFixture::new();
+        let mut provisioned = setup_connector_with_config(fixture.config(true)).await;
+        let endpoint =
+            create_endpoint(&mut provisioned, "/native", "github", "native-test-secret").await;
+        let start = provisioned
+            .handle_invoke(json!({
+                "operation_id": "webhook.events.poll",
+                "input": {"endpoint_id": endpoint["endpoint_id"], "start": "latest"},
+            }))
+            .await
+            .unwrap();
+        let raw = r#"{"event":"accepted-before-physical-handoff"}"#;
+        let headers = github_signature_headers("native-test-secret", raw);
+        let accepted = ingest(
+            &mut provisioned,
+            "/native",
+            headers.clone(),
+            raw,
+            "native-original-id",
+        )
+        .await
+        .unwrap();
+        assert_eq!(accepted["status_code"], 202);
+        provisioned.handle_shutdown(json!({})).await.unwrap();
+
+        let mut source = Process::start(&fixture, None);
+        let source_instance = source.configure_and_handshake(&fixture, &provisioned.key);
+        provisioned.instance_id = source_instance.to_string();
+        let old_read = provisioned
+            .request(json!({"operation_id":"webhook.endpoints.list"}))
+            .unwrap();
+        let request = ConnectorCheckpointRequest {
+            binding: ConnectorCheckpointBinding {
+                connector_id: ConnectorId::from_static("fcp.webhook-receiver"),
+                zone_id: ZoneId::work(),
+                deployment_digest: DEPLOYMENT.to_owned(),
+            },
+            custody_id: uuid::Uuid::new_v4(),
+            source_instance_id: source_instance,
+            deadline_ms: 30_000,
+        };
+        let reply = source.rpc("checkpoint", json!(request));
+        let checkpoint = ConnectorCheckpoint::from_value(reply["result"].clone()).unwrap();
+        checkpoint.validate_for(&request).unwrap();
+        assert_eq!(
+            source.rpc("checkpoint", json!(request))["result"],
+            json!(checkpoint)
+        );
+        assert_eq!(
+            source.rpc("invoke", json!(old_read))["result"]["status"],
+            "error"
+        );
+        assert!(
+            source
+                .rpc("configure", fixture.config(false))
+                .get("error")
+                .is_some()
+        );
+        assert!(
+            source
+                .rpc("handshake", json!(handshake_request(&provisioned.key)))
+                .get("error")
+                .is_some()
+        );
+        eprintln!("native_checkpoint source_quiesced=true cached_checkpoint_verified=true");
+        source.stop();
+
+        let mut target = Process::start(&fixture, Some(checkpoint.checkpoint_id));
+        let target_instance = target.configure_and_handshake(&fixture, &provisioned.key);
+        provisioned.instance_id = target_instance.to_string();
+        let fresh_read = provisioned
+            .request(json!({"operation_id":"webhook.endpoints.list"}))
+            .unwrap();
+        assert_eq!(
+            target.rpc("invoke", json!(fresh_read))["result"]["status"],
+            "error"
+        );
+        let restore = ConnectorRestoreRequest {
+            checkpoint,
+            target_instance_id: target_instance,
+            deadline_ms: 30_000,
+        };
+        let receipt: ConnectorRestoreReceipt =
+            serde_json::from_value(target.rpc("restore", json!(restore))["result"].clone())
+                .unwrap();
+        receipt.validate_for(&restore).unwrap();
+        assert_eq!(
+            target.rpc("invoke", json!(old_read))["result"]["status"],
+            "error"
+        );
+        assert_eq!(
+            target.rpc("invoke", json!(fresh_read))["result"]["status"],
+            "ok"
+        );
+        let poll = provisioned
+            .request(json!({
+                "operation_id":"webhook.events.poll",
+                "input": {"endpoint_id": endpoint["endpoint_id"], "cursor": start["next_cursor"]},
+            }))
+            .unwrap();
+        let page = target.rpc("invoke", json!(poll));
+        assert_eq!(
+            page["result"]["result"]["events"][0]["event_id"],
+            "native-original-id"
+        );
+        let replay = provisioned
+            .request(json!({
+                "operation_id":"webhook.events.ingest",
+                "input": {
+                    "method":"POST", "path":"/native", "headers":headers,
+                    "body":raw, "delivery_id":"new-unsigned-id",
+                    "source_ip":"203.0.113.10", "client_id":"client-a",
+                },
+            }))
+            .unwrap();
+        let repeated = target.rpc("invoke", json!(replay));
+        assert_eq!(repeated["result"]["result"]["status_code"], 200);
+        assert_eq!(repeated["result"]["result"]["duplicate"], true);
+        assert!(target.rpc("restore", json!(restore)).get("error").is_some());
+        eprintln!(
+            "native_checkpoint target_restored=true prior_cursor_valid=true replay_preserved=true old_authority_rejected=true"
+        );
+        target.stop();
+    }
+}
