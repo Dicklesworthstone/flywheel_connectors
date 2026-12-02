@@ -32831,7 +32831,8 @@ fn workflow_checkpoint_binding(
         &normalize_host_endpoint(&host.endpoint)?,
         zone,
         &plan.execution_order,
-    )
+    )?
+    .with_step_policies(&plan.steps)
 }
 
 fn workflow_checkpoint_mode_dispatch(command: &str, mode: PipelinePlanMode) -> DispatchOutcome {
@@ -33485,36 +33486,6 @@ const fn pipeline_retryable_error(error: &fcp_core::FcpError) -> bool {
     )
 }
 
-/// Error branches are for definite connector failures, never for missing
-/// authority, an uncertain transport outcome, or exhausted execution budgets.
-/// A handler is a separately authorized operation; it neither supplies a
-/// successful output for its source nor proves that source effects rolled back.
-const fn pipeline_error_can_trigger(error: &fcp_core::FcpError) -> bool {
-    // A timed-out upstream write may have completed despite a definite FCP
-    // error reply. Do not interpret it as evidence for an alternative effect.
-    if matches!(
-        error,
-        fcp_core::FcpError::External {
-            status_code: Some(408 | 504),
-            ..
-        }
-    ) {
-        return false;
-    }
-    matches!(
-        error,
-        fcp_core::FcpError::RateLimited {
-            violation: None,
-            ..
-        } | fcp_core::FcpError::ConnectorUnavailable { .. }
-            | fcp_core::FcpError::HealthCheckFailed { .. }
-            | fcp_core::FcpError::ResourceNotFound { .. }
-            | fcp_core::FcpError::Conflict { .. }
-            | fcp_core::FcpError::External { .. }
-            | fcp_core::FcpError::DependencyUnavailable { .. }
-    )
-}
-
 /// Bind both halves of the advertised contract before the first external effect.
 struct WorkflowContracts {
     input: jsonschema::Validator,
@@ -34071,6 +34042,19 @@ fn execute_live_pipeline_plan(
                     // check below, while independent steps may continue.
                     let status = match record["status"].as_str() {
                         Some("ok" | "reconciled") => "ok",
+                        Some("error") => {
+                            // The checkpoint has verified a definite failure
+                            // under its unchanged continuation policy. Retain
+                            // both its severity and its handler input; resume
+                            // never repeats that operation.
+                            error_steps += 1;
+                            step_errors.insert(id.clone(), record["response"]["error"].clone());
+                            "error"
+                        }
+                        Some("blocked") => {
+                            blocked_steps += 1;
+                            "blocked"
+                        }
                         _ => "skipped",
                     };
                     step_statuses.insert(id.clone(), status);
@@ -34245,6 +34229,8 @@ fn execute_live_pipeline_plan(
                     "reason": "dependency-failed",
                     "depends_on": &step.depends_on,
                     "blocked_by": blocked_by,
+                    "attempted": false,
+                    "invoke_attempted": false,
                 }));
                 continue;
             }
@@ -34957,7 +34943,7 @@ fn execute_live_pipeline_plan(
                     let trigger_error = response.error.as_ref().filter(|error| {
                         !execution_deadline_elapsed
                             && response.result.is_none()
-                            && pipeline_error_can_trigger(error)
+                            && pipe::pipeline_error_can_trigger(error)
                     });
                     if let Some(error) = trigger_error {
                         step_errors.insert(step.id.clone(), serde_json::to_value(error)?);
@@ -61780,6 +61766,194 @@ input = {{ query = "{{{{steps.fallback-notify.output.title}}}}" }}
                 assert_ne!(
                     serde_json::from_str::<Value>(body).unwrap()["operation"],
                     "slack.post_message"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn execute_pipeline_resume_continues_handled_failures_without_replaying_source_or_handler() {
+        for explicit_trigger in [false, true] {
+            for before_handler in [false, true] {
+                let tempdir = TempDir::new().unwrap();
+                let _history =
+                    super::install_test_history_path(tempdir.path().join("history.jsonl"));
+                let path = workflow_fallback_fixture(tempdir.path(), explicit_trigger);
+                let checkpoint_path = tempdir.path().join("fallback.checkpoint.json");
+                let token = test_capability_token_arg();
+                let handler_token = format!("fallback-notify={token}");
+                let message = "retained failure with {{steps.other.output}} and \"quotes\"";
+                let handler_output = json!({"title":"handler completed once"});
+                let mut routes = pipe_mock_catalog(false);
+                routes.extend([
+                    (
+                        "POST /rpc/preflight".to_owned(),
+                        mock_preflight_response_json(true),
+                    ),
+                    (
+                        "POST /rpc/invoke".to_owned(),
+                        workflow_fallback_error(message),
+                    ),
+                ]);
+                if !before_handler {
+                    routes.extend([
+                        (
+                            "POST /rpc/preflight".to_owned(),
+                            mock_preflight_response_json(true),
+                        ),
+                        (
+                            "POST /rpc/invoke".to_owned(),
+                            mock_invoke_response_json(handler_output.clone()),
+                        ),
+                    ]);
+                }
+                // A refusal proves the next operation was never dispatched.
+                // Resume must retain the failed source and any finished handler.
+                routes.push((
+                    "POST /rpc/preflight".to_owned(),
+                    mock_preflight_response_json(false),
+                ));
+                routes.extend(pipe_mock_catalog(false));
+                if before_handler {
+                    routes.extend([
+                        (
+                            "POST /rpc/preflight".to_owned(),
+                            mock_preflight_response_json(true),
+                        ),
+                        (
+                            "POST /rpc/invoke".to_owned(),
+                            mock_invoke_response_json(handler_output.clone()),
+                        ),
+                    ]);
+                }
+                routes.extend([
+                    (
+                        "POST /rpc/preflight".to_owned(),
+                        mock_preflight_response_json(true),
+                    ),
+                    (
+                        "POST /rpc/invoke".to_owned(),
+                        mock_invoke_response_json(json!({"continued":true})),
+                    ),
+                ]);
+                let expected_requests = routes.len();
+                let (host, server, log) = spawn_mock_host_sequence_with_body_log(routes);
+                let path_text = path.display().to_string();
+                let checkpoint_text = checkpoint_path.display().to_string();
+                let base = vec![
+                    "fwc",
+                    "--json",
+                    "--host",
+                    host.as_str(),
+                    "pipeline",
+                    "run",
+                    path_text.as_str(),
+                    "--zone",
+                    "z:work",
+                    "--idempotency-key",
+                    "retained-fallback-run",
+                    "--capability-token",
+                    token.as_str(),
+                    "--step-capability-token",
+                    handler_token.as_str(),
+                ];
+                let mut first_args = base.clone();
+                first_args.extend(["--checkpoint", checkpoint_text.as_str()]);
+                let (first_exit, first) = execute_json(&first_args);
+                assert_eq!(first_exit, CliExitCode::Connector.into(), "{first}");
+                assert_eq!(first["execution"]["error_steps"], 1);
+                assert_eq!(
+                    first["execution"]["steps"][if before_handler { 1 } else { 3 }]["status"],
+                    "denied"
+                );
+                let saved: Value =
+                    serde_json::from_str(&fs::read_to_string(&checkpoint_path).unwrap()).unwrap();
+                let original_failure = saved["state"]["snapshot"]["step_results"][0].clone();
+                let original_deadline = saved["state"]["expires_at_ms"].as_u64().unwrap();
+
+                let mut resume_args = base;
+                resume_args.extend(["--resume", checkpoint_text.as_str()]);
+                let (exit, payload) = execute_json(&resume_args);
+                server.join().unwrap();
+                assert_eq!(exit, CliExitCode::Connector.into(), "{payload}");
+                assert_eq!(payload["status"], "error");
+                let execution = &payload["execution"];
+                assert_eq!(execution["idempotency_key"], "retained-fallback-run");
+                assert_eq!(
+                    execution["resumed_steps"],
+                    if before_handler { 1 } else { 3 }
+                );
+                assert_eq!(
+                    execution["executed_steps"],
+                    if before_handler { 2 } else { 1 }
+                );
+                assert_eq!(execution["error_steps"], 1);
+                assert_eq!(execution["blocked_steps"], 1);
+                assert_eq!(execution["denied_steps"], 0);
+                assert_eq!(execution["steps"][0], original_failure);
+                assert_eq!(execution["steps"][1]["status"], "ok");
+                assert_eq!(execution["steps"][1]["trigger"], "on_error(risky-op)");
+                assert_eq!(execution["steps"][2]["reason"], "dependency-failed");
+                assert_eq!(execution["outputs"]["fallback-notify"], handler_output);
+                assert_eq!(execution["outputs"]["after-handler"]["continued"], true);
+                assert!(execution["outputs"].get("risky-op").is_none());
+                if !before_handler {
+                    assert_eq!(execution["steps"][1], first["execution"]["steps"][1]);
+                    assert_eq!(execution["steps"][2], first["execution"]["steps"][2]);
+                }
+                let final_checkpoint: Value =
+                    serde_json::from_str(&fs::read_to_string(&checkpoint_path).unwrap()).unwrap();
+                assert_eq!(final_checkpoint["state"]["completed"], true);
+                assert!(final_checkpoint["state"]["pending"].is_null());
+                assert!(
+                    final_checkpoint["state"]["expires_at_ms"].as_u64().unwrap()
+                        <= original_deadline
+                );
+                assert_eq!(
+                    final_checkpoint["state"]["snapshot"]["step_results"],
+                    execution["steps"]
+                );
+                assert_eq!(
+                    execution["retained_step_results"].as_array().unwrap().len(),
+                    if before_handler { 3 } else { 1 }
+                );
+
+                let (reconcile_exit, reconciled) =
+                    execute_json(&["fwc", "--json", "pipeline", "reconcile", &checkpoint_text]);
+                assert_eq!(
+                    reconcile_exit,
+                    CliExitCode::Connector.into(),
+                    "{reconciled}"
+                );
+                assert_eq!(reconciled["status"], "completed-with-errors");
+                assert_eq!(reconciled["reconciliation"]["complete"], true);
+                assert_eq!(reconciled["reconciliation"]["failed_steps"], 1);
+                assert_eq!(reconciled["reconciliation"]["host_lookups"], 0);
+                assert_eq!(reconciled["invoke_attempted"], false);
+
+                let requests = log.lock().unwrap();
+                assert_eq!(requests.len(), expected_requests);
+                let invocations = requests
+                    .iter()
+                    .filter(|(route, _)| route == "POST /rpc/invoke")
+                    .map(|(_, body)| serde_json::from_str::<Value>(body).unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(invocations.len(), 3);
+                assert_eq!(invocations[0]["input"]["query"], "source");
+                assert_eq!(
+                    invocations[1]["input"]["text"],
+                    format!("Failure: {message}")
+                );
+                assert_eq!(invocations[2]["input"]["query"], "handler completed once");
+                assert_eq!(invocations[0]["id"], original_failure["request_id"]);
+                assert_eq!(
+                    invocations[0]["idempotency_key"],
+                    original_failure["idempotency_key"]
+                );
+                assert_ne!(invocations[0]["id"], invocations[1]["id"]);
+                assert_ne!(
+                    invocations[0]["idempotency_key"],
+                    invocations[1]["idempotency_key"]
                 );
             }
         }

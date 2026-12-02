@@ -117,7 +117,7 @@ pub(crate) fn dispatch(
                 Err(_) => persistence_refusal(command, &checkpoint),
             };
             if args.recover_output
-                && outcome.exit_code == CliExitCode::Success
+                && matches!(outcome.exit_code, CliExitCode::Success | CliExitCode::Connector)
                 && has_missing_reconciled_output(&checkpoint)
             {
                 return Ok(refusal(
@@ -470,6 +470,21 @@ fn report(
     exit_code: CliExitCode,
 ) -> DispatchOutcome {
     let completed = checkpoint.is_some_and(RunCheckpoint::completed);
+    let failed_steps = checkpoint.map_or(0, |checkpoint| {
+        checkpoint
+            .snapshot()
+            .step_results
+            .iter()
+            .filter(|record| record["status"] == "error")
+            .count()
+    });
+    // Reconciliation proves that an attempt finished. It cannot turn a prior
+    // handled connector failure into a successful workflow exit status.
+    let exit_code = if exit_code == CliExitCode::Success && failed_steps > 0 {
+        CliExitCode::Connector
+    } else {
+        exit_code
+    };
     let steps = checkpoint.map(|checkpoint| {
         checkpoint
             .snapshot()
@@ -488,17 +503,11 @@ fn report(
         "command": command,
         "subcommand": "reconcile",
         "status": if completed {
-            "completed"
+            if failed_steps > 0 { "completed-with-errors" } else { "completed" }
         } else if observations.iter().any(|observation| observation["status"] == "confirmed")
-            || checkpoint.is_some_and(|checkpoint| {
-                let records = &checkpoint.snapshot().step_results;
-                !records.is_empty()
-                    && records.iter().all(|record| {
-                        matches!(record["status"].as_str(), Some("ok" | "skipped" | "reconciled"))
-                    })
-            })
+            || checkpoint.is_some_and(|checkpoint| checkpoint.confirmed_steps() > 0)
         {
-            "partial"
+            if failed_steps > 0 { "partial-with-errors" } else { "partial" }
         } else {
             "unresolved"
         },
@@ -508,6 +517,7 @@ fn report(
             .any(|record| record["status"] == "reconciled" && record["output_available"] == true)),
         "reconciliation": {
             "complete": completed,
+            "failed_steps": failed_steps,
             "host_lookups": lookups,
             "observations": observations,
             "steps": steps,

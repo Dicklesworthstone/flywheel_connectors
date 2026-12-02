@@ -43,6 +43,19 @@ pub struct RunBinding {
     endpoint_digest: String,
     zone: String,
     execution_order: Vec<String>,
+    /// Recovery may continue past a failed effect only when its original plan
+    /// explicitly allowed that continuation. Bindings without these rules stay
+    /// inspectable but do not match a plan with bound continuation authority.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    step_policies: BTreeMap<String, StepPolicy>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StepPolicy {
+    on_error: super::PipelineErrorPolicy,
+    depends_on: Vec<String>,
+    trigger: Option<super::PipelineTrigger>,
 }
 
 impl RunBinding {
@@ -68,9 +81,39 @@ impl RunBinding {
             endpoint_digest: blake3::hash(endpoint.as_bytes()).to_hex().to_string(),
             zone: zone.to_owned(),
             execution_order: execution_order.to_vec(),
+            step_policies: BTreeMap::new(),
         };
         binding.validate()?;
         Ok(binding)
+    }
+
+    /// Bind the authored continuation rules, in addition to the complete plan
+    /// digest. Saved result fields alone must never grant recovery authority.
+    ///
+    /// # Errors
+    /// Refuses missing, duplicate, unknown or incorrectly ordered step rules.
+    pub fn with_step_policies(mut self, steps: &[super::PlannedPipelineStep]) -> Result<Self> {
+        ensure!(
+            self.step_policies.is_empty() && steps.len() == self.execution_order.len(),
+            "workflow checkpoint continuation rules must cover the original plan exactly once"
+        );
+        for step in steps {
+            ensure!(
+                self.step_policies
+                    .insert(
+                        step.id.clone(),
+                        StepPolicy {
+                            on_error: step.on_error.clone(),
+                            depends_on: step.depends_on.clone(),
+                            trigger: step.trigger.clone(),
+                        }
+                    )
+                    .is_none(),
+                "workflow checkpoint continuation rules contain duplicate step IDs"
+            );
+        }
+        self.validate()?;
+        Ok(self)
     }
 
     fn validate(&self) -> Result<()> {
@@ -90,6 +133,48 @@ impl RunBinding {
                 .all(|step| valid_label(step) && unique.insert(step)),
             "invalid or duplicate workflow checkpoint step IDs"
         );
+        if !self.step_policies.is_empty() {
+            ensure!(
+                self.step_policies.len() == self.execution_order.len(),
+                "workflow checkpoint continuation rules do not cover its plan"
+            );
+            let positions = self
+                .execution_order
+                .iter()
+                .enumerate()
+                .map(|(index, id)| (id.as_str(), index))
+                .collect::<BTreeMap<_, _>>();
+            for (id, policy) in &self.step_policies {
+                let index = *positions
+                    .get(id.as_str())
+                    .context("workflow checkpoint continuation rule has an unknown step")?;
+                ensure!(
+                    policy.depends_on.iter().all(|dependency| {
+                        positions
+                            .get(dependency.as_str())
+                            .is_some_and(|earlier| *earlier < index)
+                    }) && policy.trigger.as_ref().is_none_or(|trigger| {
+                        positions
+                            .get(trigger.source_step())
+                            .is_some_and(|earlier| *earlier < index)
+                    }),
+                    "workflow checkpoint continuation rule refers to an unfinished prerequisite"
+                );
+                if let super::PipelineErrorPolicy::Fallback(target) = &policy.on_error {
+                    ensure!(
+                        positions
+                            .get(target.as_str())
+                            .is_some_and(|later| *later > index)
+                            && self
+                                .step_policies
+                                .get(target)
+                                .and_then(|handler| handler.trigger.as_ref())
+                                .is_some_and(|trigger| trigger.source_step() == id),
+                        "workflow checkpoint fallback is not bound to its original handler"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -328,7 +413,8 @@ impl RunCheckpoint {
     ///
     /// # Errors
     /// Refuses changed bindings, expired budgets, pending or uncertain effects,
-    /// prior failed invocations, and completed successful executions.
+    /// unhandled failures, and completed executions. A retained handled failure
+    /// is never retried: only its unstarted continuation may run.
     pub fn resume(path: &Path, binding: &RunBinding) -> Result<Self> {
         Self::resume_at(path, binding, now_ms()?)
     }
@@ -351,7 +437,7 @@ impl RunCheckpoint {
             .snapshot
             .step_results
             .iter()
-            .position(|record| !confirmed_record(record))
+            .position(|record| !confirmed_record(&state.binding, record))
         {
             ensure!(
                 retryable_preflight_refusal(&state.snapshot.step_results[index])
@@ -422,7 +508,9 @@ impl RunCheckpoint {
         &self.state.binding.command
     }
 
-    /// Whether every step is confirmed complete or definitely skipped.
+    /// Whether every step has a confirmed outcome or definite non-invocation.
+    /// A completed run can still contain handled failures; completion is not
+    /// success and must not erase their error status.
     #[must_use]
     pub fn completed(&self) -> bool {
         self.state.completed
@@ -433,7 +521,19 @@ impl RunCheckpoint {
                 .snapshot
                 .step_results
                 .iter()
-                .all(confirmed_record)
+                .all(|record| confirmed_record(&self.state.binding, record))
+    }
+
+    /// Number of retained outcomes that can be consumed without dispatching
+    /// again, including explicitly handled failures and causal dependency blocks.
+    #[must_use]
+    pub fn confirmed_steps(&self) -> usize {
+        self.state
+            .snapshot
+            .step_results
+            .iter()
+            .take_while(|record| confirmed_record(&self.state.binding, record))
+            .count()
     }
 
     /// Original preflight refusals, uncertain outcomes and unattempted suffix
@@ -1056,11 +1156,106 @@ impl RunCheckpoint {
     }
 }
 
-fn confirmed_record(record: &Value) -> bool {
+fn confirmed_record(binding: &RunBinding, record: &Value) -> bool {
     matches!(
         record["status"].as_str(),
         Some("ok" | "skipped" | "reconciled")
+    ) || handled_failure_record(binding, record)
+        || dependency_block_record(binding, record)
+}
+
+/// A saved error can be consumed as a finished step, never as permission to
+/// replay. Require the immutable plan's continuation rule and the same complete
+/// definite-error evidence that would have activated a handler in the live run.
+fn handled_failure_record(binding: &RunBinding, record: &Value) -> bool {
+    let Some(policy) = record["id"]
+        .as_str()
+        .and_then(|id| binding.step_policies.get(id))
+    else {
+        return false;
+    };
+    if !matches!(
+        policy.on_error,
+        super::PipelineErrorPolicy::Skip | super::PipelineErrorPolicy::Fallback(_)
+    ) || record["status"] != "error"
+        || record["mode"] != "invoke"
+        || record["invoke_attempted"] != true
+        || record["execution_deadline_elapsed"] != false
+        || record["error_trigger_eligible"] != true
+        || record["execution_fence_retained"] == true
+        || record["automatic_retry_allowed"] == true
+        || record["preflight"]["allowed"] != true
+        || !serde_json::from_value::<super::PipelineErrorPolicy>(record["on_error"].clone())
+            .is_ok_and(|saved| saved == policy.on_error)
+        || serde_json::to_value(&policy.depends_on).ok().as_ref() != Some(&record["depends_on"])
+        || serde_json::to_value(&policy.trigger).ok().as_ref() != Some(&record["trigger"])
+    {
+        return false;
+    }
+    let Some(request_id) = record["request_id"]
+        .as_str()
+        .filter(|id| valid_label(id) && id.len() <= MAX_REQUEST_ID_BYTES)
+    else {
+        return false;
+    };
+    if !record["idempotency_key"].as_str().is_some_and(valid_label) {
+        return false;
+    }
+    let Ok(response) =
+        serde_json::from_value::<fcp_kernel::InvokeResponse>(record["response"].clone())
+    else {
+        return false;
+    };
+    if fcp_manifest::OperationContractSet::validate_response_envelope(
+        &fcp_kernel::RequestId::new(request_id),
+        &response,
     )
+    .is_err()
+        || response.status != fcp_kernel::InvokeStatus::Error
+        || response.result.is_some()
+        || !response
+            .error
+            .as_ref()
+            .is_some_and(super::pipeline_error_can_trigger)
+    {
+        return false;
+    }
+    record["attempts"].as_array().is_some_and(|attempts| {
+        attempts.len() == 1
+            && attempts.first().is_some_and(|attempt| {
+                attempt["attempt"] == 1
+                    && attempt["status"] == "error"
+                    && attempt["request_id"] == record["request_id"]
+                    && attempt["idempotency_key"] == record["idempotency_key"]
+                    && attempt["response"] == record["response"]
+                    && attempt["preflight"] == record["preflight"]
+                    && attempt["automatic_retry_allowed"] != true
+            })
+    })
+}
+
+/// Dependency blocks are retained decisions, not retry candidates. The actual
+/// causal prerequisite statuses are checked in `validate_snapshot`.
+fn dependency_block_record(binding: &RunBinding, record: &Value) -> bool {
+    record["status"] == "blocked"
+        && record["reason"] == "dependency-failed"
+        && record["attempted"] == false
+        && record["invoke_attempted"] == false
+        && record["execution_fence_retained"] != true
+        && record["request_id"].is_null()
+        && record["idempotency_key"].is_null()
+        && record["response"].is_null()
+        && record["attempts"].is_null()
+        && record["id"]
+            .as_str()
+            .and_then(|id| binding.step_policies.get(id))
+            .is_some_and(|policy| {
+                !policy.depends_on.is_empty()
+                    && serde_json::to_value(&policy.depends_on).ok().as_ref()
+                        == Some(&record["depends_on"])
+                    && serde_json::to_value(&policy.trigger).ok().as_ref()
+                        == Some(&record["trigger"])
+            })
 }
 
 /// Only the first preflight attempt can fail without a dispatched operation.
@@ -1110,7 +1305,7 @@ fn uncertain_record(record: &Value) -> bool {
 
 fn reconciliation_index(state: &CheckpointState) -> Result<Option<usize>> {
     for (index, record) in state.snapshot.step_results.iter().enumerate() {
-        if confirmed_record(record) {
+        if confirmed_record(&state.binding, record) {
             continue;
         }
         ensure!(
@@ -1279,6 +1474,28 @@ fn validate_reconciliation_state(state: &CheckpointState) -> Result<()> {
         }
     }
     for record in &state.snapshot.step_results {
+        if handled_failure_record(&state.binding, record) {
+            ensure!(
+                record["id"]
+                    .as_str()
+                    .and_then(|id| state.invocation_journal.get(id))
+                    .is_some_and(|entry| {
+                        entry.pending.attempt == 1
+                            && entry.observed_attempt.is_none()
+                            && entry.completion.is_none()
+                            && entry.output_recovery.is_none()
+                    }),
+                "workflow handled failure has no original bound dispatch evidence"
+            );
+        }
+        if dependency_block_record(&state.binding, record) {
+            ensure!(
+                record["id"]
+                    .as_str()
+                    .is_some_and(|id| !state.invocation_journal.contains_key(id)),
+                "workflow dependency block has conflicting dispatch evidence"
+            );
+        }
         if record["status"] == "reconciled" {
             ensure!(
                 record["id"].as_str().is_some_and(|id| {
@@ -1312,6 +1529,7 @@ fn validate_snapshot(binding: &RunBinding, snapshot: &RunSnapshot, resume: bool)
     );
     let mut successful = BTreeMap::new();
     let mut statuses = BTreeMap::new();
+    let mut handled_failures = BTreeSet::new();
     for (index, record) in snapshot.step_results.iter().enumerate() {
         let id = &binding.execution_order[index];
         ensure!(
@@ -1407,6 +1625,53 @@ fn validate_snapshot(binding: &RunBinding, snapshot: &RunSnapshot, resume: bool)
                         "workflow checkpoint skip does not follow earlier skipped prerequisites"
                     );
                 }
+                if let Some(policy) = binding.step_policies.get(id) {
+                    ensure!(
+                        serde_json::to_value(&policy.trigger)? == record["trigger"],
+                        "workflow checkpoint skip changed its bound trigger"
+                    );
+                    if record["reason"] == "dependency-skipped" {
+                        ensure!(
+                            serde_json::to_value(&policy.depends_on)? == record["depends_on"],
+                            "workflow checkpoint skip changed its bound prerequisites"
+                        );
+                    }
+                    if record["reason"] == "failure-trigger-inactive" {
+                        ensure!(
+                            policy.trigger.as_ref().is_some_and(|trigger| {
+                                !handled_failures.contains(trigger.source_step())
+                            }),
+                            "workflow checkpoint skipped an active failure handler"
+                        );
+                    }
+                }
+            }
+            Some("error") if handled_failure_record(binding, record) => {
+                let policy = &binding.step_policies[id];
+                ensure!(
+                    super::pipeline_dependency_outcome(&policy.depends_on, &statuses, false)
+                        == super::PipelineDependencyOutcome::Ready
+                        && policy.trigger.as_ref().is_none_or(|trigger| {
+                            handled_failures.contains(trigger.source_step())
+                        }),
+                    "workflow checkpoint handled failure contradicts its bound prerequisites"
+                );
+                handled_failures.insert(id.as_str());
+            }
+            Some("blocked") if dependency_block_record(binding, record) => {
+                let policy = &binding.step_policies[id];
+                let blocked_by: Vec<String> = serde_json::from_value(record["blocked_by"].clone())
+                    .context(
+                        "workflow checkpoint dependency block lacks its failed prerequisites",
+                    )?;
+                ensure!(
+                    super::pipeline_dependency_outcome(&policy.depends_on, &statuses, false)
+                        == super::PipelineDependencyOutcome::Blocked(blocked_by)
+                        && policy.trigger.as_ref().is_none_or(|trigger| {
+                            handled_failures.contains(trigger.source_step())
+                        }),
+                    "workflow checkpoint dependency block does not follow its bound prerequisites"
+                );
             }
             Some("error" | "denied" | "blocked" | "outcome_unknown") if !resume => {}
             _ => anyhow::bail!(
@@ -1799,6 +2064,410 @@ mod tests {
             .save_snapshot_at(&records, &outputs, Some(800), false, START + 200)
             .unwrap();
         (records, outputs)
+    }
+
+    fn continuation_binding(fallback: bool) -> RunBinding {
+        let mut binding = RunBinding::new(
+            "pipeline",
+            &json!({"plan":"handled-failure", "fallback":fallback}),
+            "http://127.0.0.1:8787",
+            "z:work",
+            &["fetch", "notify", "dependent", "after"].map(str::to_owned),
+        )
+        .unwrap();
+        binding.step_policies = BTreeMap::from([
+            (
+                "fetch".to_owned(),
+                StepPolicy {
+                    on_error: if fallback {
+                        super::super::PipelineErrorPolicy::Fallback("notify".to_owned())
+                    } else {
+                        super::super::PipelineErrorPolicy::Skip
+                    },
+                    depends_on: Vec::new(),
+                    trigger: None,
+                },
+            ),
+            (
+                "notify".to_owned(),
+                StepPolicy {
+                    on_error: super::super::PipelineErrorPolicy::Abort,
+                    depends_on: Vec::new(),
+                    trigger: Some(super::super::PipelineTrigger::OnError("fetch".to_owned())),
+                },
+            ),
+            (
+                "dependent".to_owned(),
+                StepPolicy {
+                    on_error: super::super::PipelineErrorPolicy::Abort,
+                    depends_on: vec!["fetch".to_owned()],
+                    trigger: None,
+                },
+            ),
+            (
+                "after".to_owned(),
+                StepPolicy {
+                    on_error: super::super::PipelineErrorPolicy::Abort,
+                    depends_on: vec!["notify".to_owned()],
+                    trigger: None,
+                },
+            ),
+        ]);
+        binding.validate().unwrap();
+        binding
+    }
+
+    fn handled_failure(binding: &RunBinding) -> Value {
+        let response = fcp_kernel::InvokeResponse::error(
+            fcp_kernel::RequestId::new("request-fetch"),
+            fcp_core::FcpError::External {
+                service: "fixture".to_owned(),
+                message: "original failure with {{literal}} and \"quotes\"".to_owned(),
+                status_code: Some(503),
+                retryable: false,
+                retry_after: None,
+            },
+        );
+        let preflight = json!({"allowed":true});
+        let policy = &binding.step_policies["fetch"];
+        json!({
+            "id":"fetch", "operation":"github.create_issue", "status":"error",
+            "mode":"invoke", "on_error":policy.on_error,
+            "depends_on":policy.depends_on, "trigger":policy.trigger,
+            "invoke_attempted":true, "execution_deadline_elapsed":false,
+            "error_trigger_eligible":true, "execution_fence_retained":false,
+            "automatic_retry_allowed":false,
+            "request_id":"request-fetch", "idempotency_key":"key-fetch",
+            "preflight":preflight, "response":response,
+            "attempts":[{
+                "attempt":1, "status":"error", "request_id":"request-fetch",
+                "idempotency_key":"key-fetch", "preflight":preflight, "response":response,
+            }],
+        })
+    }
+
+    fn save_handled_failure(directory: &TempDir, binding: &RunBinding) -> RunCheckpoint {
+        let mut checkpoint = RunCheckpoint::create_at(
+            &directory.path().join("run.json"),
+            binding.clone(),
+            "original-run-key".to_owned(),
+            Some(1_000),
+            START,
+        )
+        .unwrap();
+        bind_pending(&mut checkpoint, "fetch");
+        checkpoint
+            .save_snapshot_at(
+                &[handled_failure(binding)],
+                &BTreeMap::new(),
+                Some(650),
+                false,
+                START + 350,
+            )
+            .unwrap();
+        checkpoint
+    }
+
+    fn dependency_block() -> Value {
+        json!({
+            "id":"dependent", "operation":"github.create_issue", "status":"blocked",
+            "reason":"dependency-failed", "depends_on":["fetch"], "blocked_by":["fetch"],
+            "attempted":false, "invoke_attempted":false,
+        })
+    }
+
+    #[test]
+    fn handled_failures_resume_only_the_unfinished_continuation_and_keep_original_evidence() {
+        for fallback in [false, true] {
+            let directory = TempDir::new().unwrap();
+            let binding = continuation_binding(fallback);
+            let checkpoint = save_handled_failure(&directory, &binding);
+            let path = checkpoint.path.clone();
+            let original = checkpoint.snapshot().step_results[0].clone();
+            drop(checkpoint);
+
+            let mut resumed = RunCheckpoint::resume_at(&path, &binding, START + 400).unwrap();
+            assert_eq!(resumed.run_key(), "original-run-key");
+            assert_eq!(resumed.snapshot().step_results, vec![original.clone()]);
+            assert!(resumed.snapshot().outputs.is_empty());
+            resumed
+                .mark_pending_with_binding_at(
+                    pending("notify", 1),
+                    Some(invocation_binding("notify")),
+                    Some(600),
+                    START + 400,
+                )
+                .unwrap();
+            let mut records = vec![
+                original.clone(),
+                success("notify", json!({"sent":true})),
+                dependency_block(),
+            ];
+            let mut outputs = BTreeMap::from([("notify".to_owned(), json!({"sent":true}))]);
+            resumed
+                .save_snapshot_at(&records, &outputs, Some(550), false, START + 450)
+                .unwrap();
+            drop(resumed);
+
+            let mut resumed = RunCheckpoint::resume_at(&path, &binding, START + 500).unwrap();
+            assert_eq!(resumed.confirmed_steps(), 3);
+            assert_eq!(resumed.snapshot().step_results, records);
+            assert_eq!(
+                remaining_at(&resumed.state, START + 500).unwrap(),
+                Some(500)
+            );
+            // A completed handler and its failed source are both outside the
+            // next dispatch position; neither can be reserved or replayed.
+            for step in ["fetch", "notify"] {
+                assert!(
+                    resumed
+                        .mark_pending_with_binding_at(
+                            pending(step, 1),
+                            Some(invocation_binding(step)),
+                            Some(500),
+                            START + 500,
+                        )
+                        .is_err()
+                );
+            }
+            resumed
+                .mark_pending_with_binding_at(
+                    pending("after", 1),
+                    Some(invocation_binding("after")),
+                    Some(450),
+                    START + 550,
+                )
+                .unwrap();
+            records.push(success("after", json!({"continued":true})));
+            outputs.insert("after".to_owned(), json!({"continued":true}));
+            resumed
+                .save_snapshot_at(&records, &outputs, Some(400), true, START + 600)
+                .unwrap();
+            assert!(resumed.completed());
+            assert_eq!(resumed.snapshot().step_results[0], original);
+            assert!(!resumed.snapshot().outputs.contains_key("fetch"));
+            drop(resumed);
+            assert!(RunCheckpoint::resume_at(&path, &binding, START + 700).is_err());
+        }
+    }
+
+    #[test]
+    fn pending_handler_requires_exact_host_reconciliation_after_a_handled_failure() {
+        let directory = TempDir::new().unwrap();
+        let binding = continuation_binding(true);
+        let mut checkpoint = save_handled_failure(&directory, &binding);
+        let handler = invocation_binding("notify");
+        checkpoint
+            .mark_pending_with_binding_at(
+                pending("notify", 1),
+                Some(handler.clone()),
+                Some(600),
+                START + 400,
+            )
+            .unwrap();
+        let path = checkpoint.path.clone();
+        let original = checkpoint.snapshot().step_results[0].clone();
+        drop(checkpoint);
+        assert!(RunCheckpoint::resume_at(&path, &binding, START + 450).is_err());
+
+        let mut checkpoint = RunCheckpoint::open_for_reconciliation(&path).unwrap();
+        let mut different = local_observation(&handler);
+        different.invocation.as_mut().unwrap().admission.operation =
+            "github.delete_issue".to_owned();
+        checkpoint
+            .reconcile_observation_at(&handler.host, &different, START + 500)
+            .unwrap();
+        assert_eq!(checkpoint.snapshot().step_results, vec![original.clone()]);
+        assert!(checkpoint.state.pending.is_some());
+        checkpoint
+            .reconcile_observation_at(&handler.host, &local_observation(&handler), START + 550)
+            .unwrap();
+        assert_eq!(checkpoint.snapshot().step_results[0], original);
+        assert_eq!(
+            checkpoint.snapshot().step_results[1]["status"],
+            "reconciled"
+        );
+        assert_eq!(
+            checkpoint.snapshot().step_results[1]["output_available"],
+            false
+        );
+        assert!(checkpoint.snapshot().outputs.is_empty());
+        drop(checkpoint);
+        let resumed = RunCheckpoint::resume_at(&path, &binding, START + 600).unwrap();
+        assert_eq!(resumed.confirmed_steps(), 2);
+        assert_eq!(resumed.snapshot().step_results[0], original);
+    }
+
+    #[test]
+    fn handled_failure_continuation_rejects_uncertain_or_changed_evidence() {
+        let binding = continuation_binding(true);
+        let original = handled_failure(&binding);
+        for (field, wrong) in [
+            ("/on_error", json!("skip")),
+            ("/invoke_attempted", json!(false)),
+            ("/execution_deadline_elapsed", json!(true)),
+            ("/error_trigger_eligible", json!(false)),
+            ("/execution_fence_retained", json!(true)),
+            ("/automatic_retry_allowed", json!(true)),
+            ("/preflight/allowed", json!(false)),
+            ("/response/id", json!("different-request")),
+            ("/response/status", json!("ok")),
+            ("/response/error", Value::Null),
+            ("/response/error/status_code", json!(504)),
+            ("/attempts/0/request_id", json!("different-attempt")),
+            ("/attempts/0/attempt", json!(2)),
+        ] {
+            let mut record = original.clone();
+            *record.pointer_mut(field).unwrap() = wrong;
+            if field.starts_with("/response/") {
+                record["attempts"][0]["response"] = record["response"].clone();
+            }
+            assert!(
+                validate_snapshot(
+                    &binding,
+                    &RunSnapshot {
+                        step_results: vec![record],
+                        outputs: BTreeMap::new(),
+                    },
+                    true
+                )
+                .is_err(),
+                "{field}"
+            );
+        }
+        for partial_output in [Value::Null, json!({"may_have_committed":true})] {
+            let mut record = original.clone();
+            record["response"]["result"] = partial_output;
+            record["attempts"][0]["response"] = record["response"].clone();
+            assert!(
+                validate_snapshot(
+                    &binding,
+                    &RunSnapshot {
+                        step_results: vec![record],
+                        outputs: BTreeMap::new(),
+                    },
+                    true
+                )
+                .is_err()
+            );
+        }
+
+        let directory = TempDir::new().unwrap();
+        let checkpoint = save_handled_failure(&directory, &binding);
+        let mut without_journal = checkpoint.state.clone();
+        without_journal.invocation_journal.clear();
+        assert!(validate_reconciliation_state(&without_journal).is_err());
+        let path = checkpoint.path.clone();
+        drop(checkpoint);
+        let mut changed = binding.clone();
+        changed.step_policies.get_mut("fetch").unwrap().on_error =
+            super::super::PipelineErrorPolicy::Abort;
+        assert!(RunCheckpoint::resume_at(&path, &changed, START + 400).is_err());
+        let mut unbound = binding.clone();
+        unbound.step_policies.clear();
+        assert!(
+            validate_snapshot(
+                &unbound,
+                &RunSnapshot {
+                    step_results: vec![original],
+                    outputs: BTreeMap::new(),
+                },
+                true
+            )
+            .is_err()
+        );
+        assert!(RunCheckpoint::resume_at(&path, &binding, START + 400).is_ok());
+    }
+
+    #[test]
+    fn continuation_requires_causal_dependency_blocks_and_active_handler_decisions() {
+        let binding = continuation_binding(true);
+        let failed = handled_failure(&binding);
+        let mut inactive = json!({
+            "id":"notify", "status":"skipped", "reason":"failure-trigger-inactive",
+            "trigger":"on_error(fetch)", "attempted":false,
+        });
+        assert!(
+            validate_snapshot(
+                &binding,
+                &RunSnapshot {
+                    step_results: vec![failed.clone(), inactive.clone()],
+                    outputs: BTreeMap::new(),
+                },
+                true
+            )
+            .is_err()
+        );
+        inactive["reason"] = json!("condition-false");
+        let mut blocked = dependency_block();
+        blocked["blocked_by"] = json!(["notify"]);
+        assert!(
+            validate_snapshot(
+                &binding,
+                &RunSnapshot {
+                    step_results: vec![failed.clone(), inactive.clone(), blocked],
+                    outputs: BTreeMap::new(),
+                },
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            validate_snapshot(
+                &binding,
+                &RunSnapshot {
+                    step_results: vec![failed, inactive, dependency_block()],
+                    outputs: BTreeMap::new(),
+                },
+                true
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn handled_failure_cannot_bypass_success_prerequisites_or_activate_an_inactive_handler() {
+        for inactive_trigger in [false, true] {
+            let mut binding = continuation_binding(false);
+            let policy = binding.step_policies.get_mut("notify").unwrap();
+            policy.on_error = super::super::PipelineErrorPolicy::Skip;
+            if !inactive_trigger {
+                policy.depends_on = vec!["fetch".to_owned()];
+                policy.trigger = None;
+            }
+            binding.validate().unwrap();
+            let mut handler = handled_failure(&binding);
+            handler["id"] = json!("notify");
+            handler["on_error"] = json!("skip");
+            handler["depends_on"] = json!(binding.step_policies["notify"].depends_on);
+            handler["trigger"] = json!(binding.step_policies["notify"].trigger);
+            handler["request_id"] = json!("request-notify");
+            handler["idempotency_key"] = json!("key-notify");
+            handler["response"]["id"] = json!("request-notify");
+            handler["attempts"][0]["request_id"] = handler["request_id"].clone();
+            handler["attempts"][0]["idempotency_key"] = handler["idempotency_key"].clone();
+            handler["attempts"][0]["response"] = handler["response"].clone();
+            assert!(handled_failure_record(&binding, &handler));
+            let (source, outputs) = if inactive_trigger {
+                (
+                    success("fetch", json!(42)),
+                    BTreeMap::from([("fetch".to_owned(), json!(42))]),
+                )
+            } else {
+                (handled_failure(&binding), BTreeMap::new())
+            };
+            assert!(
+                validate_snapshot(
+                    &binding,
+                    &RunSnapshot {
+                        step_results: vec![source, handler],
+                        outputs,
+                    },
+                    true
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]

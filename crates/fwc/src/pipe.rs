@@ -416,6 +416,34 @@ impl PipelineErrorPolicy {
     }
 }
 
+/// A definite connector failure may activate an explicitly authored handler.
+/// Transport uncertainty, timeouts, authority refusals and execution budgets
+/// never become permission for an alternative effect or checkpoint continuation.
+#[must_use]
+pub const fn pipeline_error_can_trigger(error: &fcp_core::FcpError) -> bool {
+    if matches!(
+        error,
+        fcp_core::FcpError::External {
+            status_code: Some(408 | 504),
+            ..
+        }
+    ) {
+        return false;
+    }
+    matches!(
+        error,
+        fcp_core::FcpError::RateLimited {
+            violation: None,
+            ..
+        } | fcp_core::FcpError::ConnectorUnavailable { .. }
+            | fcp_core::FcpError::HealthCheckFailed { .. }
+            | fcp_core::FcpError::ResourceNotFound { .. }
+            | fcp_core::FcpError::Conflict { .. }
+            | fcp_core::FcpError::External { .. }
+            | fcp_core::FcpError::DependencyUnavailable { .. }
+    )
+}
+
 impl Serialize for PipelineErrorPolicy {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
