@@ -4,8 +4,8 @@ use std::time::Duration;
 use base64::Engine;
 use fcp_async_core::ExecutionContext;
 use fcp_manifest::{
-    Base64Bytes, HostEgressContext, HostEgressHttpHeader, HostEgressHttpRequest,
-    HostEgressHttpResponse,
+    Base64Bytes, HOST_EGRESS_PERMIT_TAG, HostEgressContext, HostEgressHttpHeader,
+    HostEgressHttpRequest, HostEgressHttpResponse,
 };
 use fcp_prelude::{CredentialId, InvokeRequest};
 use reqwest::{Client, RequestBuilder};
@@ -268,10 +268,22 @@ impl AwsClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if the capability cannot be encoded for host verification.
+    /// Returns an error if the host dispatch permit is absent or the capability
+    /// cannot be encoded for host verification.
     pub fn for_invocation(&self, request: &InvokeRequest) -> AwsResult<Self> {
         let mut client = self.clone();
         if let Some(proxy) = client.proxy.as_mut() {
+            let invocation_permit = request
+                .context
+                .as_ref()
+                .and_then(|context| context.request_tags.get(HOST_EGRESS_PERMIT_TAG))
+                .filter(|permit| !permit.is_empty())
+                .ok_or_else(|| {
+                    AwsError::InvalidInput(
+                        "host egress requires an active invocation permit".into(),
+                    )
+                })?
+                .clone();
             let capability = request.capability_token.raw().to_cbor().map_err(|_| {
                 AwsError::InvalidInput("capability cannot be encoded for host egress".into())
             })?;
@@ -283,6 +295,7 @@ impl AwsClient {
                 correlation_id: request.correlation_id.as_ref().map(ToString::to_string),
                 capability_token_cbor_b64: base64::engine::general_purpose::STANDARD
                     .encode(capability),
+                invocation_permit: Some(invocation_permit),
             });
         }
         Ok(client)
@@ -1263,6 +1276,7 @@ mod tests {
             "input": {},
             "correlation_id": "99c09d94-3189-4608-b390-8fa5e9508a00",
             "capability_token": CapabilityToken::from_raw(token),
+            "context": { "request_tags": { (HOST_EGRESS_PERMIT_TAG): "a".repeat(48) } },
         }))
         .unwrap()
     }
@@ -1522,6 +1536,10 @@ mod tests {
             assert_eq!(request.context.zone_id, invocation.zone_id.to_string());
             assert_eq!(request.context.request_id, invocation.id.to_string());
             assert_eq!(
+                request.context.invocation_permit.as_deref(),
+                Some("a".repeat(48).as_str())
+            );
+            assert_eq!(
                 request.context.correlation_id,
                 invocation.correlation_id.as_ref().map(ToString::to_string)
             );
@@ -1590,6 +1608,22 @@ mod tests {
         let client = host_client(&proxy.uri(), &provider.uri(), credentials.clone());
         let runtime = ConnectorRuntime::new(fcp_sdk::ConnectorRuntimeConfig::default());
         assert!(client.s3_list_buckets(&runtime).await.is_err());
+        let mut unadmitted = host_invocation("aws.s3.list_buckets", "missing-permit", &credentials);
+        unadmitted.context = None;
+        assert!(client.for_invocation(&unadmitted).is_err());
+        for permit in [None, Some("")] {
+            let context = unadmitted.context.get_or_insert_with(Default::default);
+            context.request_tags.clear();
+            if let Some(permit) = permit {
+                context
+                    .request_tags
+                    .insert(HOST_EGRESS_PERMIT_TAG.to_owned(), permit.to_owned());
+            }
+            assert!(client.for_invocation(&unadmitted).is_err());
+        }
+        let mut direct = client.clone();
+        direct.proxy = None;
+        assert!(direct.for_invocation(&unadmitted).is_ok());
         let request = host_invocation("aws.lambda.list_functions", "missing-service", &credentials);
         assert!(
             client

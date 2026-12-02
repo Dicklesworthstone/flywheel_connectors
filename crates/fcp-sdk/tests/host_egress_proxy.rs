@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 const CONNECTOR_ID: &str = "fcp.test.b0qqv-sdk:utility:1.0.0";
 const ZONE_ID: &str = "z:work";
 const CAPABILITY_MATERIAL_SENTINEL: &str = "capability-material-b0qqv-redaction-sentinel";
+const INVOCATION_PERMIT_SENTINEL: &str = "invocation-permit-sdk-sentinel";
 const CREDENTIAL_ID_SENTINEL: &str = "credential-b0qqv-redaction-sentinel";
 const HEADER_SENTINEL: &str = "header-b0qqv-redaction-sentinel";
 const BODY_SENTINEL: &str = "body-b0qqv-redaction-sentinel";
@@ -186,6 +187,7 @@ fn context(operation_id: &str, request_id: &str, correlation_id: &str) -> HostEg
         request_id: request_id.to_string(),
         correlation_id: Some(correlation_id.to_string()),
         capability_token_cbor_b64: CAPABILITY_MATERIAL_SENTINEL.to_string(),
+        invocation_permit: Some(INVOCATION_PERMIT_SENTINEL.to_string()),
     }
 }
 
@@ -278,6 +280,7 @@ fn runtime_for_proxy(proxy: &OneShotProxy) -> ConnectorRuntime {
 fn assert_no_secret_material(text: &str) {
     for secret in [
         CAPABILITY_MATERIAL_SENTINEL,
+        INVOCATION_PERMIT_SENTINEL,
         CREDENTIAL_ID_SENTINEL,
         HEADER_SENTINEL,
         BODY_SENTINEL,
@@ -780,12 +783,12 @@ fn host_egress_proxy_denied_decision_matrix_surfaces_structured_redacted_errors(
         for case in cases {
             let body = if case.use_tcp {
                 format!(
-                    "deny_reason={}; capability_material={CAPABILITY_MATERIAL_SENTINEL}; credential={CREDENTIAL_ID_SENTINEL}; payload={BODY_SENTINEL}",
+                    "deny_reason={}; capability_material={CAPABILITY_MATERIAL_SENTINEL}; invocation_permit={INVOCATION_PERMIT_SENTINEL}; credential={CREDENTIAL_ID_SENTINEL}; payload={BODY_SENTINEL}",
                     case.reason
                 )
             } else {
                 format!(
-                    "deny_reason={}; capability_material={CAPABILITY_MATERIAL_SENTINEL}; credential={CREDENTIAL_ID_SENTINEL}; header={HEADER_SENTINEL}; payload={BODY_SENTINEL}; url={TARGET_URL}",
+                    "deny_reason={}; capability_material={CAPABILITY_MATERIAL_SENTINEL}; invocation_permit={INVOCATION_PERMIT_SENTINEL}; credential={CREDENTIAL_ID_SENTINEL}; header={HEADER_SENTINEL}; payload={BODY_SENTINEL}; url={TARGET_URL}",
                     case.reason
                 )
             };
@@ -870,6 +873,7 @@ fn host_egress_proxy_denied_decision_matrix_surfaces_structured_redacted_errors(
                 "checked_error_count": 7,
                 "checked_fields": [
                     "capability_token",
+                    "invocation_permit",
                     "credential_id",
                     "authorization_header",
                     "request_body",

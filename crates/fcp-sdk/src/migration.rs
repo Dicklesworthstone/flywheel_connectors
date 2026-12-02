@@ -542,6 +542,9 @@ fn redact_header_value_fragments(redacted: &mut String, header_value: &str) {
 fn redact_http_host_egress_rejection_body(request: &HostEgressHttpRequest, body: String) -> String {
     let mut redacted = body;
     redact_sensitive_fragment(&mut redacted, &request.context.capability_token_cbor_b64);
+    if let Some(permit) = &request.context.invocation_permit {
+        redact_sensitive_fragment(&mut redacted, permit);
+    }
     redact_sensitive_fragment(&mut redacted, &request.url);
     if let Some(credential_id) = request.credential_id.as_deref() {
         redact_sensitive_fragment(&mut redacted, credential_id);
@@ -561,6 +564,9 @@ fn redact_http_host_egress_rejection_body(request: &HostEgressHttpRequest, body:
 fn redact_tcp_host_egress_rejection_body(request: &HostEgressTcpRequest, body: String) -> String {
     let mut redacted = body;
     redact_sensitive_fragment(&mut redacted, &request.context.capability_token_cbor_b64);
+    if let Some(permit) = &request.context.invocation_permit {
+        redact_sensitive_fragment(&mut redacted, permit);
+    }
     if let Some(credential_id) = request.credential_id.as_deref() {
         redact_sensitive_fragment(&mut redacted, credential_id);
     }
@@ -1159,6 +1165,7 @@ mod tests {
             request_id: request_id.to_string(),
             correlation_id: Some(format!("corr-{request_id}")),
             capability_token_cbor_b64: "capability-material-redaction-sentinel".to_string(),
+            invocation_permit: Some("invocation-permit-redaction-sentinel".to_string()),
         }
     }
 
@@ -1250,15 +1257,33 @@ mod tests {
             )),
             credential_id: Some("credential-redaction-sentinel".to_string()),
         };
-        let echoed_body = "deny_reason=denied_host; capability-material-redaction-sentinel; \
+        let echoed_body = "deny_reason=denied_host; capability-material-redaction-sentinel; invocation-permit-redaction-sentinel; \
             https://api.example.test/v1/messages?proof_marker=url-redaction-sentinel; \
             Bearer header-redaction-sentinel; body-redaction-sentinel; \
             base64:Ym9keS1yZWRhY3Rpb24tc2VudGluZWw=; credential-redaction-sentinel";
 
         let redacted = redact_http_host_egress_rejection_body(&request, echoed_body.to_string());
         assert!(redacted.contains("deny_reason=denied_host"));
+        let tcp_request = HostEgressTcpRequest {
+            context: request.context.clone(),
+            host: "api.example.test".to_owned(),
+            port: 443,
+            tls: true,
+            sni_override: None,
+            write: None,
+            read_limit_bytes: Some(1024),
+            credential_id: None,
+        };
+        let tcp_redacted = redact_tcp_host_egress_rejection_body(
+            &tcp_request,
+            "deny_reason=denied_host; invocation-permit-redaction-sentinel; capability-material-redaction-sentinel".to_owned(),
+        );
+        assert!(tcp_redacted.contains("deny_reason=denied_host"));
+        assert!(!tcp_redacted.contains("invocation-permit-redaction-sentinel"));
+        assert!(!tcp_redacted.contains("capability-material-redaction-sentinel"));
         for leaked in [
             "capability-material-redaction-sentinel",
+            "invocation-permit-redaction-sentinel",
             "url-redaction-sentinel",
             "header-redaction-sentinel",
             "body-redaction-sentinel",

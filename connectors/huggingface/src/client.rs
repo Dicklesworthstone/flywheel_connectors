@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use base64::Engine;
 use fcp_manifest::{
-    Base64Bytes, HostEgressContext, HostEgressHttpHeader, HostEgressHttpRequest,
-    HostEgressHttpResponse,
+    Base64Bytes, HOST_EGRESS_PERMIT_TAG, HostEgressContext, HostEgressHttpHeader,
+    HostEgressHttpRequest, HostEgressHttpResponse,
 };
 use fcp_prelude::{CredentialId, InvokeRequest};
 use reqwest::{Client, RequestBuilder};
@@ -257,10 +257,22 @@ impl HuggingfaceClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if the original capability cannot be encoded.
+    /// Returns an error if the host dispatch permit is absent or the original
+    /// capability cannot be encoded.
     pub fn for_invocation(&self, request: &InvokeRequest) -> HuggingfaceResult<Self> {
         let mut client = self.clone();
         if let Some(proxy) = client.proxy.as_mut() {
+            let invocation_permit = request
+                .context
+                .as_ref()
+                .and_then(|context| context.request_tags.get(HOST_EGRESS_PERMIT_TAG))
+                .filter(|permit| !permit.is_empty())
+                .ok_or_else(|| {
+                    HuggingfaceError::InvalidInput(
+                        "host egress requires an active invocation permit".into(),
+                    )
+                })?
+                .clone();
             let capability = request.capability_token.raw().to_cbor().map_err(|_| {
                 HuggingfaceError::InvalidInput(
                     "capability token cannot be encoded for host egress".into(),
@@ -274,6 +286,7 @@ impl HuggingfaceClient {
                 correlation_id: request.correlation_id.as_ref().map(ToString::to_string),
                 capability_token_cbor_b64: base64::engine::general_purpose::STANDARD
                     .encode(capability),
+                invocation_permit: Some(invocation_permit),
             });
         }
         Ok(client)
@@ -967,6 +980,7 @@ mod tests {
             "input": {},
             "correlation_id": "99c09d94-3189-4608-b390-8fa5e9508a00",
             "capability_token": CapabilityToken::from_raw(token),
+            "context": { "request_tags": { (HOST_EGRESS_PERMIT_TAG): "a".repeat(48) } },
         }))
         .unwrap()
     }
@@ -1122,6 +1136,10 @@ mod tests {
             );
             assert_eq!(body.context.request_id, invocations[index].id.to_string());
             assert_eq!(
+                body.context.invocation_permit.as_deref(),
+                Some("a".repeat(48).as_str())
+            );
+            assert_eq!(
                 body.context.operation_id,
                 invocations[index].operation.to_string()
             );
@@ -1214,6 +1232,23 @@ mod tests {
         let runtime = ConnectorRuntime::new(fcp_sdk::ConnectorRuntimeConfig::default());
         assert!(client.model_info(&runtime, "org/model").await.is_err());
         assert!(client.whoami(&runtime).await.is_err());
+        let mut unadmitted =
+            proxy_invocation("huggingface.models.info", "missing-permit", credential_id);
+        unadmitted.context = None;
+        assert!(client.for_invocation(&unadmitted).is_err());
+        for permit in [None, Some("")] {
+            let context = unadmitted.context.get_or_insert_with(Default::default);
+            context.request_tags.clear();
+            if let Some(permit) = permit {
+                context
+                    .request_tags
+                    .insert(HOST_EGRESS_PERMIT_TAG.to_owned(), permit.to_owned());
+            }
+            assert!(client.for_invocation(&unadmitted).is_err());
+        }
+        let mut direct = client.clone();
+        direct.proxy = None;
+        assert!(direct.for_invocation(&unadmitted).is_ok());
         let invocation = proxy_invocation("huggingface.models.list", "mismatch", credential_id);
         let bound = client.for_invocation(&invocation).unwrap();
         assert!(bound.model_info(&runtime, "org/model").await.is_err());

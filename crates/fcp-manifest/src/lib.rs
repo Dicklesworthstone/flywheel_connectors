@@ -17,6 +17,7 @@ use std::path::{Component, Path};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+pub use fcp_core::{CoordinationClass, CoordinationClassError, HOST_EGRESS_PERMIT_TAG};
 use fcp_crypto::{
     CryptoResult, HybridSignable, HybridSignedObjectKind, SignedEnvelope, signing_bytes_for_payload,
 };
@@ -25,7 +26,6 @@ use fcp_prelude::{
     IdempotencyClass, ObjectId, RateLimitDeclarationError, RateLimitDeclarations, RateLimitPool,
     RevocationFreshnessClass, RiskLevel, SafetyTier, ZoneId, ZoneIdError, validate_canonical_id,
 };
-pub use fcp_core::{CoordinationClass, CoordinationClassError};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 
@@ -3013,8 +3013,9 @@ impl Serialize for Base64Bytes {
 /// Request attribution supplied by connector SDKs for host-mediated egress.
 ///
 /// The host verifies the capability token and derives credential allow-lists
-/// from it; callers must not send raw credentials here.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// from it. Egress also requires the permit issued for the still-active parent
+/// invocation; callers must not send raw provider credentials here.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostEgressContext {
     pub connector_id: String,
@@ -3024,6 +3025,26 @@ pub struct HostEgressContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub correlation_id: Option<String>,
     pub capability_token_cbor_b64: String,
+    /// Opaque, short-lived authority supplied by the host at connector dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invocation_permit: Option<String>,
+}
+
+impl std::fmt::Debug for HostEgressContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostEgressContext")
+            .field("connector_id", &self.connector_id)
+            .field("operation_id", &self.operation_id)
+            .field("zone_id", &self.zone_id)
+            .field("request_id", &self.request_id)
+            .field("correlation_id", &self.correlation_id)
+            .field("capability_token_cbor_b64", &"[REDACTED]")
+            .field(
+                "invocation_permit",
+                &self.invocation_permit.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 /// Redaction-safe HTTP header used by the host-egress transport contract.
@@ -3161,6 +3182,7 @@ mod tests {
                 request_id: "req-d9us6-contract".to_string(),
                 correlation_id: Some("corr-d9us6-contract".to_string()),
                 capability_token_cbor_b64: "dGVzdA==".to_string(),
+                invocation_permit: Some("private-dispatch-permit".to_string()),
             },
             url: "http://127.0.0.1:8080/v1".to_string(),
             method: "POST".to_string(),
@@ -3174,10 +3196,26 @@ mod tests {
 
         let json = serde_json::to_string(&request).expect("serialize host egress request");
         assert!(json.contains("base64:AAEC/w=="));
+        assert!(json.contains("private-dispatch-permit"));
+        let diagnostic = format!("{:?}", request.context);
+        assert!(!diagnostic.contains("dGVzdA=="));
+        assert!(!diagnostic.contains("private-dispatch-permit"));
+        let mut absent = request.context.clone();
+        absent.invocation_permit = None;
+        let value = serde_json::to_value(&absent).unwrap();
+        assert!(value.get("invocation_permit").is_none());
+        assert_eq!(
+            serde_json::from_value::<HostEgressContext>(value).unwrap(),
+            absent
+        );
         let decoded: HostEgressHttpRequest =
             serde_json::from_str(&json).expect("decode host egress request");
         assert_eq!(decoded.body.expect("body").as_bytes(), &[0_u8, 1, 2, 255]);
         assert_eq!(decoded.context.operation_id, "test.http");
+        assert_eq!(
+            decoded.context.invocation_permit.as_deref(),
+            Some("private-dispatch-permit")
+        );
     }
 
     #[test]

@@ -174,6 +174,8 @@ mod connector_state_transfer;
 mod deployment_evidence;
 #[path = "fcp-host/egress_auth.rs"]
 mod egress_auth;
+#[path = "fcp-host/egress_authority.rs"]
+mod egress_authority;
 #[path = "fcp-host/egress_dns.rs"]
 mod egress_dns;
 #[path = "fcp-host/egress_oauth.rs"]
@@ -10912,7 +10914,7 @@ fn batch_invocation_routes_with_intake(
 }
 
 /// HTTP and TCP share one bounded lane through authorization and completion.
-/// These requests have no separate bounded job owner to receive the permit.
+/// Body intake stays owned here; effect authority belongs to the live dispatch.
 fn host_egress_routes() -> Router<Arc<AppState>> {
     host_egress_routes_with_intake(mesh_forward_intake::Intake::for_rpc(
         PUBLIC_RPC_HTTP_BODY_LIMIT_BYTES,
@@ -17560,9 +17562,18 @@ async fn host_egress_http_admitted_handler(
         permit: _permit,
     }: mesh_forward_intake::RpcJson<HostEgressHttpRequest>,
 ) -> Result<Json<HostEgressHttpResponse>, (StatusCode, String)> {
-    host_egress_http_handler(State(state), Json(request)).await
+    let authority = state
+        .invoke_jobs
+        .egress
+        .admit(&request.context)
+        .map_err(map_host_error)?;
+    authority
+        .run(host_egress_http_handler(State(state), Json(request)))
+        .await
+        .map_err(map_host_error)?
 }
 
+// Transport worker behind the live-dispatch gate; never mount this directly.
 async fn host_egress_http_handler(
     State(state): State<Arc<AppState>>,
     Json(request): Json<HostEgressHttpRequest>,
@@ -18510,9 +18521,18 @@ async fn host_egress_tcp_admitted_handler(
         permit: _permit,
     }: mesh_forward_intake::RpcJson<HostEgressTcpRequest>,
 ) -> Result<Json<HostEgressTcpResponse>, (StatusCode, String)> {
-    host_egress_tcp_handler(State(state), Json(request)).await
+    let authority = state
+        .invoke_jobs
+        .egress
+        .admit(&request.context)
+        .map_err(map_host_error)?;
+    authority
+        .run(host_egress_tcp_handler(State(state), Json(request)))
+        .await
+        .map_err(map_host_error)?
 }
 
+// Transport worker behind the live-dispatch gate; never mount this directly.
 async fn host_egress_tcp_handler(
     State(state): State<Arc<AppState>>,
     Json(request): Json<HostEgressTcpRequest>,
@@ -30593,6 +30613,7 @@ output_schema = { type = "object" }
             request_id: request_id.to_string(),
             correlation_id: Some(correlation_id.to_string()),
             capability_token_cbor_b64: capability_token_b64(token).expect("token b64"),
+            invocation_permit: None,
         }
     }
 
@@ -31342,6 +31363,7 @@ output_schema = { type = "object" }
                 request_id: "redirect-test".to_owned(),
                 correlation_id: None,
                 capability_token_cbor_b64: String::new(),
+                invocation_permit: None,
             },
             url: "https://example.test/start".to_owned(),
             method: "POST".to_owned(),
@@ -32342,6 +32364,7 @@ output_schema = { type = "object" }
                 request_id: "req-d9us6-http".to_string(),
                 correlation_id: Some("corr-d9us6-http".to_string()),
                 capability_token_cbor_b64: capability_token_b64(&token).expect("token b64"),
+                invocation_permit: None,
             },
             url: format!("http://127.0.0.1:{}/v1/fixture", addr.port()),
             method: "GET".to_string(),
@@ -33544,6 +33567,7 @@ output_schema = { type = "object" }
                 request_id: "req-d9us6-deny-host".to_string(),
                 correlation_id: Some("corr-d9us6-deny-host".to_string()),
                 capability_token_cbor_b64: capability_token_b64(&token).expect("token b64"),
+                invocation_permit: None,
             },
             url: "http://127.0.0.2/v1/fixture".to_string(),
             method: "GET".to_string(),
@@ -33825,6 +33849,7 @@ output_schema = { type = "object" }
                 request_id: "req-d9us6-tcp".to_string(),
                 correlation_id: Some("corr-d9us6-tcp".to_string()),
                 capability_token_cbor_b64: capability_token_b64(&token).expect("token b64"),
+                invocation_permit: None,
             },
             host: "127.0.0.1".to_string(),
             port: addr.port(),
@@ -47575,6 +47600,150 @@ while IFS= read -r request; do exit 2; done
         .unwrap();
         assert_eq!(recovered.status(), StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(intake.active_for_test(), 0);
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn public_egress_rejects_bearer_only_and_forged_dispatch_permits_before_work() {
+        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let credential = CredentialId::parse("0face000-3333-4333-8333-333333333333").unwrap();
+        let (state, key) = d9us6_host_egress_state(
+            EGRESS_GOVERNANCE_CONNECTOR,
+            EGRESS_GOVERNANCE_OPERATION,
+            address.port(),
+            credential,
+            json!({
+                "host_allow": ["127.0.0.1"],
+                "http": {"bearer_token": "egress-private-credential"},
+                "tcp": {"auth": "egress-private-credential"},
+            }),
+        )
+        .await;
+        let token =
+            d9us6_token_with_credentials(&key, EGRESS_GOVERNANCE_OPERATION, vec![credential]);
+        let app = host_egress_routes().with_state(Arc::clone(&state));
+        // A request that reaches the old authorization/credential path would
+        // block on these locks. Even a valid bearer must fail before that work.
+        let _inventory = state.registry.state.write().await;
+        let _credentials = state.credential_pools.lock().await;
+        for permit in [
+            None,
+            Some("0".repeat(48)),
+            Some("private-forged-permit".to_owned()),
+        ] {
+            for protocol in ["http", "tcp"] {
+                let mut context = d9us6_host_egress_context(
+                    EGRESS_GOVERNANCE_CONNECTOR,
+                    EGRESS_GOVERNANCE_OPERATION,
+                    "unadmitted-request",
+                    "unadmitted-correlation",
+                    &token,
+                );
+                context.invocation_permit = permit.clone();
+                let body = if protocol == "http" {
+                    json!({"context": context, "url": format!("http://{address}/private"), "method": "GET", "credential_id": credential.to_string()})
+                } else {
+                    json!({"context": context, "host": "127.0.0.1", "port": address.port(), "tls": false, "credential_id": credential.to_string()})
+                };
+                let response = fcp_async_core::time::timeout(
+                    Duration::from_secs(1),
+                    send_json_request(
+                        app.clone(),
+                        axum::http::Method::POST,
+                        &format!("/rpc/egress/{protocol}"),
+                        body,
+                        &[],
+                    ),
+                )
+                .await
+                .expect("missing root admission must not wait for inventory or credentials")
+                .unwrap();
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+                let body = axum::body::to_bytes(response.into_body(), 512)
+                    .await
+                    .unwrap();
+                let body = std::str::from_utf8(&body).unwrap();
+                assert!(body.contains("same live admitted invocation"));
+                assert!(!body.contains("private-forged-permit"));
+                assert!(!body.contains("egress-private-credential"));
+            }
+        }
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+        );
+    }
+
+    #[fcp_async_core::runtime::test(flavor = "multi_thread")]
+    async fn public_http_egress_preserves_live_credential_flow_and_refuses_completed_replay() {
+        let observed = Arc::new(StdMutex::new(None::<String>));
+        let (address, server) = d9us6_one_shot_http_server(Arc::clone(&observed)).await;
+        let connector = "fcp.test.egress-live:utility:1.0.0";
+        let operation = "test.egress_live";
+        let credential = CredentialId::parse("0face000-3333-4333-8333-333333333333").unwrap();
+        let (state, key) = d9us6_host_egress_state(connector, operation, address.port(), credential,
+            json!({"host_allow": ["127.0.0.1"], "http": {"bearer_token": "live-dispatch-credential"}}),
+        ).await;
+        let token = d9us6_token_with_credentials(&key, operation, vec![credential]);
+        let mut invoke: InvokeRequest = serde_json::from_value(json!({
+            "type": "invoke", "id": "live-egress-parent", "connector_id": connector,
+            "operation": operation, "zone_id": "z:work", "input": {}, "capability_token": token,
+        }))
+        .unwrap();
+        let owner = state
+            .invoke_jobs
+            .egress
+            .register(&mut invoke, Instant::now() + Duration::from_secs(5), || {
+                Ok(())
+            })
+            .unwrap();
+        let context = HostEgressContext {
+            connector_id: connector.to_owned(),
+            operation_id: operation.to_owned(),
+            zone_id: "z:work".to_owned(),
+            request_id: invoke.id.to_string(),
+            correlation_id: None,
+            capability_token_cbor_b64: capability_token_b64(&invoke.capability_token).unwrap(),
+            invocation_permit: invoke
+                .context
+                .as_ref()
+                .unwrap()
+                .request_tags
+                .get(fcp_manifest::HOST_EGRESS_PERMIT_TAG)
+                .cloned(),
+        };
+        let request = json!({"context": context, "url": format!("http://{address}/live"), "method": "GET", "credential_id": credential.to_string()});
+        let app = host_egress_routes().with_state(Arc::clone(&state));
+        let response = send_json_request(
+            app.clone(),
+            axum::http::Method::POST,
+            "/rpc/egress/http",
+            request.clone(),
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        server.await.unwrap();
+        assert!(
+            observed
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .contains("live-dispatch-credential")
+        );
+        drop(owner);
+        let replay = send_json_request(
+            app,
+            axum::http::Method::POST,
+            "/rpc/egress/http",
+            request,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(replay.status(), StatusCode::FORBIDDEN);
     }
 
     #[fcp_async_core::runtime::test]

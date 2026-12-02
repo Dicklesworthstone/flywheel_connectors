@@ -693,6 +693,27 @@ impl CancellationController {
             .is_some_and(|op| op.cancel_requested)
     }
 
+    /// Whether this exact runtime registration still owns active execution.
+    /// A reused operation ID never revives children of an earlier dispatch.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    #[must_use]
+    pub fn is_registration_active(&self, registration: &CancellationRegistration) -> bool {
+        self.operations
+            .lock()
+            .expect("operations lock")
+            .entries
+            .get(&registration.operation_id)
+            .is_some_and(|operation| {
+                Arc::ptr_eq(&operation.registration, &registration.identity)
+                    && !operation.completed
+                    && !operation.completion_pending
+                    && !operation.cancel_requested
+            })
+    }
+
     /// Request cancellation of an operation.
     ///
     /// Uses `now` for timestamp determinism. `asserted_principal` is
@@ -1614,6 +1635,43 @@ mod tests {
                 .is_err()
         );
         controller.complete_registration(&replacement);
+    }
+
+    #[test]
+    fn active_registration_identity_cannot_survive_cancel_completion_or_reuse() {
+        let controller = CancellationController::new();
+        let scope = || CancellationScope::new("connector", ConnectorArchetype::RequestResponse);
+        let original = controller
+            .track_operation("egress-parent", Some("owner"), scope())
+            .unwrap();
+        assert!(controller.is_registration_active(&original));
+        controller
+            .cancel(
+                &cancel_request("egress-parent", CancelReason::UserRequested),
+                Some("owner"),
+                fixed_now(),
+            )
+            .unwrap();
+        assert!(!controller.is_registration_active(&original));
+        controller.complete_registration(&original);
+        let replacement = controller
+            .track_operation("egress-parent", Some("owner"), scope())
+            .unwrap();
+        assert!(!controller.is_registration_active(&original));
+        assert!(controller.is_registration_active(&replacement));
+        controller.complete_registration(&replacement);
+        assert!(!controller.is_registration_active(&replacement));
+
+        let pending = controller
+            .track_operation(
+                "egress-unsettled",
+                Some("owner"),
+                scope().with_terminator(CancellationTerminator::new(|| {}, || false)),
+            )
+            .unwrap();
+        assert!(controller.is_registration_active(&pending));
+        controller.complete_registration_when_settled(&pending);
+        assert!(!controller.is_registration_active(&pending));
     }
 
     #[test]

@@ -400,13 +400,19 @@ pub struct OAuthConfig {
 // Invoke Messages
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Reserved request tag carrying host-issued, invocation-scoped egress authority.
+///
+/// Hosts replace caller-supplied values at dispatch and revoke the permit when
+/// the invocation ends. Connectors must treat its value as secret material.
+pub const HOST_EGRESS_PERMIT_TAG: &str = "fcp.host.egress.permit";
+
 /// Invoke context for locale, pagination, and distributed tracing.
 ///
 /// Per FCP Specification, this context travels with requests for:
 /// - Internationalization (locale)
 /// - Pagination control
 /// - Distributed tracing (`trace_id`, `request_tags`)
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct InvokeContext {
     /// Locale for internationalization (e.g., "en-US")
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -427,6 +433,31 @@ pub struct InvokeContext {
     /// Keys MUST be lowercase ASCII with dots/underscores.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub request_tags: HashMap<String, String>,
+}
+
+impl fmt::Debug for InvokeContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let request_tags: HashMap<_, _> = self
+            .request_tags
+            .iter()
+            .map(|(key, value)| {
+                (
+                    key.as_str(),
+                    if key == HOST_EGRESS_PERMIT_TAG {
+                        "[REDACTED]"
+                    } else {
+                        value.as_str()
+                    },
+                )
+            })
+            .collect();
+        f.debug_struct("InvokeContext")
+            .field("locale", &self.locale)
+            .field("pagination", &self.pagination)
+            .field("trace_id", &self.trace_id)
+            .field("request_tags", &request_tags)
+            .finish()
+    }
 }
 
 /// Holder proof for capability token binding (NORMATIVE).
@@ -3733,6 +3764,27 @@ mod tests {
         assert!(ctx.pagination.is_none());
         assert!(ctx.trace_id.is_none());
         assert!(ctx.request_tags.is_empty());
+    }
+
+    #[test]
+    fn invoke_context_debug_redacts_host_egress_permit_but_preserves_wire_authority() {
+        let mut context = InvokeContext::default();
+        context.request_tags.insert(
+            HOST_EGRESS_PERMIT_TAG.to_owned(),
+            "private-invocation-permit".to_owned(),
+        );
+        context
+            .request_tags
+            .insert("env".to_owned(), "prod".to_owned());
+        let diagnostic = format!("{context:?}");
+        assert!(!diagnostic.contains("private-invocation-permit"));
+        assert!(diagnostic.contains("[REDACTED]"));
+        assert!(diagnostic.contains("prod"));
+        let wire = serde_json::to_value(&context).unwrap();
+        assert_eq!(
+            wire["request_tags"][HOST_EGRESS_PERMIT_TAG],
+            "private-invocation-permit"
+        );
     }
 
     #[test]

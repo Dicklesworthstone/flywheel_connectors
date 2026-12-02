@@ -10,16 +10,43 @@ secret bytes. The connector may put that reference in the egress request metadat
 or an `X-FCP-Credential-ID` header, but it must not construct an
 `Authorization` header from raw token material.
 
+The public `/rpc/egress/http` and `/rpc/egress/tcp` routes require a live admitted
+parent invocation. A signed capability, credential reference, and matching
+request attribution alone do not authorize proxy access. At connector dispatch,
+the host supplies a fresh opaque permit in
+`InvokeRequest.context.request_tags["fcp.host.egress.permit"]`, replacing any
+caller-supplied value for that reserved tag. The connector forwards the exact
+value as `HostEgressContext.invocation_permit`, together with the original
+capability, connector, operation, zone, request ID, and correlation ID.
+
+The AWS and Hugging Face clients perform this propagation automatically in
+`for_invocation`. Their proxy modes reject missing or empty permits before
+network access. Other SDK users must bind each proxy request to the current
+connector-facing invocation; copying a capability into a standalone proxy
+request or issuing credentialed traffic from an unsigned lifecycle check is
+insufficient.
+
+Permits belong to one host dispatch and retain its original deadline and
+authority checks. Parent completion, failure, cancellation, or deadline expiry
+revokes the permit and stops further child proxy progress. A different parent
+identity, a replay after completion, or a replay after host restart is refused
+before credentials are acquired or provider traffic begins. A permit does not
+establish retry safety or undo provider work already sent; existing operation
+idempotency and uncertain-outcome rules still apply. Treat the permit as secret
+material and keep it out of diagnostics.
+
 The host or sandbox egress boundary owns materialization:
 
-1. The connector emits an egress request with `credential_id`.
-2. `EgressGuard::authorize_http` validates network constraints and the
+1. The connector emits an egress request with `credential_id`, its original
+   invocation attribution, and `invocation_permit`.
+2. The host checks the permit against the exact still-active parent dispatch.
+3. `EgressGuard::authorize_http` validates network constraints and the
    operation's credential allow list.
-3. `SecretFetchCredentialInjector` calls the production `SecretFetchHook` once
+4. `SecretFetchCredentialInjector` calls the production `SecretFetchHook` once
    for that request.
-4. The injector replaces any connector-supplied `Authorization` header with
+5. The injector replaces any connector-supplied `Authorization` header with
    `Authorization: Bearer <secret>`.
-5. The returned `ZeroizingSecret` is dropped before control returns to connector
+6. The returned `ZeroizingSecret` is dropped before control returns to connector
    code.
 
 ## Connector Checklist
@@ -55,10 +82,13 @@ The host or sandbox egress boundary owns materialization:
 ## Proof Expectations
 
 For each migrated connector, keep a smoke test that builds the connector-shaped
-egress request with only `credential_id`, runs it through `EgressGuard` plus
-`SecretFetchCredentialInjector`, and asserts:
+egress request using `credential_id` and an admitted parent's permit, runs it
+through the host boundary, `EgressGuard`, and `SecretFetchCredentialInjector`,
+and asserts:
 
-- no raw secret is present before authorization;
+- no raw provider secret is present before authorization;
+- missing, mismatched, expired, or completed-parent permits are refused before
+  credential acquisition or provider access;
 - the credential id is allowed for the operation;
 - the destination host is allowed for the credential;
 - exactly one hook fetch happens per request;

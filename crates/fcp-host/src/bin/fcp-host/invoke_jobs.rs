@@ -114,6 +114,7 @@ struct JobsState {
 pub(super) struct InvocationJobs {
     state: Mutex<JobsState>,
     capacity: usize,
+    pub(super) egress: super::egress_authority::Registry,
     /// Explicit opt-in response custody; ordinary history remains payload-free.
     pub(super) result_store: Option<Arc<fcp_host::InvocationResultStore>>,
 }
@@ -132,6 +133,7 @@ impl InvocationJobs {
                 draining: HashMap::new(),
             }),
             capacity,
+            egress: super::egress_authority::Registry::new(capacity),
             result_store: None,
         }
     }
@@ -699,7 +701,7 @@ impl Drop for DispatchRegistration {
 
 async fn dispatch(
     state: &std::sync::Arc<super::AppState>,
-    request: fcp_kernel::InvokeRequest,
+    mut request: fcp_kernel::InvokeRequest,
     deadline: Instant,
     relay: Option<fcp_host::RelayCancellationBinding>,
     registry_generation: u64,
@@ -748,6 +750,7 @@ async fn dispatch(
     if let Some(capture) = native_capture.as_ref() {
         capture.bind_registration(&state.cancellation, registration.clone());
     }
+    let egress_registration = registration.clone();
     let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let registration = DispatchRegistration {
         controller: std::sync::Arc::clone(&state.cancellation),
@@ -794,6 +797,38 @@ async fn dispatch(
                 capture.bind_deployment_guard(deployment_guard.clone());
                 capture.bind_authority_guard(authority_guard.clone());
             }
+            let inventory = state.registry.inventory_fence(registry_generation);
+            let cancellation = Arc::clone(&state.cancellation);
+            let egress_authority = authority_guard.clone();
+            let egress_deployment = deployment_guard.clone();
+            // `request` is the connector-facing clone. Neither the original
+            // durable admission nor any job/receipt record receives this secret.
+            let egress = state
+                .invoke_jobs
+                .egress
+                .register(&mut request, deadline, move || {
+                    if !cancellation.is_registration_active(&egress_registration) {
+                        return Err(HostError::PreflightFailed(
+                            "host-egress parent dispatch is no longer active".to_owned(),
+                        ));
+                    }
+                    inventory.require_current()?;
+                    let authority = egress_authority.refresh()?;
+                    let deployment = egress_deployment.refresh()?;
+                    authority.require_current()?;
+                    deployment.require_current()?;
+                    // Refresh may synchronously read signed source material. The
+                    // selected runtime and inventory must still own this dispatch
+                    // after that wait, immediately before the child can poll IO.
+                    inventory.require_current()?;
+                    if cancellation.is_registration_active(&egress_registration) {
+                        Ok(())
+                    } else {
+                        Err(HostError::PreflightFailed(
+                            "host-egress parent dispatch is no longer active".to_owned(),
+                        ))
+                    }
+                })?;
             dispatch_started.store(true, std::sync::atomic::Ordering::SeqCst);
             let response = match runtime {
                 super::ConnectorRuntime::Native(native) => match native_capture {
@@ -819,7 +854,11 @@ async fn dispatch(
                     }
                 }
                 runtime => runtime.invoke(request).await,
-            }?;
+            };
+            // Revoke before validating or publishing even an echoed connector
+            // response, and before any durable completion/audit processing.
+            drop(egress);
+            let response = response?;
             validate_response(contracts.as_deref(), &operation_id, &request_id, &response)?;
             Ok(response)
         },
@@ -1236,6 +1275,7 @@ mod tests {
         block_response: Arc<AtomicBool>,
         response_entered: oneshot::Receiver<()>,
         release_response: oneshot::Sender<()>,
+        observed_request: Arc<Mutex<Option<fcp_kernel::InvokeRequest>>>,
     }
 
     fn dispatch_fixture() -> DispatchFixture {
@@ -1267,6 +1307,8 @@ mod tests {
         let response_gate = Arc::clone(&block_response);
         let invoke_count = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&invoke_count);
+        let observed_request = Arc::new(Mutex::new(None));
+        let capture_request = Arc::clone(&observed_request);
         let runner_task = task::spawn(async move {
             let mut entered_tx = Some(entered_tx);
             let mut release_rx = Some(release_rx);
@@ -1304,6 +1346,7 @@ mod tests {
                         count.fetch_add(1, Ordering::SeqCst);
                         let request: fcp_kernel::InvokeRequest =
                             serde_json::from_value(call.params).unwrap();
+                        *capture_request.lock().unwrap() = Some(request.clone());
                         // This gate is after native effect selection, unlike the
                         // queue gate above. Inventory changes cannot relabel an
                         // already selected effect as an undispatched refusal.
@@ -1381,7 +1424,63 @@ mod tests {
             block_response,
             response_entered,
             release_response,
+            observed_request,
         }
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn dispatch_egress_permit_is_private_live_and_revoked_before_reply() {
+        use base64::Engine;
+        use fcp_manifest::{HOST_EGRESS_PERMIT_TAG, HostEgressContext};
+
+        let fixture = dispatch_fixture();
+        fixture.block_response.store(true, Ordering::SeqCst);
+        let original = serde_json::to_value(&fixture.request).unwrap();
+        let generation = fixture.state.registry.version.load(Ordering::SeqCst);
+        let mut pending = Box::pin(dispatch(
+            &fixture.state,
+            fixture.request.clone(),
+            Instant::now() + Duration::from_secs(5),
+            None,
+            generation,
+        ));
+        match fcp_async_core::time::timeout(
+            Duration::from_secs(1),
+            futures_util::future::select(pending.as_mut(), Box::pin(fixture.response_entered)),
+        )
+        .await
+        .unwrap()
+        {
+            futures_util::future::Either::Left(_) => {
+                panic!("dispatch must wait for its connector response")
+            }
+            futures_util::future::Either::Right((entered, _pending)) => entered.unwrap(),
+        }
+        let selected = fixture.observed_request.lock().unwrap().clone().unwrap();
+        let context = HostEgressContext {
+            connector_id: selected.connector_id.to_string(),
+            operation_id: selected.operation.to_string(),
+            zone_id: selected.zone_id.to_string(),
+            request_id: selected.id.to_string(),
+            correlation_id: selected.correlation_id.as_ref().map(ToString::to_string),
+            capability_token_cbor_b64: base64::engine::general_purpose::STANDARD
+                .encode(selected.capability_token.raw().to_cbor().unwrap()),
+            invocation_permit: selected
+                .context
+                .as_ref()
+                .unwrap()
+                .request_tags
+                .get(HOST_EGRESS_PERMIT_TAG)
+                .cloned(),
+        };
+        assert!(fixture.state.invoke_jobs.egress.admit(&context).is_ok());
+        assert_eq!(serde_json::to_value(&fixture.request).unwrap(), original);
+        assert!(!format!("{selected:?}").contains(context.invocation_permit.as_ref().unwrap()));
+        fixture.release_response.send(()).unwrap();
+        let (result, dispatched) = pending.await;
+        assert!(result.is_ok());
+        assert!(dispatched);
+        assert!(fixture.state.invoke_jobs.egress.admit(&context).is_err());
     }
 
     async fn set_dispatch_fixture_output_contract(
