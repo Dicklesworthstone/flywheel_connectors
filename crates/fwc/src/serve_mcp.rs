@@ -10,7 +10,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 use fcp_async_core::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+use fcp_core::{ConnectorHealth, RateLimitDeclarations};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -221,6 +223,9 @@ pub struct McpToolDefinition {
     /// descriptor, including authority fields absent from the MCP projection.
     #[serde(skip)]
     pub(crate) live_contract_digest: Option<[u8; 32]>,
+    /// Host deployment version bound into the live contract and its observations.
+    #[serde(skip)]
+    pub(crate) live_connector_version: Option<semver::Version>,
     /// Operation within the connector.
     pub operation_id: String,
     /// Optional MCP annotations preserved from the export surface.
@@ -250,6 +255,7 @@ impl McpToolDefinition {
             connector_id: connector_id.into(),
             runtime_connector_id: None,
             live_contract_digest: None,
+            live_connector_version: None,
             operation_id: operation_id.into(),
             annotations: None,
             provenance: None,
@@ -282,6 +288,11 @@ impl McpToolDefinition {
 
     pub(crate) fn with_live_contract_digest(mut self, digest: [u8; 32]) -> Self {
         self.live_contract_digest = Some(digest);
+        self
+    }
+
+    pub(crate) fn with_live_connector_version(mut self, version: semver::Version) -> Self {
+        self.live_connector_version = Some(version);
         self
     }
 
@@ -507,6 +518,44 @@ impl DiscoveredOperationEntry {
 
 // ── MCP Server State ────────────────────────────────────────────────────
 
+/// Host observations collected with the exact connector's tool inventory.
+#[derive(Clone, Debug, Serialize)]
+pub struct McpConnectorTelemetry {
+    /// Canonical identity used by the host, never a presentation alias.
+    pub runtime_connector_id: String,
+    /// Deployment version checked against the same discovery generation.
+    pub version: semver::Version,
+    /// Last health value reported by the host.
+    pub health: ConnectorHealth,
+    /// Evidence that the health value came from an actual observation.
+    pub last_health_check: Option<DateTime<Utc>>,
+    /// Configured limits; these do not measure current quota consumption.
+    pub rate_limits: Option<RateLimitDeclarations>,
+    /// Validated read origin and executor route returned by the selected host.
+    pub read_provenance: Value,
+    /// Bind observations to the deployment/operation contracts loaded with them.
+    #[serde(skip)]
+    pub(crate) tool_contracts: BTreeMap<String, [u8; 32]>,
+}
+
+impl McpConnectorTelemetry {
+    fn matches_tool(&self, tool: &McpToolDefinition) -> bool {
+        tool.runtime_connector_id.as_deref() == Some(self.runtime_connector_id.as_str())
+            && tool.live_connector_version.as_ref() == Some(&self.version)
+            && tool.live_contract_digest.is_some()
+            && self.tool_contracts.get(&tool.operation_id) == tool.live_contract_digest.as_ref()
+    }
+}
+
+/// One atomic live inventory, including observations read with its contracts.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct McpLiveSnapshot {
+    /// Complete tool inventory for the selected connector identities.
+    pub tools: Vec<McpToolDefinition>,
+    /// Observations indexed by exact runtime identity.
+    pub connector_telemetry: BTreeMap<String, McpConnectorTelemetry>,
+}
+
 /// Holds the complete state for the MCP server: tools, resources, prompts,
 /// configuration, and server identity.
 #[derive(Clone, Debug, Default)]
@@ -521,6 +570,8 @@ pub struct McpServerState {
     pub config: McpServerConfig,
     /// Server identity info.
     pub server_info: McpServerInfo,
+    /// Host observations published atomically with the current tools.
+    pub connector_telemetry: BTreeMap<String, McpConnectorTelemetry>,
 }
 
 impl McpServerState {
@@ -634,6 +685,17 @@ where
         builder = builder.with_prompt(McpPromptEntry::from_registry(prompt));
     }
     builder.build()
+}
+
+/// Build live state only after tools and observations pass their joint bounds.
+pub fn state_from_live_snapshot(
+    snapshot: McpLiveSnapshot,
+    config: McpServerConfig,
+) -> Result<McpServerState> {
+    validate_live_snapshot(&snapshot.tools, &snapshot.connector_telemetry)?;
+    let mut state = state_from_tools(snapshot.tools, config);
+    state.connector_telemetry = snapshot.connector_telemetry;
+    Ok(state)
 }
 
 fn registry_from_tools(tools: &[McpToolDefinition]) -> McpResourceRegistry {
@@ -932,6 +994,7 @@ impl McpServerBuilder {
             prompts: self.prompts,
             config: self.config.unwrap_or_default(),
             server_info: self.server_info.unwrap_or_default(),
+            connector_telemetry: BTreeMap::new(),
         }
     }
 }
@@ -1080,7 +1143,7 @@ struct LiveMcpInventory {
 
 impl LiveMcpInventory {
     fn new(initial: &McpServerState) -> Result<Self> {
-        validate_live_tools(&initial.tools)?;
+        validate_live_snapshot(&initial.tools, &initial.connector_telemetry)?;
         let initial = Arc::new(initial.clone());
         Ok(Self {
             state: Mutex::new(LiveInventoryState {
@@ -1112,7 +1175,7 @@ impl LiveMcpInventory {
         context: Option<&McpCallContext>,
     ) -> Result<Arc<McpServerState>, JsonRpcError>
     where
-        F: Fn(Instant) -> Result<Vec<McpToolDefinition>>,
+        F: Fn(Instant) -> Result<McpLiveSnapshot>,
     {
         let deadline = Instant::now() + LIVE_INVENTORY_TIMEOUT;
         let mut state = self
@@ -1150,9 +1213,8 @@ impl LiveMcpInventory {
         // A loader panic must also release waiting readers and calls. Loading
         // performs metadata reads only; no connector effect has been admitted.
         let refreshed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let tools = loader(deadline)?;
-            validate_live_tools(&tools)?;
-            let mut snapshot = state_from_tools(tools, self.config.clone());
+            let loaded = loader(deadline)?;
+            let mut snapshot = state_from_live_snapshot(loaded, self.config.clone())?;
             snapshot.server_info = self.server_info.clone();
             anyhow::ensure!(Instant::now() < deadline, "live inventory refresh expired");
             Ok::<_, anyhow::Error>(Arc::new(snapshot))
@@ -1209,6 +1271,36 @@ fn validate_live_tools(tools: &[McpToolDefinition]) -> Result<()> {
     Ok(())
 }
 
+fn validate_live_snapshot(
+    tools: &[McpToolDefinition],
+    telemetry: &BTreeMap<String, McpConnectorTelemetry>,
+) -> Result<()> {
+    validate_live_tools(tools)?;
+    for (identity, observation) in telemetry {
+        let connector_tools = tools
+            .iter()
+            .filter(|tool| tool.execution_connector_id() == identity)
+            .collect::<Vec<_>>();
+        anyhow::ensure!(
+            identity == &observation.runtime_connector_id
+                && !connector_tools.is_empty()
+                && connector_tools.len() == observation.tool_contracts.len()
+                && connector_tools
+                    .iter()
+                    .all(|tool| observation.matches_tool(tool)),
+            "live MCP observations do not match their connector contracts"
+        );
+        if let Some(declarations) = &observation.rate_limits {
+            declarations.validate()?;
+        }
+    }
+    anyhow::ensure!(
+        serde_json::to_vec(&(tools, telemetry))?.len() <= MAX_LIVE_INVENTORY_BYTES,
+        "live MCP inventory and observations exceed their byte limit"
+    );
+    Ok(())
+}
+
 fn live_inventory_unavailable() -> JsonRpcError {
     JsonRpcError::internal(
         "Live tool inventory could not be refreshed. Retry tools/list after the host recovers; no connector invocation was sent.",
@@ -1220,6 +1312,7 @@ fn live_inventory_unavailable() -> JsonRpcError {
 
 fn same_live_tool_contract(listed: &McpToolDefinition, current: &McpToolDefinition) -> bool {
     listed.execution_connector_id() == current.execution_connector_id()
+        && listed.live_connector_version == current.live_connector_version
         && listed.live_contract_digest == current.live_contract_digest
         && listed.connector_id == current.connector_id
         && listed.operation_id == current.operation_id
@@ -1247,7 +1340,7 @@ pub fn run_live_stdio_transport_blocking<R, W, Refresh, F>(
 where
     R: std::io::BufRead,
     W: std::io::Write + Send,
-    Refresh: Fn(Instant) -> Result<Vec<McpToolDefinition>> + Sync,
+    Refresh: Fn(Instant) -> Result<McpLiveSnapshot> + Sync,
     F: Fn(&McpToolDefinition, Value, Value, McpCallContext) -> JsonRpcResponse + Sync,
 {
     let inventory = LiveMcpInventory::new(initial)?;
@@ -1832,11 +1925,13 @@ fn resolve_resource_content(
             }
             match resource_type.as_str() {
                 "health" => Some(connector_health_content(
+                    state,
                     uri,
                     &connector_id,
                     &connector_tools,
                 )),
                 "rate-limits" => Some(connector_rate_limits_content(
+                    state,
                     uri,
                     &connector_id,
                     &connector_tools,
@@ -1920,12 +2015,61 @@ fn prompt_arguments_as_strings(
         .collect()
 }
 
+fn connector_telemetry_for_tools<'a>(
+    state: &'a McpServerState,
+    tools: &[&McpToolDefinition],
+) -> Option<&'a McpConnectorTelemetry> {
+    let identity = tools.first()?.runtime_connector_id.as_ref()?;
+    let observation = state.connector_telemetry.get(identity)?;
+    // A resource selector can group tools, but cannot borrow an observation
+    // from another runtime or from an older deployment/operation contract.
+    tools
+        .iter()
+        .all(|tool| observation.matches_tool(tool))
+        .then_some(observation)
+}
+
 fn connector_health_content(
+    state: &McpServerState,
     uri: &str,
     connector_id: &str,
     tools: &[&McpToolDefinition],
 ) -> mcp_resources::ResourceContent {
     let inventory = inventory_truth_summary(tools);
+    if let Some(observation) = connector_telemetry_for_tools(state, tools) {
+        let observed = observation.last_health_check.is_some();
+        let status = if observed {
+            match &observation.health {
+                ConnectorHealth::Healthy => "healthy",
+                ConnectorHealth::Degraded { .. } => "degraded",
+                ConnectorHealth::Unavailable { .. } => "unavailable",
+            }
+        } else {
+            "unknown"
+        };
+        return mcp_resources::ResourceContent::new(
+            uri,
+            json!({
+                "connector_id": connector_id,
+                "runtime_connector_id": observation.runtime_connector_id,
+                "version": observation.version,
+                "status": status,
+                "authoritative": observed,
+                "source": "host-introspection",
+                "read_provenance": observation.read_provenance,
+                "last_health_check": observation.last_health_check,
+                "health": observed.then_some(&observation.health),
+                "operation_count": tools.len(),
+                "surface_state": inventory["surface_state"].clone(),
+                "inventory": inventory,
+                "message": if observed {
+                    "Last health observation reported by the selected host; consult last_health_check for its age."
+                } else {
+                    "The host supplied no timestamped health observation for this connector."
+                },
+            }),
+        );
+    }
     mcp_resources::ResourceContent::new(
         uri.to_owned(),
         json!({
@@ -1936,17 +2080,70 @@ fn connector_health_content(
             "operation_count": tools.len(),
             "surface_state": inventory["surface_state"].clone(),
             "inventory": inventory,
-            "message": "Live connector health telemetry is not yet attached to serve_mcp state. This resource only exposes tool inventory provenance.",
+            "message": "No matching host health observation is attached to this tool inventory.",
         }),
     )
 }
 
 fn connector_rate_limits_content(
+    state: &McpServerState,
     uri: &str,
     connector_id: &str,
     tools: &[&McpToolDefinition],
 ) -> mcp_resources::ResourceContent {
     let inventory = inventory_truth_summary(tools);
+    if let Some(observation) = connector_telemetry_for_tools(state, tools) {
+        let declarations = observation.rate_limits.as_ref().map(|declarations| {
+            let visible_operations = tools
+                .iter()
+                .map(|tool| tool.operation_id.as_str())
+                .collect::<BTreeSet<_>>();
+            let tool_pool_map = declarations
+                .tool_pool_map
+                .iter()
+                .filter(|(operation, _)| visible_operations.contains(operation.as_str()))
+                .collect::<BTreeMap<_, _>>();
+            let visible_pools = tool_pool_map
+                .values()
+                .flat_map(|pools| pools.iter().map(String::as_str))
+                .collect::<BTreeSet<_>>();
+            let assigned_pools = declarations
+                .tool_pool_map
+                .values()
+                .flat_map(|pools| pools.iter().map(String::as_str))
+                .collect::<BTreeSet<_>>();
+            // Retain connector-wide declarations with no operation mapping,
+            // but do not disclose pools assigned only to hidden operations.
+            let limits = declarations
+                .limits
+                .iter()
+                .filter(|pool| {
+                    visible_pools.contains(pool.id.as_str())
+                        || !assigned_pools.contains(pool.id.as_str())
+                })
+                .collect::<Vec<_>>();
+            json!({"limits": limits, "tool_pool_map": tool_pool_map})
+        });
+        return mcp_resources::ResourceContent::new(
+            uri,
+            json!({
+                "connector_id": connector_id,
+                "runtime_connector_id": observation.runtime_connector_id,
+                "version": observation.version,
+                "status": "unknown",
+                "authoritative": false,
+                "source": "host-introspection",
+                "read_provenance": observation.read_provenance,
+                "usage_status": "unknown",
+                "declarations_status": if declarations.is_some() { "known" } else { "unknown" },
+                "declarations_authoritative": declarations.is_some(),
+                "declarations": declarations,
+                "surface_state": inventory["surface_state"].clone(),
+                "inventory": inventory,
+                "message": "Configured limits cover visible operations and unassigned connector pools. Current usage, remaining quota and reset time are not reported by host introspection.",
+            }),
+        );
+    }
     mcp_resources::ResourceContent::new(
         uri.to_owned(),
         json!({
@@ -1956,7 +2153,9 @@ fn connector_rate_limits_content(
             "source": "serve-mcp-tool-inventory",
             "surface_state": inventory["surface_state"].clone(),
             "inventory": inventory,
-            "message": "Live rate-limit telemetry is not yet attached to serve_mcp state.",
+            "usage_status": "unknown",
+            "declarations_status": "unknown",
+            "message": "No matching host rate-limit declarations or quota observations are attached to this tool inventory.",
         }),
     )
 }
@@ -2340,6 +2539,35 @@ mod tests {
             ))
     }
 
+    fn observed_snapshot() -> McpLiveSnapshot {
+        let tool = sample_live_tool()
+            .with_runtime_connector_id("fcp.github:utility:1.0.0")
+            .with_live_connector_version(semver::Version::new(1, 0, 0));
+        let identity = tool.execution_connector_id().to_owned();
+        let observation = McpConnectorTelemetry {
+            runtime_connector_id: identity.clone(),
+            version: semver::Version::new(1, 0, 0),
+            health: ConnectorHealth::degraded("provider latency"),
+            last_health_check: Some("2026-12-02T12:00:00Z".parse().unwrap()),
+            rate_limits: None,
+            read_provenance: json!({"truth_source": "host-backed", "attested": true}),
+            tool_contracts: BTreeMap::from([(tool.operation_id.clone(), [1; 32])]),
+        };
+        McpLiveSnapshot {
+            tools: vec![tool],
+            connector_telemetry: BTreeMap::from([(identity, observation)]),
+        }
+    }
+
+    fn resource_payload(response: &JsonRpcResponse) -> Value {
+        serde_json::from_str(
+            response.result().expect("resource response")["contents"][0]["text"]
+                .as_str()
+                .expect("resource text"),
+        )
+        .unwrap()
+    }
+
     fn risk_annotated_tool(name: &str, risk_level: &str) -> McpToolDefinition {
         McpToolDefinition::new(
             name,
@@ -2442,7 +2670,7 @@ mod tests {
     impl LiveTestClient {
         fn start<Refresh, F>(initial: McpServerState, refresh: Refresh, handler: F) -> Self
         where
-            Refresh: Fn(Instant) -> Result<Vec<McpToolDefinition>> + Send + Sync + 'static,
+            Refresh: Fn(Instant) -> Result<McpLiveSnapshot> + Send + Sync + 'static,
             F: Fn(&McpToolDefinition, Value, Value, McpCallContext) -> JsonRpcResponse
                 + Send
                 + Sync
@@ -2514,7 +2742,10 @@ mod tests {
         )
         .with_runtime_connector_id("fcp.slack:utility:1.0.0")
         .with_live_contract_digest([2; 32]);
-        let next = Arc::new(Mutex::new(vec![github.clone()]));
+        let next = Arc::new(Mutex::new(McpLiveSnapshot {
+            tools: vec![github.clone()],
+            ..McpLiveSnapshot::default()
+        }));
         let loader = Arc::clone(&next);
         let mut client = LiveTestClient::start(
             state_from_tools([], McpServerConfig::default()),
@@ -2535,7 +2766,7 @@ mod tests {
             1
         );
 
-        *next.lock().unwrap() = vec![github, slack.clone()];
+        next.lock().unwrap().tools = vec![github, slack.clone()];
         let resources = client.request("resources/list", json!({}));
         assert!(
             resources.result().unwrap()["resources"]
@@ -2558,7 +2789,7 @@ mod tests {
             "fcp.slack:utility:1.0.0"
         );
 
-        *next.lock().unwrap() = vec![slack];
+        next.lock().unwrap().tools = vec![slack];
         let removed = client.request("tools/list", json!({}));
         assert_eq!(
             removed.result().unwrap()["tools"].as_array().unwrap().len(),
@@ -2572,10 +2803,53 @@ mod tests {
     }
 
     #[test]
+    fn live_stdio_refreshes_observations_atomically_and_never_serves_failed_snapshots() {
+        let snapshot = observed_snapshot();
+        let identity = snapshot.tools[0].execution_connector_id().to_owned();
+        let next = Arc::new(Mutex::new(Some(snapshot.clone())));
+        let loader = Arc::clone(&next);
+        let mut client = LiveTestClient::start(
+            state_from_live_snapshot(snapshot.clone(), McpServerConfig::default()).unwrap(),
+            move |_| loader.lock().unwrap().clone().context("host unavailable"),
+            |_, _, _, _| panic!("resource reads must not invoke a connector"),
+        );
+        let params = json!({"uri": "resource://connector/github/health"});
+        let first = resource_payload(&client.request("resources/read", params.clone()));
+        assert_eq!(first["status"], "degraded");
+
+        let mut updated = snapshot;
+        let observation = updated.connector_telemetry.get_mut(&identity).unwrap();
+        observation.health = ConnectorHealth::Healthy;
+        observation.last_health_check = Some("2026-12-02T12:05:00Z".parse().unwrap());
+        *next.lock().unwrap() = Some(updated.clone());
+        let healthy = resource_payload(&client.request("resources/read", params.clone()));
+        assert_eq!(healthy["status"], "healthy");
+        assert_eq!(healthy["last_health_check"], "2026-12-02T12:05:00Z");
+
+        // A deployment contract change cannot retain the prior observation.
+        updated.tools[0].live_contract_digest = Some([2; 32]);
+        for unavailable in [Some(updated), None] {
+            *next.lock().unwrap() = unavailable;
+            let response = client.request("resources/read", params.clone());
+            assert!(response.result.is_none());
+            assert_eq!(
+                response.error.unwrap().data.unwrap()["kind"],
+                "live_inventory_unavailable"
+            );
+        }
+        *next.lock().unwrap() = Some(McpLiveSnapshot::default());
+        let removed = client.request("resources/read", params);
+        assert_eq!(removed.error.unwrap().code, INVALID_PARAMS);
+    }
+
+    #[test]
     fn live_stdio_revalidates_listed_contracts_and_recovers_from_failed_refreshes() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let original = sample_live_tool().with_runtime_connector_id("fcp.github:utility:1.0.0");
-        let next = Arc::new(Mutex::new(Some(vec![original.clone()])));
+        let next = Arc::new(Mutex::new(Some(McpLiveSnapshot {
+            tools: vec![original.clone()],
+            ..McpLiveSnapshot::default()
+        })));
         let loader = Arc::clone(&next);
         let invoked = Arc::new(AtomicUsize::new(0));
         let effects = Arc::clone(&invoked);
@@ -2615,9 +2889,15 @@ mod tests {
                 .clone()
                 .with_supported_zones(vec!["z:private".to_owned()]),
         ] {
-            *next.lock().unwrap() = Some(vec![original.clone()]);
+            *next.lock().unwrap() = Some(McpLiveSnapshot {
+                tools: vec![original.clone()],
+                ..McpLiveSnapshot::default()
+            });
             assert!(!client.request("tools/list", json!({})).is_error());
-            *next.lock().unwrap() = Some(vec![changed]);
+            *next.lock().unwrap() = Some(McpLiveSnapshot {
+                tools: vec![changed],
+                ..McpLiveSnapshot::default()
+            });
             let refused = client.request(
                 "tools/call",
                 json!({"name": original.name, "arguments": {}}),
@@ -2625,7 +2905,13 @@ mod tests {
             assert!(refused.is_error());
             assert_eq!(invoked.load(Ordering::SeqCst), 0);
         }
-        for unavailable in [None, Some(vec![original.clone(), original.clone()])] {
+        for unavailable in [
+            None,
+            Some(McpLiveSnapshot {
+                tools: vec![original.clone(), original.clone()],
+                ..McpLiveSnapshot::default()
+            }),
+        ] {
             *next.lock().unwrap() = unavailable;
             assert!(client.request("tools/list", json!({})).is_error());
             let refused = client.request(
@@ -2639,7 +2925,10 @@ mod tests {
             assert_eq!(invoked.load(Ordering::SeqCst), 0);
         }
         let replacement = original.with_runtime_connector_id("fcp.github:utility:2.0.0");
-        *next.lock().unwrap() = Some(vec![replacement]);
+        *next.lock().unwrap() = Some(McpLiveSnapshot {
+            tools: vec![replacement],
+            ..McpLiveSnapshot::default()
+        });
         assert!(!client.request("tools/list", json!({})).is_error());
         let resumed = client.request(
             "tools/call",
@@ -2670,7 +2959,10 @@ mod tests {
                     .unwrap()
                     .recv_timeout(Duration::from_secs(5))
                     .unwrap();
-                Ok(vec![tool.clone()])
+                Ok(McpLiveSnapshot {
+                    tools: vec![tool.clone()],
+                    ..McpLiveSnapshot::default()
+                })
             },
             move |_, id, _, _| {
                 effects.fetch_add(1, Ordering::SeqCst);
@@ -3969,6 +4261,134 @@ mod tests {
         assert_eq!(payload["status"], "unknown");
         assert_eq!(payload["inventory"]["source"], "live_host_inventory");
         assert_eq!(payload["inventory"]["surface_state"], "live_serving");
+    }
+
+    #[test]
+    fn health_resources_require_timestamped_observations_and_respect_zone_visibility() {
+        let mut snapshot = observed_snapshot();
+        let identity = snapshot.tools[0].execution_connector_id().to_owned();
+        let request = make_request(
+            "resources/read",
+            Some(json!({"uri": "resource://connector/github/health"})),
+        );
+        let mut state =
+            state_from_live_snapshot(snapshot.clone(), McpServerConfig::default()).unwrap();
+        let health = resource_payload(&handle_request(&state, &request));
+        assert_eq!(health["status"], "degraded");
+        assert_eq!(health["health"]["reason"], "provider latency");
+        assert_eq!(health["authoritative"], true);
+        assert_eq!(health["runtime_connector_id"], identity);
+        assert_eq!(health["version"], "1.0.0");
+        assert_eq!(health["last_health_check"], "2026-12-02T12:00:00Z");
+        assert_eq!(health["read_provenance"]["truth_source"], "host-backed");
+
+        state.config.zone_filter = Some("z:private".to_owned());
+        assert!(handle_request(&state, &request).is_error());
+
+        let observation = snapshot.connector_telemetry.get_mut(&identity).unwrap();
+        observation.health = ConnectorHealth::Healthy;
+        observation.last_health_check = None;
+        let state = state_from_live_snapshot(snapshot, McpServerConfig::default()).unwrap();
+        let unknown = resource_payload(&handle_request(&state, &request));
+        assert_eq!(unknown["status"], "unknown");
+        assert_eq!(unknown["authoritative"], false);
+        assert!(unknown["health"].is_null());
+        assert!(unknown["last_health_check"].is_null());
+    }
+
+    #[test]
+    fn live_snapshot_rejects_observations_from_other_identities_or_contracts() {
+        for mismatch in ["identity", "version", "contract", "orphan"] {
+            let mut snapshot = observed_snapshot();
+            let identity = snapshot.tools[0].execution_connector_id().to_owned();
+            match mismatch {
+                "identity" => {
+                    snapshot
+                        .connector_telemetry
+                        .get_mut(&identity)
+                        .unwrap()
+                        .runtime_connector_id = "fcp.github:utility:2.0.0".to_owned();
+                }
+                "version" => {
+                    snapshot
+                        .connector_telemetry
+                        .get_mut(&identity)
+                        .unwrap()
+                        .version = semver::Version::new(2, 0, 0);
+                }
+                "contract" => snapshot.tools[0].live_contract_digest = Some([9; 32]),
+                "orphan" => snapshot.tools.clear(),
+                _ => unreachable!(),
+            }
+            assert!(state_from_live_snapshot(snapshot, McpServerConfig::default()).is_err());
+        }
+    }
+
+    #[test]
+    fn rate_resources_distinguish_declarations_from_usage_and_hide_unexposed_operations() {
+        let mut snapshot = observed_snapshot();
+        let identity = snapshot.tools[0].execution_connector_id().to_owned();
+        let request = make_request(
+            "resources/read",
+            Some(json!({"uri": "resource://connector/github/rate-limits"})),
+        );
+        let absent =
+            state_from_live_snapshot(snapshot.clone(), McpServerConfig::default()).unwrap();
+        let unknown = resource_payload(&handle_request(&absent, &request));
+        assert_eq!(unknown["declarations_status"], "unknown");
+        assert!(unknown["declarations"].is_null());
+
+        snapshot
+            .connector_telemetry
+            .get_mut(&identity)
+            .unwrap()
+            .rate_limits = Some(RateLimitDeclarations::default());
+        let empty = state_from_live_snapshot(snapshot.clone(), McpServerConfig::default()).unwrap();
+        let declared_empty = resource_payload(&handle_request(&empty, &request));
+        assert_eq!(declared_empty["declarations_status"], "known");
+        assert_eq!(declared_empty["declarations"]["limits"], json!([]));
+        assert_eq!(declared_empty["usage_status"], "unknown");
+        assert_eq!(declared_empty["authoritative"], false);
+
+        let hidden = risk_annotated_tool("github.delete_repo", "high")
+            .with_runtime_connector_id(identity.clone())
+            .with_live_connector_version(semver::Version::new(1, 0, 0))
+            .with_live_contract_digest([2; 32]);
+        let observation = snapshot.connector_telemetry.get_mut(&identity).unwrap();
+        observation
+            .tool_contracts
+            .insert(hidden.operation_id.clone(), [2; 32]);
+        let pool = |id: &str, scope: &str| {
+            json!({
+                "id": id, "description": id,
+                "config": {"requests": 100, "window": {"secs": 60, "nanos": 0},
+                    "burst": null, "unit": "requests"},
+                "enforcement": "hard", "scope": scope,
+            })
+        };
+        observation.rate_limits = Some(serde_json::from_value(json!({
+            "limits": [pool("read", "credential"), pool("write", "instance"), pool("shared", "global")],
+            "tool_pool_map": {"list_issues": ["read"], "delete_repo": ["write"]},
+        })).unwrap());
+        snapshot.tools.push(hidden);
+        let state = state_from_live_snapshot(snapshot, McpServerConfig::new().with_risk_max("low"))
+            .unwrap();
+        let payload = resource_payload(&handle_request(&state, &request));
+        assert_eq!(payload["declarations_authoritative"], true);
+        assert_eq!(payload["usage_status"], "unknown");
+        let limits = payload["declarations"]["limits"].as_array().unwrap();
+        assert_eq!(limits.len(), 2);
+        assert_eq!(limits[0]["id"], "read");
+        assert_eq!(limits[0]["scope"], "credential");
+        assert_eq!(limits[1]["scope"], "global");
+        assert!(
+            payload["declarations"]["tool_pool_map"]
+                .get("delete_repo")
+                .is_none()
+        );
+        for field in ["pools", "used", "remaining", "reset_at"] {
+            assert!(payload.get(field).is_none());
+        }
     }
 
     #[test]

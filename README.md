@@ -2054,8 +2054,21 @@ partial responses, duplicate tool names, and inventory changes during collection
 produce an error without sending a connector invocation; they never authorize
 execution from a stale snapshot.
 
+Connector resources use the same complete refresh as the tool catalog. Read
+`resource://connector/github/health` for the selected host's last timestamped
+health observation, canonical connector identity, deployment version, and read
+provenance. A host summary without a health-check timestamp remains `unknown`.
+The timestamp is preserved so clients can assess the observation's age.
+`resource://connector/github/rate-limits` exposes validated pool declarations and
+operation mappings for visible tools, preserving each pool's scope. An absent
+declaration is unknown; an explicitly empty declaration is known to be empty.
+Current consumption, remaining quota, and reset time remain unknown because host
+introspection does not measure them. Resources follow the same connector, zone,
+and risk filters as tools, and failed refreshes return errors instead of an old
+observation. These reads add no separate telemetry requests or background polls.
+
 Each complete inventory refresh has a shared 10-second deadline, with bounded
-response bodies and a 16-MiB tool inventory limit. Concurrent refreshes share the
+response bodies and a 16-MiB combined tool and observation limit. Concurrent refreshes share the
 same in-flight collection. Tool-call refreshes run on the existing workers, so
 `ping` and cancellation remain responsive while those workers read metadata.
 A catalog request handled by the input reader can delay subsequent requests by

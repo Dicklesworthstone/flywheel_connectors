@@ -4321,7 +4321,7 @@ fn refresh_serve_mcp_inventory(
     zone: Option<&ZoneId>,
     authority: Option<&serve_mcp_host::McpAuthorityRegistry>,
     deadline: std::time::Instant,
-) -> Result<Vec<serve_mcp::McpToolDefinition>> {
+) -> Result<serve_mcp::McpLiveSnapshot> {
     let now = std::time::Instant::now();
     let remaining_ms = u64::try_from(deadline.saturating_duration_since(now).as_millis())?;
     anyhow::ensure!(remaining_ms > 0, "MCP inventory refresh deadline expired");
@@ -4332,7 +4332,7 @@ fn refresh_serve_mcp_inventory(
         .with_response_limit(MCP_INVENTORY_RESPONSE_LIMIT);
     let (catalog, discovery, _) = client.catalog_with_provenance(None)?;
     let initial_binding = serve_mcp_discovery_binding(&discovery)?;
-    let mut tools = Vec::new();
+    let mut snapshot = serve_mcp::McpLiveSnapshot::default();
     let mut inventory_bytes = 0usize;
     for mut connector in catalog.connectors {
         let id = connector.summary.id.to_string();
@@ -4392,14 +4392,20 @@ fn refresh_serve_mcp_inventory(
                 tool.supported_zones = vec![zone.to_string()];
             }
         }
+        if connector_tools.is_empty() {
+            continue;
+        }
+        let telemetry =
+            host_mcp_connector_telemetry(&introspection, &provenance, &connector_tools)?;
         inventory_bytes = inventory_bytes
-            .checked_add(serde_json::to_vec(&connector_tools)?.len())
+            .checked_add(serde_json::to_vec(&(&connector_tools, &telemetry))?.len())
             .context("live MCP inventory size overflow")?;
         anyhow::ensure!(
             inventory_bytes <= serve_mcp::MAX_LIVE_INVENTORY_BYTES,
             "live MCP inventory exceeds its byte limit"
         );
-        tools.extend(connector_tools);
+        snapshot.connector_telemetry.insert(id, telemetry);
+        snapshot.tools.extend(connector_tools);
     }
     let (_, latest, _) = client.catalog_with_provenance(None)?;
     anyhow::ensure!(
@@ -4408,7 +4414,50 @@ fn refresh_serve_mcp_inventory(
         "host connector inventory changed during MCP refresh; retry tools/list"
     );
     budget.remaining_ms(std::time::Instant::now())?;
-    Ok(tools)
+    Ok(snapshot)
+}
+
+/// Retain observations from the same validated introspection as the tool contracts.
+fn host_mcp_connector_telemetry(
+    introspection: &HostIntrospectionResponse,
+    provenance: &HostReadProvenance,
+    tools: &[serve_mcp::McpToolDefinition],
+) -> Result<serve_mcp::McpConnectorTelemetry> {
+    let mut rate_limits = introspection.rate_limits.clone();
+    if let Some(declarations) = rate_limits.as_mut() {
+        declarations.validate()?;
+        for tool in &introspection.tools {
+            // Match host_operation_rate_limits: descriptor-local references and
+            // the connector map both contribute, but unknown pools invent no limits.
+            let pools = host_operation_rate_limits(tool, Some(declarations))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|pool| pool.scope)
+                .collect::<Vec<_>>();
+            if !pools.is_empty() {
+                declarations.tool_pool_map.insert(tool.name.clone(), pools);
+            }
+        }
+    }
+    let tool_contracts = tools
+        .iter()
+        .map(|tool| {
+            Ok((
+                tool.operation_id.clone(),
+                tool.live_contract_digest
+                    .context("live MCP observation requires a deployment-bound tool contract")?,
+            ))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    Ok(serve_mcp::McpConnectorTelemetry {
+        runtime_connector_id: introspection.connector.id.to_string(),
+        version: introspection.connector.version.clone(),
+        health: introspection.connector.health.clone(),
+        last_health_check: introspection.connector.last_health_check,
+        rate_limits,
+        read_provenance: serde_json::to_value(provenance)?,
+        tool_contracts,
+    })
 }
 
 fn serve_mcp_zone_connectors(
@@ -8386,6 +8435,7 @@ fn try_host_mcp_tool_definitions(
                 tool.name.clone(),
             )
             .with_runtime_connector_id(connector.summary.id.to_string())
+            .with_live_connector_version(connector.summary.version.clone())
             .with_live_contract_digest(
                 *blake3::hash(&serde_json::to_vec(&json!({
                     "connector_id": connector.summary.id,
@@ -65947,6 +65997,18 @@ depends_on = ["missing"]
         let mut changed = mock_introspection_response_json();
         changed["tools"][1]["input_schema"]["required"] =
             json!(["owner", "repo", "number", "revision"]);
+        changed["connector"]["health"] =
+            json!({"status": "degraded", "reason": "provider latency"});
+        changed["connector"]["last_health_check"] = json!("2026-12-02T12:00:00Z");
+        changed["rate_limits"] = json!({
+            "limits": [{
+                "id": "core", "description": "Shared API quota",
+                "config": {"requests": 5000, "window": {"secs": 3600, "nanos": 0},
+                    "burst": null, "unit": "requests"},
+                "enforcement": "hard", "scope": "credential",
+            }],
+            "tool_pool_map": {},
+        });
         let mut replacement = mock_connector_summary_json();
         replacement["id"] = json!("fcp.github:enterprise:v2");
         replacement["version"] = json!("2.0.0");
@@ -65971,6 +66033,7 @@ depends_on = ["missing"]
         )
         .unwrap();
         let read = refreshed
+            .tools
             .iter()
             .find(|tool| tool.operation_id == "github.get_issue")
             .unwrap();
@@ -65980,6 +66043,21 @@ depends_on = ["missing"]
                 .as_array()
                 .unwrap()
                 .contains(&json!("revision"))
+        );
+        let observation = &refreshed.connector_telemetry["fcp.github:enterprise:v1"];
+        assert!(
+            matches!(&observation.health, ConnectorHealth::Degraded { reason } if reason == "provider latency")
+        );
+        assert_eq!(
+            observation.last_health_check.unwrap().to_rfc3339(),
+            "2026-12-02T12:00:00+00:00"
+        );
+        assert_eq!(observation.read_provenance["truth_source"], "host-backed");
+        let declarations = observation.rate_limits.as_ref().unwrap();
+        assert_eq!(declarations.limits[0].config.requests, 5000);
+        assert_eq!(
+            declarations.tool_pool_map["github.create_issue"],
+            vec!["core"]
         );
         let removed = super::refresh_serve_mcp_inventory(
             &client,
@@ -65991,7 +66069,7 @@ depends_on = ["missing"]
         .unwrap();
         server.join().unwrap();
         assert!(
-            removed.is_empty(),
+            removed.tools.is_empty() && removed.connector_telemetry.is_empty(),
             "a removed pin must not select another version by slug"
         );
         assert_eq!(requests.lock().unwrap().len(), 5);
@@ -65999,7 +66077,7 @@ depends_on = ["missing"]
 
     #[test]
     fn live_mcp_refresh_rejects_partial_and_changing_snapshots() {
-        for case in ["partial", "epoch", "duplicate", "identity"] {
+        for case in ["partial", "epoch", "duplicate", "identity", "version"] {
             let discovery = mock_discovery_response_json();
             let mut introspection = mock_introspection_response_json();
             let mut latest = discovery.clone();
@@ -66013,6 +66091,7 @@ depends_on = ["missing"]
                     .unwrap()
                     .push(mock_connector_summary_json()),
                 "identity" => introspection["connector"]["id"] = json!("fcp.github:enterprise:v2"),
+                "version" => introspection["connector"]["version"] = json!("2.0.0"),
                 _ => unreachable!(),
             }
             let mut routes = vec![
@@ -66079,7 +66158,7 @@ depends_on = ["missing"]
             ("POST /rpc/discover".to_owned(), replaced),
         ]);
         let client = super::HostAdminClient::new(&host).unwrap();
-        let tools = super::refresh_serve_mcp_inventory(
+        let snapshot = super::refresh_serve_mcp_inventory(
             &client,
             None,
             None,
@@ -66087,11 +66166,20 @@ depends_on = ["missing"]
             Instant::now() + Duration::from_secs(5),
         )
         .unwrap();
-        assert_eq!(tools.len(), 2);
+        assert_eq!(snapshot.tools.len(), 2);
         assert!(
-            tools
+            snapshot
+                .tools
                 .iter()
                 .all(|tool| tool.execution_connector_id() == "fcp.github:enterprise:v1")
+        );
+        assert_eq!(
+            snapshot
+                .connector_telemetry
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["fcp.github:enterprise:v1"]
         );
         let removed = super::refresh_serve_mcp_inventory(
             &client,
@@ -66102,7 +66190,7 @@ depends_on = ["missing"]
         )
         .unwrap();
         server.join().unwrap();
-        assert!(removed.is_empty());
+        assert!(removed.tools.is_empty() && removed.connector_telemetry.is_empty());
         assert_eq!(requests.lock().unwrap().len(), 5);
     }
 
@@ -66147,7 +66235,7 @@ depends_on = ["missing"]
             ("POST /rpc/discover".to_owned(), discovery.clone()),
         ]);
         let client = super::HostAdminClient::new(&host).unwrap();
-        let tools = super::refresh_serve_mcp_inventory(
+        let snapshot = super::refresh_serve_mcp_inventory(
             &client,
             None,
             Some(&ZoneId::work()),
@@ -66156,7 +66244,7 @@ depends_on = ["missing"]
         )
         .unwrap();
         server.join().unwrap();
-        assert!(tools.is_empty());
+        assert!(snapshot.tools.is_empty() && snapshot.connector_telemetry.is_empty());
         assert_eq!(requests.lock().unwrap().len(), 3);
 
         let (host, server, requests) = spawn_mock_host_sequence_with_timing(vec![(
