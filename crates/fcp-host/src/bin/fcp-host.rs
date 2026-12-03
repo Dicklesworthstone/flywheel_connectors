@@ -20054,6 +20054,7 @@ fn mesh_query_response_bindings(
         | MeshForwardBody::InvokeGuarded { .. }
         | MeshForwardBody::Cancel { .. }
         | MeshForwardBody::ConnectorStateExport { .. }
+        | MeshForwardBody::ConnectorStateDiscover { .. }
         | MeshForwardBody::StreamOpen { .. }
         | MeshForwardBody::StreamPoll { .. }
         | MeshForwardBody::StreamAck { .. }
@@ -20323,6 +20324,9 @@ async fn mesh_forward_admitted_handler(
     let (status, body_json) = match &envelope.body {
         MeshForwardBody::ConnectorStateExport { request_json } => {
             connector_state_transfer::export_reply(&state, &router, &envelope, request_json).await
+        }
+        MeshForwardBody::ConnectorStateDiscover { request_json } => {
+            connector_state_transfer::discover_reply(&state, &router, &envelope, request_json).await
         }
         MeshForwardBody::StreamOpen { request_json }
         | MeshForwardBody::StreamPoll { request_json }

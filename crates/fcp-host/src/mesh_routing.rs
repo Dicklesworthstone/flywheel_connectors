@@ -975,6 +975,25 @@ impl MeshRouter {
         .await
     }
 
+    /// Discover a state root without changing the selected donor incarnation.
+    /// The donor still requires its own independent, expiring follow grant.
+    ///
+    /// # Errors
+    /// Rejects changed peer authority, non-confidential transport, or an
+    /// unauthenticated reply. This method never retries or selects another peer.
+    pub async fn forward_connector_state_discover(
+        &self,
+        peer: &MeshStateTransferPeer,
+        request_json: String,
+    ) -> Result<MeshForwardReply, MeshForwardFailure> {
+        self.forward_to_snapshot(
+            &peer.node_id,
+            MeshForwardBody::ConnectorStateDiscover { request_json },
+            &peer.snapshot,
+        )
+        .await
+    }
+
     /// Sign this node's advertisement, withdrawing inventory after membership expires.
     #[must_use]
     pub fn sign_advertisement(
@@ -1181,6 +1200,7 @@ impl MeshRouter {
             | MeshForwardBody::PreflightGuarded { .. }
             | MeshForwardBody::Simulate { .. }
             | MeshForwardBody::ConnectorStateExport { .. }
+            | MeshForwardBody::ConnectorStateDiscover { .. }
             | MeshForwardBody::StreamOpen { .. }
             | MeshForwardBody::StreamPoll { .. }
             | MeshForwardBody::StreamAck { .. }
@@ -2476,6 +2496,9 @@ mod tests {
                 asserted_principal: Some("private-principal".to_owned()),
             },
             MeshForwardBody::ConnectorStateExport {
+                request_json: request_json.to_owned(),
+            },
+            MeshForwardBody::ConnectorStateDiscover {
                 request_json: request_json.to_owned(),
             },
             MeshForwardBody::StreamOpen {

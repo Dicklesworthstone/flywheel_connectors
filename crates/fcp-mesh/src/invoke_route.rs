@@ -504,6 +504,15 @@ pub enum MeshForwardBody {
         /// Exact JSON-encoded bounded state-export request signed by the origin.
         request_json: String,
     },
+    /// Discover the current immutable state root under an explicit follow grant.
+    ///
+    /// This is a distinct authority surface: an exact-root transfer grant does
+    /// not permit discovery. The receiving host must independently authorize
+    /// the origin, connector, zone, instance, expiry and resource bounds.
+    ConnectorStateDiscover {
+        /// Exact JSON-encoded bounded discovery request signed by the origin.
+        request_json: String,
+    },
     /// Open or resume a durable event consumer on an explicitly pinned executor.
     /// The executor independently verifies the event capability and ownership.
     StreamOpen {
@@ -543,6 +552,7 @@ impl MeshForwardBody {
             Self::Status { .. } => "status",
             Self::SelfCheck { .. } => "self_check",
             Self::ConnectorStateExport { .. } => "connector_state_export",
+            Self::ConnectorStateDiscover { .. } => "connector_state_discover",
             Self::StreamOpen { .. } => "stream_open",
             Self::StreamPoll { .. } => "stream_poll",
             Self::StreamAck { .. } => "stream_ack",
@@ -602,6 +612,7 @@ impl MeshForwardBody {
                 out.field(connector_id.as_bytes()).field(zone_id.as_bytes());
             }
             Self::ConnectorStateExport { request_json }
+            | Self::ConnectorStateDiscover { request_json }
             | Self::StreamOpen { request_json }
             | Self::StreamPoll { request_json }
             | Self::StreamAck { request_json }
@@ -644,6 +655,7 @@ impl MeshForwardBody {
             } => connector_id.len().saturating_add(zone_id.len()),
             Self::Cancel { request_json, .. }
             | Self::ConnectorStateExport { request_json }
+            | Self::ConnectorStateDiscover { request_json }
             | Self::StreamOpen { request_json }
             | Self::StreamPoll { request_json }
             | Self::StreamAck { request_json }
@@ -2035,6 +2047,56 @@ mod tests {
                 node("node-b"),
                 NOW,
                 body
+            ),
+            Err(MeshForwardError::BodyTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn connector_state_discovery_is_signed_separately_and_bounded() {
+        let mesh = Mesh::new(&["node-a", "node-b"]);
+        let request_json = r#"{"grant_id":"follow-state","scope":{"zone_id":"z:work"}}"#;
+        let envelope = MeshForwardEnvelope::sign(
+            mesh.key("node-a"),
+            node("node-a"),
+            node("node-b"),
+            NOW,
+            MeshForwardBody::ConnectorStateDiscover {
+                request_json: request_json.to_owned(),
+            },
+        )
+        .unwrap();
+        envelope
+            .verify(&mesh.directory("node-b"), NOW, 30_000)
+            .unwrap();
+        assert_eq!(envelope.body.method(), "connector_state_discover");
+        let decoded: MeshForwardEnvelope =
+            serde_json::from_str(&serde_json::to_string(&envelope).unwrap()).unwrap();
+        assert_eq!(decoded, envelope);
+        for body in [
+            MeshForwardBody::ConnectorStateExport {
+                request_json: request_json.to_owned(),
+            },
+            MeshForwardBody::ConnectorStateDiscover {
+                request_json: request_json.replace("z:work", "z:private"),
+            },
+        ] {
+            let mut tampered = envelope.clone();
+            tampered.body = body;
+            assert!(matches!(
+                tampered.verify(&mesh.directory("node-b"), NOW, 30_000),
+                Err(MeshForwardError::SignatureInvalid { .. })
+            ));
+        }
+        assert!(matches!(
+            MeshForwardEnvelope::sign(
+                mesh.key("node-a"),
+                node("node-a"),
+                node("node-b"),
+                NOW,
+                MeshForwardBody::ConnectorStateDiscover {
+                    request_json: "x".repeat(MAX_MESH_FORWARD_BODY_BYTES + 1),
+                },
             ),
             Err(MeshForwardError::BodyTooLarge { .. })
         ));

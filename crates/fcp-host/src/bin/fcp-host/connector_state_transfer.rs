@@ -1,8 +1,9 @@
 //! Runtime wiring for explicitly granted, durable connector-state replicas.
 //!
 //! The configuration is operator-owned and loaded once at startup. Grants name
-//! exact immutable roots; changing the authorized root or writer pins requires
-//! a restart. Each uncached export observes a fresh bounded, read-only source
+//! exact immutable roots or explicitly authorize following one state scope.
+//! Changing grants or writer pins requires a restart. Each uncached export
+//! observes a fresh bounded, read-only source
 //! snapshot, including writes committed since startup. Paged transfers retain
 //! one immutable validated export. Replicas remain separate from live execution.
 //! Pulls use bounded, independently authenticated pages under one total deadline;
@@ -16,6 +17,9 @@
 //! recovery plan or its deadline, or activate a replica.
 //! The same protected operator route accepts an explicit `inspect` command for
 //! read-only verification. Inspection neither resolves nor contacts a donor.
+//! An explicit `sync` command discovers a current root under independent follow
+//! grants at both peers, then freezes that root for the existing paged import.
+//! Discovery and every page share one deadline and one pinned donor incarnation.
 
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,9 +28,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use fcp_host::ConnectorStateExportRequest;
 use fcp_host::mesh_routing::MeshRouter;
 use fcp_host::{
-    ConnectorStateInspectionRequest, ConnectorStateInspectionResponse,
+    ConnectorStateFollowGrant, ConnectorStateInspectionRequest, ConnectorStateInspectionResponse,
     ConnectorStatePullRequest, ConnectorStatePullResponse, ConnectorStateRecoveryRequest,
-    ConnectorStateRecoveryResponse, ConnectorStateReplicationService,
+    ConnectorStateRecoveryResponse, ConnectorStateReplicationService, ConnectorStateSyncRequest,
     ConnectorStateTransferDirection, ConnectorStateTransferGrant, ConnectorStateTransferScope,
     MAX_CONNECTOR_STATE_RECOVERY_REQUEST_BYTES,
 };
@@ -55,7 +59,11 @@ struct TransferConfig {
     /// Dedicated parent for the host-owned replica namespace, never peer input.
     replica_root: Option<PathBuf>,
     stores: Vec<TransferStoreConfig>,
+    #[serde(default)]
     grants: Vec<ConnectorStateTransferGrant>,
+    /// Separate opt-in authority to discover and retain advancing state roots.
+    #[serde(default)]
+    follow_grants: Vec<ConnectorStateFollowGrant>,
 }
 
 #[derive(Deserialize)]
@@ -147,7 +155,10 @@ fn open_service(
     bind: &BindTarget,
 ) -> HostResult<ConnectorStateReplicationService> {
     require_private_ingress(bind)?;
-    if config.stores.is_empty() || config.stores.len() > 256 || config.grants.len() > 1024 {
+    if config.stores.is_empty()
+        || config.stores.len() > 256
+        || config.grants.len().saturating_add(config.follow_grants.len()) > 1024
+    {
         return Err(invalid(
             "state-transfer configuration has an invalid store or grant count",
         ));
@@ -270,6 +281,9 @@ fn open_service(
     for grant in config.grants {
         service.add_grant(grant)?;
     }
+    for grant in config.follow_grants {
+        service.add_follow_grant(grant)?;
+    }
     Ok(service)
 }
 
@@ -351,8 +365,15 @@ pub(super) fn from_env(
 #[serde(untagged)]
 pub(super) enum StatePullCommand {
     Inspection(Box<ConnectorStateInspectionRequest>),
+    Sync(Box<StateSyncCommand>),
     Single(Box<ConnectorStatePullRequest>),
     Recovery(ConnectorStateRecoveryRequest),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StateSyncCommand {
+    sync: ConnectorStateSyncRequest,
 }
 
 #[derive(Serialize)]
@@ -381,6 +402,9 @@ pub(super) async fn pull_handler(
                 .map(StatePullResponse::Inspection)
             }
             StatePullCommand::Single(request) => pull(&state, &connector_id, *request)
+                .await
+                .map(StatePullResponse::Single),
+            StatePullCommand::Sync(request) => sync(&state, &connector_id, request.sync)
                 .await
                 .map(StatePullResponse::Single),
             StatePullCommand::Recovery(request) => recover(&state, &connector_id, request)
@@ -586,6 +610,114 @@ async fn recover(
         )
         .await
         .map_err(map_host_error)
+}
+
+/// Follow authority is checked locally before looking up or contacting a donor.
+/// Discovery identifies one immutable root; no later step may refresh that root
+/// or switch peers, and publication still uses the normal verified import path.
+async fn sync(
+    state: &AppState,
+    connector_id: &str,
+    request: ConnectorStateSyncRequest,
+) -> Result<ConnectorStatePullResponse, (StatusCode, String)> {
+    let connector = parse_connector_id(connector_id)?;
+    if connector != request.request.scope.connector_id {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "state-sync path and scope differ".to_owned(),
+        ));
+    }
+    let service = state.connector_state_replication.as_ref().ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            "connector-state transfer is not configured".to_owned(),
+        )
+    })?;
+    service.validate_sync(&request).map_err(map_host_error)?;
+    let router = state.mesh.as_ref().ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "mesh routing is unavailable".to_owned(),
+        )
+    })?;
+    let node = TailscaleNodeId::try_new(&request.peer_node).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "state-sync donor id is invalid".to_owned(),
+        )
+    })?;
+    let peer = router.state_transfer_peer(&node).map_err(|_| {
+        (
+            StatusCode::FORBIDDEN,
+            "state-sync donor authority or transport is unavailable".to_owned(),
+        )
+    })?;
+    let pinned_peer = &peer;
+    service
+        .sync_from_peer(
+            &request,
+            |request_json| async move {
+                let reply = router
+                    .forward_connector_state_discover(pinned_peer, request_json)
+                    .await
+                    .map_err(|_| unavailable("authenticated state-root discovery unavailable"))?;
+                if reply.status != StatusCode::OK.as_u16() {
+                    return Err(unavailable("donor refused state-root discovery"));
+                }
+                Ok(reply.body_json)
+            },
+            |request_json| async move {
+                let reply = router
+                    .forward_connector_state_export(pinned_peer, request_json)
+                    .await
+                    .map_err(|_| unavailable("authenticated state-sync page unavailable"))?;
+                if reply.status != StatusCode::OK.as_u16() {
+                    return Err(unavailable("donor refused the frozen-root state-sync page"));
+                }
+                Ok(reply.body_json)
+            },
+            || {
+                router.check_state_transfer_peer(pinned_peer).map_err(|_| {
+                    unavailable("state-sync donor authority changed before publication")
+                })
+            },
+        )
+        .await
+        .map_err(map_host_error)
+}
+
+/// A distinct signed mesh method prevents exact-root callers from gaining
+/// discovery authority. The source revalidates the origin before disclosure.
+pub(super) async fn discover_reply(
+    state: &AppState,
+    router: &MeshRouter,
+    envelope: &fcp_mesh::invoke_route::MeshForwardEnvelope,
+    request_json: &str,
+) -> (u16, String) {
+    let result = fcp_async_core::time::timeout(TRANSFER_TIMEOUT, async {
+        let service = state
+            .connector_state_replication
+            .as_ref()
+            .ok_or_else(|| unavailable("connector-state discovery is not configured"))?;
+        let peer = router.state_transfer_origin(envelope).map_err(|_| {
+            HostError::PreflightFailed(
+                "state-discovery origin authority or transport is unavailable".to_owned(),
+            )
+        })?;
+        service
+            .discover_for_peer(envelope.origin_node.as_str(), request_json, || {
+                router.check_state_transfer_peer(&peer).map_err(|_| {
+                    unavailable("state-discovery origin authority changed before disclosure")
+                })
+            })
+            .await
+    })
+    .await
+    .unwrap_or_else(|_| Err(unavailable("connector-state discovery deadline elapsed")));
+    match result {
+        Ok(wire) => (StatusCode::OK.as_u16(), wire),
+        Err(error) => mesh_reply_body::<()>(Err(map_host_error(error))),
+    }
 }
 
 /// The mesh handler has already verified the signature and consumed the nonce.

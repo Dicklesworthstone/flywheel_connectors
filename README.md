@@ -3078,7 +3078,7 @@ Honest about what FCP does not do yet:
 - **Connector maturity varies** — all 176 production connectors compile and pass tests, but depth of operation coverage ranges from comprehensive (GitHub, Gmail) to minimal. A few connectors are explicitly non-live (`zalouser` ships as `status = "quarantined"`; `tlon` and `huggingface` declare `status = "proven"` in their manifests, although `huggingface` still reports a code-level `surface_status` of incubating in its connector introspection).
 - **Windows sandbox is Tier 2** — `fcp-sandbox` implements seccomp + Landlock on Linux and basic WASI isolation; macOS uses seatbelt. Windows sandbox support is not yet hardened.
 - **No automatic connector updates** — `fwc install` and `fwc update` exist, but automatic background updates with rollback are not yet implemented.
-- **Multi-node connector-state replication is designed, not operational** — `ConnectorStateRoot` and externalized state objects are specified, but the production host stores state locally.
+- **Connector-state replication is explicit and on demand** — authenticated exact-root transfers and `fwc connector state pull --follow` retain verified state on configured peers. Follow mode discovers and freezes one current root under independent expiring scope grants, then imports its authenticated history. Automatic background synchronization, runtime activation from a replica, and production multi-node failover remain incomplete. See the [state replication runbook](docs/runbooks/connector_state_externalization.md).
 
 ---
 

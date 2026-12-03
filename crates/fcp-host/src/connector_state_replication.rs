@@ -1,15 +1,17 @@
-//! Authorized transfer of an exact connector-state root between host stores.
+//! Authorized transfer and explicit scope-follow synchronization between host stores.
 //!
 //! Peer authentication does not authorize disclosure or adoption of state.
 //! Each direction needs a locally configured, expiring grant and a registered
 //! adapter with pinned writer keys. Imports populate a retained replica store;
 //! they do not activate connector state, acquire a lease, or authorize execution.
+//! Exact-root grants remain immutable. Separate follow grants authorize bounded
+//! root discovery, then freeze that observation for the ordinary transfer path.
 
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use fcp_evidence::{ObjectIdKey, StoredObject};
@@ -38,6 +40,8 @@ pub const CONNECTOR_STATE_TRANSFER_SCHEMA_VERSION: &str = "fcp.host.state-transf
 pub const CONNECTOR_STATE_INSPECTION_SCHEMA_VERSION: &str = "fcp.host.state-inspection.v1";
 /// Inspection returns bounded metadata, never serialized state objects.
 pub const MAX_CONNECTOR_STATE_INSPECTION_RESPONSE_BYTES: usize = 16 * 1024;
+/// Version of the explicitly authorized current-root observation.
+pub const CONNECTOR_STATE_DISCOVERY_SCHEMA_VERSION: &str = "fcp.host.state-discovery.v1";
 
 const MAX_REGISTERED_STATE_STORES: usize = 256;
 const MAX_STATE_TRANSFER_GRANTS: usize = 1024;
@@ -130,6 +134,105 @@ pub struct ConnectorStateTransferGrant {
     pub expires_at: DateTime<Utc>,
     /// Maximum resources this grant permits a request to consume.
     pub limits: ConnectorStateTransferLimits,
+}
+
+/// Explicit authority to discover and transfer advancing state in one scope.
+///
+/// This grant also permits transferring any retained, verified historical root
+/// in the exact scope, even if that root was never discovered in this session.
+/// A root observed during discovery stays frozen throughout its transfer.
+/// Exact-root grants do not imply this broader authority, and omitting a root
+/// from an ordinary export request never becomes a wildcard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorStateFollowGrant {
+    /// Identifier unique across exact-root and follow grants on this host.
+    pub grant_id: String,
+    /// Whether this host may disclose or import roots in this scope.
+    pub direction: ConnectorStateTransferDirection,
+    /// Requesting peer for export; authenticated donor for import.
+    pub peer_node: String,
+    /// Exact connector, zone and instance admitted by this grant.
+    pub scope: ConnectorStateTransferScope,
+    /// Exclusive validity boundary, rechecked before disclosure/publication.
+    pub expires_at: DateTime<Utc>,
+    /// Independent bounds for discovery and transfer. Discovery charges every
+    /// object in the donor's zone catalog, including history and other scopes.
+    pub limits: ConnectorStateTransferLimits,
+}
+
+/// Bounded root discovery under independently configured follow authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorStateDiscoveryRequest {
+    /// Follow grant configured independently at donor and recipient.
+    pub grant_id: String,
+    /// Exact connector, zone and instance binding.
+    pub scope: ConnectorStateTransferScope,
+    /// Requested limits must narrow the configured follow grant.
+    pub limits: ConnectorStateTransferLimits,
+}
+
+impl ConnectorStateDiscoveryRequest {
+    /// Decode a bounded request without accepting unrecognized authority fields.
+    ///
+    /// # Errors
+    /// Rejects oversized JSON, malformed metadata and invalid resource limits.
+    pub fn from_json(json: &str) -> HostResult<Self> {
+        if json.len() > MAX_CONNECTOR_STATE_EXPORT_REQUEST_BYTES {
+            return Err(invalid("connector-state discovery request exceeds its wire limit"));
+        }
+        let request: Self = serde_json::from_str(json)
+            .map_err(|_| invalid("connector-state discovery request is malformed"))?;
+        request.validate()?;
+        Ok(request)
+    }
+
+    /// Encode the exact body to place inside a signed discovery request.
+    ///
+    /// # Errors
+    /// Rejects invalid metadata, invalid bounds and oversized encodings.
+    pub fn to_json(&self) -> HostResult<String> {
+        self.validate()?;
+        bounded_json(self, MAX_CONNECTOR_STATE_EXPORT_REQUEST_BYTES)
+    }
+
+    fn validate(&self) -> HostResult<()> {
+        validate_metadata(&self.grant_id)?;
+        validate_scope(&self.scope)?;
+        self.limits.validate()
+    }
+
+    fn at_root(&self, root_object_id: ObjectId) -> ConnectorStateExportRequest {
+        ConnectorStateExportRequest {
+            grant_id: self.grant_id.clone(),
+            scope: self.scope.clone(),
+            root_object_id,
+            limits: self.limits,
+        }
+    }
+}
+
+/// Authenticated observation of one complete immutable root, with no state bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorStateDiscoveryResponse {
+    /// Always `CONNECTOR_STATE_DISCOVERY_SCHEMA_VERSION`.
+    pub schema_version: String,
+    /// Exact request to which the signed response must be bound.
+    pub request: ConnectorStateDiscoveryRequest,
+    /// Root selected from a bounded, fully validated source observation.
+    pub root_object_id: ObjectId,
+}
+
+/// Protected operator request to discover and retain one root from one donor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorStateSyncRequest {
+    /// Authenticated configured donor, never an arbitrary URL.
+    pub peer_node: String,
+    /// Explicit follow request, distinct from an exact-root pull.
+    pub request: ConnectorStateDiscoveryRequest,
 }
 
 /// Payload signed by a requesting mesh peer for one exact-root export.
@@ -329,6 +432,7 @@ pub struct ConnectorStateReplicationService {
         RegisteredTransferStore,
     >,
     grants: HashMap<String, RegisteredTransferGrant>,
+    follow_grants: HashMap<String, RegisteredFollowGrant>,
     pub(super) runtime: runtime::TransferRuntime,
     pub(super) page_concurrency: crate::connector_state_pages::PageConcurrency,
 }
@@ -424,6 +528,68 @@ impl RegisteredTransferGrant {
             ));
         }
         Ok(())
+    }
+}
+
+struct RegisteredFollowGrant {
+    grant: ConnectorStateFollowGrant,
+    deadline: Instant,
+    expired: AtomicBool,
+}
+
+impl RegisteredFollowGrant {
+    fn new(grant: ConnectorStateFollowGrant) -> HostResult<Self> {
+        let lifetime = (grant.expires_at - Utc::now())
+            .to_std()
+            .map_err(|_| invalid("connector-state follow grant is already expired"))?;
+        if lifetime.is_zero() {
+            return Err(invalid("connector-state follow grant is already expired"));
+        }
+        let deadline = Instant::now()
+            .checked_add(lifetime)
+            .ok_or_else(|| invalid("state-follow grant lifetime cannot be represented"))?;
+        Ok(Self {
+            grant,
+            deadline,
+            expired: AtomicBool::new(false),
+        })
+    }
+
+    fn check_at(&self, now: DateTime<Utc>, monotonic_now: Instant) -> HostResult<()> {
+        if self.expired.load(Ordering::Acquire)
+            || now >= self.grant.expires_at
+            || monotonic_now >= self.deadline
+        {
+            // Follow authority has the same irreversible expiry fence as exact
+            // grants: neither observed expiry nor the monotonic limit can reset.
+            self.expired.store(true, Ordering::Release);
+            return Err(HostError::PreflightFailed(
+                "connector-state follow grant expired".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TransferAuthorization<'a> {
+    Exact(&'a RegisteredTransferGrant),
+    Follow(&'a RegisteredFollowGrant),
+}
+
+impl TransferAuthorization<'_> {
+    const fn deadline(self) -> Instant {
+        match self {
+            Self::Exact(grant) => grant.deadline,
+            Self::Follow(grant) => grant.deadline,
+        }
+    }
+
+    const fn expires_at(self) -> DateTime<Utc> {
+        match self {
+            Self::Exact(grant) => grant.grant.expires_at,
+            Self::Follow(grant) => grant.grant.expires_at,
+        }
     }
 }
 
@@ -539,16 +705,49 @@ impl ConnectorStateReplicationService {
         {
             return Err(invalid("state-transfer grant has no registered adapter"));
         }
-        if self.grants.contains_key(&grant.grant_id) {
+        if self.grants.contains_key(&grant.grant_id)
+            || self.follow_grants.contains_key(&grant.grant_id)
+        {
             return Err(invalid(
                 "state-transfer grant identifier is already configured",
             ));
         }
-        if self.grants.len() >= MAX_STATE_TRANSFER_GRANTS {
+        if self.grants.len().saturating_add(self.follow_grants.len()) >= MAX_STATE_TRANSFER_GRANTS {
             return Err(invalid("state-transfer grant capacity exhausted"));
         }
         self.grants
             .insert(grant.grant_id.clone(), RegisteredTransferGrant::new(grant)?);
+        Ok(())
+    }
+
+    /// Admit explicit scope-follow authority against an already registered store.
+    ///
+    /// Exact and follow identifiers share one namespace; an existing grant can
+    /// never silently acquire a broader interpretation through another entry.
+    ///
+    /// # Errors
+    /// Rejects malformed, expired, duplicate, oversized or unregistered grants.
+    pub fn add_follow_grant(&mut self, grant: ConnectorStateFollowGrant) -> HostResult<()> {
+        validate_metadata(&grant.grant_id)?;
+        validate_metadata(&grant.peer_node)?;
+        validate_scope(&grant.scope)?;
+        grant.limits.validate()?;
+        if !self
+            .stores
+            .contains_key(&(grant.direction, grant.scope.clone()))
+        {
+            return Err(invalid("state-follow grant has no registered adapter"));
+        }
+        if self.grants.contains_key(&grant.grant_id)
+            || self.follow_grants.contains_key(&grant.grant_id)
+        {
+            return Err(invalid("state-transfer grant identifier is already configured"));
+        }
+        if self.grants.len().saturating_add(self.follow_grants.len()) >= MAX_STATE_TRANSFER_GRANTS {
+            return Err(invalid("state-transfer grant capacity exhausted"));
+        }
+        self.follow_grants
+            .insert(grant.grant_id.clone(), RegisteredFollowGrant::new(grant)?);
         Ok(())
     }
 
@@ -563,6 +762,216 @@ impl ConnectorStateReplicationService {
             &request.request,
         )?;
         Ok(())
+    }
+
+    /// Check explicit recipient follow authority before resolving any donor.
+    ///
+    /// # Errors
+    /// Rejects exact-only grants and any peer, direction, scope, expiry or limit
+    /// mismatch. Successful admission does not authorize live state activation.
+    pub fn validate_sync(&self, request: &ConnectorStateSyncRequest) -> HostResult<()> {
+        self.authorize_follow(
+            ConnectorStateTransferDirection::Import,
+            &request.peer_node,
+            &request.request,
+        )?;
+        Ok(())
+    }
+
+    /// Observe a current root under explicit export-follow authority.
+    ///
+    /// The caller must authenticate the signed discovery method before calling
+    /// this service and continuously recheck the same peer and confidential
+    /// transport. Discovery uses a fresh bounded source view, validates the
+    /// complete selected history, and never publishes a root or a cache entry.
+    /// One admission permit and a 60-second budget cover all source work.
+    ///
+    /// # Errors
+    /// Rejects exact-only grants, unauthorized peers/scopes, invalid or missing
+    /// histories, unsupported bounded catalogs, expiry and resource exhaustion.
+    pub async fn discover_for_peer<A>(
+        &self,
+        authenticated_peer: &str,
+        request_json: &str,
+        authorize_transport: A,
+    ) -> HostResult<String>
+    where
+        A: Fn() -> HostResult<()> + Send + Sync,
+    {
+        use crate::connector_state_recovery::{read_while_authorized, within_recovery_budget};
+
+        let started = Instant::now();
+        let budget = Duration::from_secs(60);
+        let operation = async {
+            let request = ConnectorStateDiscoveryRequest::from_json(request_json)?;
+            let (grant, store) = self.authorize_follow(
+                ConnectorStateTransferDirection::Export,
+                authenticated_peer,
+                &request,
+            )?;
+            let authority = || {
+                if started.elapsed() >= budget {
+                    return Err(state_sync_deadline_error());
+                }
+                check_grant_expiry(grant)?;
+                authorize_transport()
+            };
+            authority()?;
+            let permit = self.runtime.admit(authenticated_peer, request.limits)?;
+            let source_snapshot = match store {
+                RegisteredTransferStore::Shared(store) => (Arc::clone(store), None),
+                RegisteredTransferStore::DurableSource(source) => {
+                    let source = Arc::clone(source);
+                    let deadline = grant.deadline();
+                    let expires_at = grant.expires_at();
+                    let refresh = self.runtime.refresh_source(move || {
+                        if started.elapsed() >= budget {
+                            return Err(state_sync_deadline_error());
+                        }
+                        if Instant::now() >= deadline || Utc::now() >= expires_at {
+                            return Err(HostError::PreflightFailed(
+                                "connector-state follow grant expired".to_owned(),
+                            ));
+                        }
+                        source.open()
+                    });
+                    let (store, reader) = read_while_authorized(refresh, &authority).await?;
+                    (store, Some(reader))
+                }
+            };
+            // The view drops before its reader slot, including when cancelled.
+            let store = &source_snapshot.0;
+            let root = read_while_authorized(
+                async {
+                    store
+                        .read_current_root_checked(request.limits.store_limits(), || {
+                            authority().map_err(|_| ConnectorStateStoreError::InvalidReplica {
+                                reason: "state-discovery authority expired or changed".to_owned(),
+                            })
+                        })
+                        .await
+                        .map_err(state_transfer_error)
+                },
+                &authority,
+            )
+            .await?;
+            authority()?;
+            let root_object_id = root.ok_or_else(|| {
+                HostError::Unavailable("no complete connector-state root is available".to_owned())
+            })?;
+            let response = ConnectorStateDiscoveryResponse {
+                schema_version: CONNECTOR_STATE_DISCOVERY_SCHEMA_VERSION.to_owned(),
+                request: request.clone(),
+                root_object_id,
+            };
+            let wire = bounded_json(
+                &response,
+                request.limits.max_wire_bytes.min(MAX_CONNECTOR_STATE_EXPORT_REQUEST_BYTES),
+            )?;
+            authority()?;
+            permit.check(&self.runtime, authenticated_peer, request.limits)?;
+            Ok(wire)
+        };
+        within_recovery_budget(started, budget, operation)
+            .await
+            .map_err(|_| state_sync_deadline_error())?
+    }
+
+    /// Discover one root, download its immutable history, and retain one replica.
+    ///
+    /// Both callbacks must return only successful, signature-verified, nonce-bound
+    /// replies from the same pinned donor incarnation. The transport callback is
+    /// checked across discovery, every page and final publication. One admission
+    /// reservation and one 60-second deadline cover the entire operation. The
+    /// discovered root never changes mid-transfer, even when the donor advances.
+    /// No import, page or discovery is automatically retried and no runtime is
+    /// activated. A timeout after write admission can leave an uncertain result.
+    ///
+    /// # Errors
+    /// Rejects missing follow authority, malformed or mismatched observations,
+    /// invalid histories, donor changes, deadline expiry and persistence failures.
+    pub async fn sync_from_peer<D, DFut, P, PFut, A>(
+        &self,
+        request: &ConnectorStateSyncRequest,
+        discover: D,
+        fetch_page: P,
+        authorize_transport: A,
+    ) -> HostResult<ConnectorStatePullResponse>
+    where
+        D: FnOnce(String) -> DFut,
+        DFut: std::future::Future<Output = HostResult<String>>,
+        P: FnMut(String) -> PFut,
+        PFut: std::future::Future<Output = HostResult<String>>,
+        A: Fn() -> HostResult<()> + Send + Sync,
+    {
+        self.sync_with_budget(
+            request,
+            discover,
+            fetch_page,
+            authorize_transport,
+            Instant::now(),
+            Duration::from_secs(60),
+        )
+        .await
+    }
+
+    async fn sync_with_budget<D, DFut, P, PFut, A>(
+        &self,
+        request: &ConnectorStateSyncRequest,
+        discover: D,
+        fetch_page: P,
+        authorize_transport: A,
+        started: Instant,
+        budget: Duration,
+    ) -> HostResult<ConnectorStatePullResponse>
+    where
+        D: FnOnce(String) -> DFut,
+        DFut: std::future::Future<Output = HostResult<String>>,
+        P: FnMut(String) -> PFut,
+        PFut: std::future::Future<Output = HostResult<String>>,
+        A: Fn() -> HostResult<()> + Send + Sync,
+    {
+        use crate::connector_state_recovery::{read_while_authorized, within_recovery_budget};
+
+        let operation = async {
+            let authority = || {
+                if started.elapsed() >= budget {
+                    return Err(state_sync_deadline_error());
+                }
+                self.validate_sync(request)?;
+                authorize_transport()
+            };
+            authority()?;
+            let permit = self.runtime.admit(&request.peer_node, request.request.limits)?;
+            let wire =
+                read_while_authorized(discover(request.request.to_json()?), &authority).await?;
+            authority()?;
+            if wire.len() > MAX_CONNECTOR_STATE_EXPORT_REQUEST_BYTES
+                || wire.len() > request.request.limits.max_wire_bytes
+            {
+                return Err(invalid("connector-state discovery response exceeds its wire limit"));
+            }
+            let observed: ConnectorStateDiscoveryResponse = serde_json::from_str(&wire)
+                .map_err(|_| invalid("connector-state discovery response is malformed"))?;
+            if observed.schema_version != CONNECTOR_STATE_DISCOVERY_SCHEMA_VERSION
+                || observed.request != request.request
+            {
+                return Err(invalid("connector-state discovery response does not match its request"));
+            }
+            let frozen = ConnectorStatePullRequest {
+                peer_node: request.peer_node.clone(),
+                request: request.request.at_root(observed.root_object_id),
+            };
+            self.validate_pull(&frozen)?;
+            let download = self.download_paged_admitted(&frozen, fetch_page, &authority, &permit);
+            let wire = read_while_authorized(download, &authority).await?;
+            // Do not wrap admitted persistence in periodic cancellation or
+            // restart it on failure. Existing publication fences remain final.
+            self.import_admitted(&frozen, &wire, &authority, &permit).await
+        };
+        within_recovery_budget(started, budget, operation)
+            .await
+            .map_err(|_| state_sync_deadline_error())?
     }
 
     /// Verify one exact root already in the registered retained-replica store.
@@ -689,8 +1098,8 @@ impl ConnectorStateReplicationService {
             RegisteredTransferStore::Shared(store) => (Arc::clone(store), None),
             RegisteredTransferStore::DurableSource(source) => {
                 let source = Arc::clone(source);
-                let deadline = grant.deadline;
-                let expires_at = grant.grant.expires_at;
+                let deadline = grant.deadline();
+                let expires_at = grant.expires_at();
                 let opened = self
                     .runtime
                     .refresh_source(move || {
@@ -886,12 +1295,24 @@ impl ConnectorStateReplicationService {
         direction: ConnectorStateTransferDirection,
         peer: &str,
         request: &ConnectorStateExportRequest,
-    ) -> HostResult<(&RegisteredTransferGrant, &RegisteredTransferStore)> {
+    ) -> HostResult<(TransferAuthorization<'_>, &RegisteredTransferStore)> {
         validate_metadata(peer)?;
         request.validate()?;
         let denied =
             || HostError::PreflightFailed("connector-state transfer is not authorized".to_string());
-        let registered = self.grants.get(&request.grant_id).ok_or_else(denied)?;
+        let Some(registered) = self.grants.get(&request.grant_id) else {
+            // Only an explicit follow entry can authorize another retained
+            // immutable root. Missing exact-root fields never reach this path.
+            return self.authorize_follow(
+                direction,
+                peer,
+                &ConnectorStateDiscoveryRequest {
+                    grant_id: request.grant_id.clone(),
+                    scope: request.scope.clone(),
+                    limits: request.limits,
+                },
+            );
+        };
         let grant = &registered.grant;
         if grant.direction != direction
             || grant.peer_node != peer
@@ -901,12 +1322,43 @@ impl ConnectorStateReplicationService {
         {
             return Err(denied());
         }
-        check_grant_expiry(registered)?;
+        let authority = TransferAuthorization::Exact(registered);
+        check_grant_expiry(authority)?;
         let store = self
             .stores
             .get(&(direction, request.scope.clone()))
             .ok_or_else(denied)?;
-        Ok((registered, store))
+        Ok((authority, store))
+    }
+
+    fn authorize_follow(
+        &self,
+        direction: ConnectorStateTransferDirection,
+        peer: &str,
+        request: &ConnectorStateDiscoveryRequest,
+    ) -> HostResult<(TransferAuthorization<'_>, &RegisteredTransferStore)> {
+        validate_metadata(peer)?;
+        request.validate()?;
+        let denied =
+            || HostError::PreflightFailed("connector-state follow is not authorized".to_owned());
+        // Exact grants are deliberately absent from this lookup. Possessing
+        // authority for one known root cannot reveal any other current root.
+        let registered = self.follow_grants.get(&request.grant_id).ok_or_else(denied)?;
+        let grant = &registered.grant;
+        if grant.direction != direction
+            || grant.peer_node != peer
+            || grant.scope != request.scope
+            || !grant.limits.permits(request.limits)
+        {
+            return Err(denied());
+        }
+        let authority = TransferAuthorization::Follow(registered);
+        check_grant_expiry(authority)?;
+        let store = self
+            .stores
+            .get(&(direction, request.scope.clone()))
+            .ok_or_else(denied)?;
+        Ok((authority, store))
     }
 }
 
@@ -951,8 +1403,18 @@ fn validate_metadata(value: &str) -> HostResult<()> {
     Ok(())
 }
 
-fn check_grant_expiry(grant: &RegisteredTransferGrant) -> HostResult<()> {
-    grant.check_at(Utc::now(), Instant::now())
+fn check_grant_expiry(grant: TransferAuthorization<'_>) -> HostResult<()> {
+    match grant {
+        TransferAuthorization::Exact(grant) => grant.check_at(Utc::now(), Instant::now()),
+        TransferAuthorization::Follow(grant) => grant.check_at(Utc::now(), Instant::now()),
+    }
+}
+
+fn state_sync_deadline_error() -> HostError {
+    HostError::Unavailable(
+        "state synchronization deadline elapsed; an admitted durable write may still complete"
+            .to_owned(),
+    )
 }
 
 fn invalid(message: &str) -> HostError {
@@ -1220,6 +1682,261 @@ mod tests {
             .donor
             .export_for_peer("recipient", &fixture.request.request, || Ok(())))
         .unwrap()
+    }
+
+    fn follow_request(fixture: &mut Fixture) -> ConnectorStateSyncRequest {
+        let grant = ConnectorStateFollowGrant {
+            grant_id: "follow-state".to_owned(),
+            direction: ConnectorStateTransferDirection::Export,
+            peer_node: "recipient".to_owned(),
+            scope: scope(),
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+            limits: limits(),
+        };
+        fixture.donor.add_follow_grant(grant.clone()).unwrap();
+        fixture
+            .recipient
+            .add_follow_grant(ConnectorStateFollowGrant {
+                direction: ConnectorStateTransferDirection::Import,
+                peer_node: "donor".to_owned(),
+                ..grant
+            })
+            .unwrap();
+        ConnectorStateSyncRequest {
+            peer_node: "donor".to_owned(),
+            request: ConnectorStateDiscoveryRequest {
+                grant_id: "follow-state".to_owned(),
+                scope: scope(),
+                limits: limits(),
+            },
+        }
+    }
+
+    fn next_follow_bundle(fixture: &Fixture) -> ConnectorStateReplicaBundle {
+        let response: ConnectorStateExportResponse = serde_json::from_str(&export(fixture)).unwrap();
+        let older = response.bundle.objects[0].clone();
+        let old_state: ConnectorStateObject = CanonicalSerializer::deserialize(
+            &older.body,
+            &FcpStoreConnectorStateStore::state_object_schema_id(),
+        )
+        .unwrap();
+        let lease = ObjectId::from_bytes([0x18; 32]);
+        let mut next = ConnectorStateObject {
+            header: header(
+                FcpStoreConnectorStateStore::state_object_schema_id(),
+                vec![older.object_id, lease],
+            ),
+            prev: Some(older.object_id),
+            seq: 1,
+            lease_seq: 18,
+            lease_object_id: lease,
+            ..old_state
+        };
+        next.sign_with(&writer()).unwrap();
+        let next = stored(&next.header, &next);
+        let root = ConnectorStateRoot {
+            header: header(
+                FcpStoreConnectorStateStore::root_schema_id(),
+                vec![next.object_id],
+            ),
+            connector_id: scope().connector_id,
+            instance_id: None,
+            zone_id: scope().zone_id,
+            model: ConnectorStateModel::SingletonWriter,
+            head: Some(next.object_id),
+            state_schema_version: 1,
+        };
+        let root = stored(&root.header, &root);
+        ConnectorStateReplicaBundle {
+            root_object_id: root.object_id,
+            objects: vec![older, next, root],
+        }
+    }
+
+    #[test]
+    fn follow_authority_is_explicit_and_cannot_reinterpret_exact_grants() {
+        let mut fixture = fixture();
+        let exact_discovery = ConnectorStateDiscoveryRequest {
+            grant_id: fixture.request.request.grant_id.clone(),
+            scope: scope(),
+            limits: limits(),
+        };
+        assert!(run(fixture.donor.discover_for_peer(
+            "recipient", &exact_discovery.to_json().unwrap(), || Ok(()),
+        )).is_err());
+        let exact_sync = ConnectorStateSyncRequest {
+            peer_node: "donor".to_owned(),
+            request: exact_discovery,
+        };
+        assert!(run(fixture.recipient.sync_from_peer(
+            &exact_sync,
+            |_| async { panic!("an exact-root grant must not discover state") },
+            |_| async { panic!("unauthorized discovery must not fetch pages") },
+            || Ok(()),
+        )).is_err());
+        let request = follow_request(&mut fixture);
+        let mut collision = fixture.donor.follow_grants["follow-state"].grant.clone();
+        collision.grant_id = "restore-state".to_owned();
+        assert!(fixture.donor.add_follow_grant(collision).is_err());
+        let mut exact_collision = fixture.donor.grants["restore-state"].grant.clone();
+        exact_collision.grant_id = "follow-state".to_owned();
+        assert!(fixture.donor.add_grant(exact_collision).is_err());
+        let mut missing_root = serde_json::to_value(&fixture.request.request).unwrap();
+        missing_root.as_object_mut().unwrap().remove("root_object_id");
+        assert!(serde_json::from_value::<ConnectorStateExportRequest>(missing_root).is_err());
+        assert!(fixture.recipient.validate_sync(&request).is_ok());
+        let original = serde_json::to_value(&request).unwrap();
+        for (pointer, replacement) in [
+            ("/peer_node", serde_json::json!("other-donor")),
+            ("/request/grant_id", serde_json::json!("restore-state")),
+            ("/request/scope/zone_id", serde_json::json!("z:private")),
+            ("/request/limits/max_objects", serde_json::json!(17)),
+        ] {
+            let mut changed = original.clone();
+            *changed.pointer_mut(pointer).unwrap() = replacement;
+            let changed: ConnectorStateSyncRequest = serde_json::from_value(changed).unwrap();
+            assert!(fixture.recipient.validate_sync(&changed).is_err(), "{pointer}");
+        }
+        assert_eq!(fixture.recipient.runtime.active(), 0);
+    }
+
+    #[test]
+    fn follow_sync_freezes_discovered_root_and_advances_on_a_later_sync() {
+        let mut fixture = fixture();
+        let request = follow_request(&mut fixture);
+        let next = next_follow_bundle(&fixture);
+        let next_root = next.root_object_id;
+        let source = Arc::clone(
+            fixture.donor.stores[&(ConnectorStateTransferDirection::Export, scope())]
+                .shared()
+                .unwrap(),
+        );
+        let donor = &fixture.donor;
+        let retained = run(fixture.recipient.sync_from_peer(
+            &request,
+            |wire| async move {
+                let observed = donor.discover_for_peer("recipient", &wire, || Ok(())).await?;
+                source.import_replica(next, limits().store_limits()).await.unwrap().unwrap();
+                Ok(observed)
+            },
+            |wire| async move {
+                donor.export_transfer_for_peer("recipient", &wire, || Ok(())).await
+            },
+            || Ok(()),
+        )).unwrap();
+        assert_eq!(retained.root_object_id, fixture.request.request.root_object_id);
+        assert!(retained.replica_root_published && retained.replica_only);
+        assert_eq!(run(fixture.replica.read_root()).unwrap().unwrap().0, retained.root_object_id);
+        for advances in [true, false] {
+            let retained = run(fixture.recipient.sync_from_peer(
+                &request,
+                |wire| async move { donor.discover_for_peer("recipient", &wire, || Ok(())).await },
+                |wire| async move {
+                    donor.export_transfer_for_peer("recipient", &wire, || Ok(())).await
+                },
+                || Ok(()),
+            )).unwrap();
+            assert_eq!(retained.root_object_id, next_root);
+            assert_eq!(retained.replica_root_published, advances);
+            assert!(retained.replica_only);
+        }
+        assert_eq!(run(fixture.replica.read_root()).unwrap().unwrap().0, next_root);
+        assert_eq!(fixture.recipient.runtime.active(), 0);
+        assert_eq!(fixture.donor.runtime.active(), 0);
+    }
+
+    #[test]
+    fn follow_sync_rejects_mismatched_discovery_before_fetching_any_page() {
+        let mut fixture = fixture();
+        let request = follow_request(&mut fixture);
+        let valid = ConnectorStateDiscoveryResponse {
+            schema_version: CONNECTOR_STATE_DISCOVERY_SCHEMA_VERSION.to_owned(),
+            request: request.request.clone(),
+            root_object_id: fixture.request.request.root_object_id,
+        };
+        let original = serde_json::to_value(valid).unwrap();
+        for (pointer, replacement) in [
+            ("/schema_version", serde_json::json!("unrecognized")),
+            ("/request/grant_id", serde_json::json!("another-grant")),
+            ("/request/scope/zone_id", serde_json::json!("z:private")),
+            ("/request/limits/max_objects", serde_json::json!(15)),
+        ] {
+            let mut response = original.clone();
+            *response.pointer_mut(pointer).unwrap() = replacement;
+            let wire = response.to_string();
+            assert!(run(fixture.recipient.sync_from_peer(
+                &request,
+                |_| async { Ok(wire) },
+                |_| async { panic!("mismatched observation must not fetch pages") },
+                || Ok(()),
+            )).is_err(), "{pointer}");
+        }
+        assert!(run(fixture.replica.read_root()).unwrap().is_none());
+        assert_eq!(fixture.recipient.runtime.active(), 0);
+    }
+
+    #[test]
+    fn follow_sync_rechecks_expiry_and_peer_continuity_after_discovery() {
+        for expire_grant in [true, false] {
+            let mut fixture = fixture();
+            let request = follow_request(&mut fixture);
+            let donor = &fixture.donor;
+            let grant = &fixture.recipient.follow_grants["follow-state"];
+            let revoked = AtomicBool::new(false);
+            let revoked_ref = &revoked;
+            let result = run(fixture.recipient.sync_from_peer(
+                &request,
+                |wire| async move {
+                    let observed = donor.discover_for_peer("recipient", &wire, || Ok(())).await?;
+                    if expire_grant {
+                        grant.expired.store(true, Ordering::Release);
+                    } else {
+                        revoked_ref.store(true, Ordering::Release);
+                    }
+                    Ok(observed)
+                },
+                |_| async { panic!("withdrawn authority must stop before paging") },
+                || {
+                    if revoked.load(Ordering::Acquire) {
+                        Err(invalid("donor replaced"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            ));
+            assert!(result.is_err());
+            assert!(run(fixture.replica.read_root()).unwrap().is_none());
+            assert_eq!(fixture.recipient.runtime.active(), 0);
+        }
+    }
+
+    #[test]
+    fn follow_sync_uses_one_budget_and_fences_revocation_before_publication() {
+        let mut fixture = fixture();
+        let request = follow_request(&mut fixture);
+        assert!(run(fixture.recipient.sync_with_budget(
+            &request,
+            |_| async { panic!("exhausted budget must not discover") },
+            |_| async { panic!("exhausted budget must not fetch pages") },
+            || Ok(()),
+            Instant::now(),
+            Duration::ZERO,
+        )).is_err());
+        let donor = &fixture.donor;
+        let grant = &fixture.recipient.follow_grants["follow-state"];
+        assert!(run(fixture.recipient.sync_from_peer(
+            &request,
+            |wire| async move { donor.discover_for_peer("recipient", &wire, || Ok(())).await },
+            |wire| async move {
+                let page = donor.export_transfer_for_peer("recipient", &wire, || Ok(())).await?;
+                grant.expired.store(true, Ordering::Release);
+                Ok(page)
+            },
+            || Ok(()),
+        )).is_err());
+        assert!(run(fixture.replica.read_root()).unwrap().is_none());
+        assert_eq!(fixture.recipient.runtime.active(), 0);
+        assert_eq!(fixture.donor.runtime.active(), 0);
     }
 
     #[test]

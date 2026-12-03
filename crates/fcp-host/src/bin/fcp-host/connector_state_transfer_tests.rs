@@ -70,6 +70,31 @@ fn grant(
     }
 }
 
+fn follow_grant(
+    direction: ConnectorStateTransferDirection,
+    peer: &str,
+) -> ConnectorStateFollowGrant {
+    ConnectorStateFollowGrant {
+        grant_id: GRANT.to_owned(),
+        direction,
+        peer_node: peer.to_owned(),
+        scope: transfer_scope(),
+        expires_at: Utc::now() + chrono::Duration::hours(1),
+        limits: transfer_limits(),
+    }
+}
+
+fn sync_request() -> ConnectorStateSyncRequest {
+    ConnectorStateSyncRequest {
+        peer_node: "donor".to_owned(),
+        request: fcp_host::ConnectorStateDiscoveryRequest {
+            grant_id: GRANT.to_owned(),
+            scope: transfer_scope(),
+            limits: transfer_limits(),
+        },
+    }
+}
+
 fn store_config(
     source: Option<PathBuf>,
     retain_replica: bool,
@@ -97,6 +122,7 @@ fn recipient_config(root_dir: &StdPath, root: ObjectId, writer: [u8; 32]) -> Tra
             "donor",
             root,
         )],
+        follow_grants: vec![],
     }
 }
 
@@ -279,6 +305,14 @@ impl LiveTransfer {
     }
 
     async fn start_with_pending_source(recipient_writer: [u8; 32], pending: bool) -> Self {
+        Self::start_with_authority(recipient_writer, pending, false).await
+    }
+
+    async fn start_with_authority(
+        recipient_writer: [u8; 32],
+        pending: bool,
+        follow: bool,
+    ) -> Self {
         let directory = tempfile::tempdir().expect("durable transfer fixture");
         let source_dir = directory.path().join("canonical-objects");
         let replica_root = directory.path().join("host-state");
@@ -297,19 +331,27 @@ impl LiveTransfer {
             TransferConfig {
                 replica_root: None,
                 stores: vec![store_config(Some(source_dir.clone()), false, writer_pin())],
-                grants: vec![grant(
-                    ConnectorStateTransferDirection::Export,
-                    "recipient",
-                    root,
-                )],
+                grants: if follow {
+                    vec![]
+                } else {
+                    vec![grant(ConnectorStateTransferDirection::Export, "recipient", root)]
+                },
+                follow_grants: if follow {
+                    vec![follow_grant(ConnectorStateTransferDirection::Export, "recipient")]
+                } else {
+                    vec![]
+                },
             },
             &private_bind(),
         )
         .expect("read-only donor alongside canonical writer");
-        let recipient_service = open_service(
-            recipient_config(&replica_root, root, recipient_writer),
-            &private_bind(),
-        )
+        let mut recipient_config = recipient_config(&replica_root, root, recipient_writer);
+        if follow {
+            recipient_config.grants.clear();
+            recipient_config.follow_grants =
+                vec![follow_grant(ConnectorStateTransferDirection::Import, "donor")];
+        }
+        let recipient_service = open_service(recipient_config, &private_bind())
         .expect("exclusive retained replica");
 
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -533,6 +575,129 @@ impl LiveTransfer {
             .expect("donor task")
             .expect("donor shutdown");
     }
+}
+
+#[fcp_async_core::runtime::test(flavor = "multi_thread")]
+async fn follow_sync_discovers_and_advances_a_real_durable_replica_without_restarting() {
+    let fixture = LiveTransfer::start_with_authority(writer_pin(), false, true).await;
+    let request = sync_request();
+    let body = json!({"sync": &request});
+    let initial_source = directory_bytes(&fixture.source_dir);
+    let empty_replica = directory_bytes(&fixture.replica_dir());
+    for (authorization, zone) in [
+        (None, None),
+        (Some("Bearer wrong-token"), Some("z:owner")),
+        (Some("Bearer topsecret"), Some("z:work")),
+    ] {
+        let response = request_pull(Arc::clone(&fixture.recipient), &body, authorization, zone).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+    assert_eq!(fixture.mesh_requests.load(Ordering::SeqCst), 0);
+    assert_eq!(directory_bytes(&fixture.replica_dir()), empty_replica);
+    let first = request_pull(
+        Arc::clone(&fixture.recipient), &body, Some("Bearer topsecret"), Some("z:owner"),
+    ).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(first.into_body(), 16 * 1024).await.unwrap();
+    let first: ConnectorStatePullResponse = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(first.root_object_id, fixture.request.request.root_object_id);
+    assert!(first.replica_only && first.replica_root_published);
+    assert_eq!(first.object_count, 3);
+    assert_eq!(directory_bytes(&fixture.source_dir), initial_source);
+    fixture.assert_ancestry().await;
+
+    let previous = *fixture.ancestry.last().unwrap();
+    let lease = ObjectId::from_bytes([0x17; 32]);
+    let mut state = ConnectorStateObject {
+        header: header(FcpStoreConnectorStateStore::state_object_schema_id(), vec![lease, previous], 1_800_200_003),
+        connector_id: transfer_scope().connector_id,
+        instance_id: None,
+        zone_id: transfer_scope().zone_id,
+        prev: Some(previous),
+        seq: 2,
+        state_cbor: vec![0xa1, 0x61, b'n', 2],
+        updated_at: 1_800_200_003,
+        lease_seq: 17,
+        lease_object_id: lease,
+        writer_public_key: [0; 32],
+        signature: Signature::zero(),
+    };
+    state.sign_with(&signing_key(0x51)).unwrap();
+    let state = stored(&state.header, &state);
+    let head = state.object_id;
+    fixture.source.put(state).await.unwrap();
+    let root = ConnectorStateRoot {
+        header: header(FcpStoreConnectorStateStore::root_schema_id(), vec![head], 1_800_200_004),
+        connector_id: transfer_scope().connector_id,
+        instance_id: None,
+        zone_id: transfer_scope().zone_id,
+        model: ConnectorStateModel::SingletonWriter,
+        head: Some(head),
+        state_schema_version: 1,
+    };
+    let root = stored(&root.header, &root);
+    let next_root = root.object_id;
+    fixture.source.put(root).await.unwrap();
+    let advanced_source = directory_bytes(&fixture.source_dir);
+
+    for published in [true, false] {
+        let response = request_pull(
+            Arc::clone(&fixture.recipient), &body, Some("Bearer topsecret"), Some("z:owner"),
+        ).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024).await.unwrap();
+        let receipt: ConnectorStatePullResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(receipt.root_object_id, next_root);
+        assert_eq!(receipt.object_count, 4);
+        assert!(receipt.replica_only);
+        assert_eq!(receipt.replica_root_published, published);
+    }
+    let reader = fixture.replica_reader();
+    assert_eq!(reader.read_root().await.unwrap().unwrap().0, next_root);
+    let ancestry = reader.read_chain(None, 8).await.unwrap();
+    assert_eq!(ancestry.len(), 3);
+    assert_eq!(ancestry[2].0, head);
+    assert_eq!(ancestry[2].1.prev, Some(previous));
+    assert_eq!(fixture.mesh_requests.load(Ordering::SeqCst), 6);
+    assert_eq!(directory_bytes(&fixture.source_dir), advanced_source);
+    assert!(fixture.recipient.registry.inventory().await.is_empty());
+    fixture.stop().await;
+}
+
+#[fcp_async_core::runtime::test(flavor = "multi_thread")]
+async fn exact_root_grants_cannot_be_used_for_discovery_or_sync() {
+    let fixture = LiveTransfer::start(writer_pin()).await;
+    let request = sync_request();
+    let source = directory_bytes(&fixture.source_dir);
+    let replica = directory_bytes(&fixture.replica_dir());
+    let response = request_pull(
+        Arc::clone(&fixture.recipient), &json!({"sync": &request}),
+        Some("Bearer topsecret"), Some("z:owner"),
+    ).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(fixture.mesh_requests.load(Ordering::SeqCst), 0);
+    let router = fixture.recipient.mesh.as_ref().unwrap();
+    let peer = router.state_transfer_peer(&TailscaleNodeId::new("donor")).unwrap();
+    let reply = router.forward_connector_state_discover(&peer, request.request.to_json().unwrap()).await.unwrap();
+    assert_eq!(reply.status, StatusCode::FORBIDDEN.as_u16());
+    assert!(!reply.body_json.contains(&fixture.request.request.root_object_id.to_string()));
+    assert_eq!(directory_bytes(&fixture.replica_dir()), replica);
+    assert_eq!(directory_bytes(&fixture.source_dir), source);
+    fixture.stop().await;
+}
+
+#[test]
+fn follow_wire_never_downgrades_mixed_exact_or_inspection_authority() {
+    let wire = json!({"sync": sync_request()});
+    assert!(matches!(serde_json::from_value::<StatePullCommand>(wire.clone()).unwrap(), StatePullCommand::Sync(_)));
+    for extra in ["inspect", "candidates", "peer_node", "request"] {
+        let mut ambiguous = wire.clone();
+        ambiguous[extra] = json!({});
+        assert!(serde_json::from_value::<StatePullCommand>(ambiguous).is_err());
+    }
+    let mut root_override = wire;
+    root_override["sync"]["request"]["root_object_id"] = json!(ObjectId::from_bytes([0x33; 32]));
+    assert!(serde_json::from_value::<StatePullCommand>(root_override).is_err());
 }
 
 #[fcp_async_core::runtime::test(flavor = "multi_thread")]
@@ -823,6 +988,7 @@ async fn state_transfer_donor_enforces_combined_disk_and_live_object_budgets() {
                     "recipient",
                     root,
                 )],
+                follow_grants: vec![],
             },
             &private_bind(),
         )
@@ -882,6 +1048,7 @@ async fn refreshed_donor_keeps_mac_and_recovery_limits_and_cached_exports_immuta
                 replica_root: None,
                 stores: vec![store],
                 grants: vec![grant(ConnectorStateTransferDirection::Export, "recipient", root)],
+                follow_grants: vec![],
             },
             &private_bind(),
         )
@@ -955,6 +1122,7 @@ fn state_transfer_donor_rejects_invalid_or_misplaced_recovery_limits() {
                 replica_root: Some(replica_root.clone()),
                 stores: vec![store],
                 grants: vec![],
+                follow_grants: vec![],
             },
             &private_bind(),
         )
@@ -1061,6 +1229,7 @@ fn replica_recovery_limit_requires_a_retained_store_and_a_positive_budget() {
                 replica_root: Some(replica_root.clone()),
                 stores: vec![store],
                 grants: vec![],
+                follow_grants: vec![],
             },
             &private_bind(),
         )

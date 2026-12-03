@@ -285,8 +285,10 @@ writer fencing. CRDT state does not use this singleton rule.
 `fwc connector state pull` transfers a granted `ConnectorStateRoot`, its
 validated state ancestry, and the payload objects referenced by that ancestry
 from a configured donor into a recipient's durable, host-owned replica store.
-Select the exact root from trusted operator evidence;
-the command does not discover `latest` or establish that this root is fresh.
+With `--root`, select the exact root from trusted operator evidence; this mode
+does not discover `latest` or establish that the root is fresh. The explicit
+`--follow` mode described below discovers a verified root under separate scoped
+authority, then freezes it for one transfer.
 Neither a mesh peer signature nor possession of a grant ID authorizes transfer
 without the matching local grant on each host.
 
@@ -441,6 +443,93 @@ incomplete final WAL append only after admitting the full input and validating
 the preceding records. If a valid store outgrows its startup budget, raise
 `replica_max_recovery_bytes` to cover the two file lengths before restarting.
 If its live objects exceed `max_store_bytes`, raise that quota as well.
+
+### Synchronize an Advancing State Scope
+
+Use `--follow` when the recipient should discover and retain the donor's current
+verified state without reconfiguring an immutable root for every change. This
+is a one-shot operation. Each invocation discovers one root, downloads its
+authenticated singleton-writer history, and attempts one durable import.
+CRDT multi-writer replication is not supported by this transfer path. It does
+not start a background polling service, activate a connector, acquire a writer
+lease, or establish a mesh cutover guarantee.
+
+Configure `follow_grants` separately from `grants`. An exact-root grant cannot
+authorize discovery, and omitting `root_object_id` from an exact-root grant is
+an error. Grant IDs must be unique across both arrays. A follow grant is broader
+than an exact-root grant: it permits discovery and transfer of any retained,
+verified historical root within the exact connector, zone and instance scope,
+including direct exact-root requests without a preceding discovery.
+
+Keep the stores and writer pins from the earlier examples. Add this grant on
+the donor (`node-a`):
+
+```json
+{
+  "follow_grants": [{
+    "grant_id": "follow-slack-state",
+    "direction": "export",
+    "peer_node": "node-b",
+    "scope": {
+      "connector_id": "slack:chat:v1",
+      "zone_id": "z:work",
+      "instance_id": "inst-primary"
+    },
+    "expires_at": "<FUTURE_EXPIRY_RFC3339_UTC>",
+    "limits": {
+      "max_objects": 128,
+      "max_canonical_bytes": 1048576,
+      "max_wire_bytes": 2097152
+    }
+  }]
+}
+```
+
+The recipient (`node-b`) needs an independent follow grant with the same ID,
+scope and suitable limits, `"direction": "import"`, and `"peer_node": "node-a"`.
+Each host enforces its own expiry. Both exact and follow grants may coexist;
+omit `grants` or use an empty array for a follow-only deployment.
+
+```bash
+fwc --json --host https://node-b.example.invalid connector state pull \
+  --follow \
+  --connector slack:chat:v1 \
+  --zone z:work \
+  --instance inst-primary \
+  --peer node-a \
+  --grant follow-slack-state \
+  --max-objects 128 \
+  --max-canonical-bytes 1048576 \
+  --max-wire-bytes 2097152 \
+  --admin-token-file /run/secrets/node-b-admin-token
+```
+
+`--follow` cannot be combined with `--root`, `--inspect`, `--fallback`, or
+`--attempt-timeout-ms`. The recipient uses one pinned donor incarnation and one
+60-second host budget across discovery, every page and import. A peer removal,
+key or endpoint change, expired grant, conflicting history, or exhausted budget
+refuses further work. Once durable write admission has occurred, a timeout can
+leave the result uncertain; the CLI does not automatically retry.
+
+Discovery validates a fresh, complete, bounded zone catalog. Every catalog
+object and its canonical bytes count against the discovery limits, including
+historical roots and unrelated objects in the same zone. These limits may
+therefore need to exceed the size of the final transferred bundle. Oversized
+catalogs fail before allocating an unrestricted ID list. Discovery verifies
+writer signatures, the complete selected history, payload references and the
+absence of competing committed roots; it does not use the canonical-root cache.
+Unsupported store implementations refuse bounded discovery.
+
+The protected host route remains
+`POST /rpc/admin/connectors/<connector-id>/state/pull`. A follow request uses
+an outer `sync` object containing `peer_node` and `request`. The inner request
+contains `grant_id`, `scope`, and `limits`, using the same scope and limit fields
+as the configured grant; it deliberately has no root ID.
+The signed mesh discovery method is separate from exact-root export. Its reply
+binds the precise request to one immutable root; subsequent source writes cannot
+change the root or bytes of that transfer. A successful receipt identifies the
+retained root and whether it advanced the recipient's canonical replica. It
+does not claim that this root is still the donor's newest after the transfer.
 
 ### Pull the Configured Root
 

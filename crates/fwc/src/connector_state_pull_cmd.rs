@@ -5,6 +5,8 @@
 //! ambiguous response, and validates the complete ordered attempt receipt.
 //! `--inspect` instead checks an already-retained exact root without asking the
 //! host to contact a donor or to perform another import.
+//! `--follow` discovers and imports one current root under separately configured
+//! follow grants. It is one bounded synchronization, never a polling loop.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -14,6 +16,7 @@ use anyhow::Result;
 use clap::Args;
 use fcp_core::{ConnectorId, InstanceId, ObjectId, TailscaleNodeId, ZoneId};
 use fcp_host::{
+    ConnectorStateDiscoveryRequest, ConnectorStateSyncRequest,
     ConnectorStateInspectionRequest, ConnectorStateInspectionResponse,
     ConnectorStateInspectionStatus,
     CONNECTOR_STATE_RECOVERY_SCHEMA_VERSION, CONNECTOR_STATE_TRANSFER_SCHEMA_VERSION,
@@ -47,8 +50,15 @@ pub(crate) struct ConnectorStatePullArgs {
     /// The donor ID selects the local grant; the donor is not contacted. This
     /// read does not establish whether a previous timed-out import has settled
     /// and never authorizes retrying it. Cannot be combined with recovery.
-    #[arg(long, conflicts_with_all = ["fallback", "attempt_timeout_ms"])]
+    #[arg(long, conflicts_with_all = ["follow", "fallback", "attempt_timeout_ms"])]
     inspect: bool,
+
+    /// Discover and import one current donor root under explicit follow grants.
+    ///
+    /// This performs one bounded synchronization. Both peers must independently
+    /// configure a follow grant; an exact-root grant never grants this authority.
+    #[arg(long, conflicts_with_all = ["root", "inspect", "fallback", "attempt_timeout_ms"])]
+    follow: bool,
 
     /// Exact canonical connector ID; local installation is not required.
     #[arg(long)]
@@ -82,8 +92,8 @@ pub(crate) struct ConnectorStatePullArgs {
     attempt_timeout_ms: Option<u64>,
 
     /// Trusted root object ID, as 64 hexadecimal digits or objectid:<hex>.
-    #[arg(long)]
-    root: String,
+    #[arg(long, required_unless_present = "follow", conflicts_with = "follow")]
+    root: Option<String>,
 
     /// Exact instance authorized by the grants; omit only for unscoped state.
     #[arg(long)]
@@ -136,7 +146,7 @@ impl PullFailure {
         match self {
             Self::InvalidRequest => (
                 "invalid-state-pull-request",
-                "State pull requires exact canonical connector, zone and peer IDs, an exact root, a nonempty bounded grant ID and positive limits within host bounds.",
+                "State pull requires exact canonical connector, zone and peer IDs, a nonempty bounded grant ID and positive limits. Supply either an exact root or --follow; follow cannot be combined with inspection, fallback donors or an attempt timeout.",
                 CliExitCode::Validation,
             ),
             Self::InvalidRecovery => (
@@ -176,7 +186,7 @@ impl PullFailure {
             ),
             Self::Http(401 | 403) => (
                 "state-pull-denied",
-                "The host denied this state pull. Check the admin credential and both peers' exact-root grants.",
+                "The host denied this state pull. Check the admin credential and both peers' grants for the selected exact-root or follow mode.",
                 CliExitCode::PolicyDenied,
             ),
             Self::Http(_) => (
@@ -204,6 +214,9 @@ pub(crate) fn dispatch(
 ) -> Result<DispatchOutcome> {
     if args.inspect {
         return Ok(dispatch_inspection(args, explicit_host));
+    }
+    if args.follow {
+        return Ok(dispatch_follow(args, explicit_host));
     }
     let request = match prepare_request(args) {
         Ok(request) => request,
@@ -244,6 +257,52 @@ pub(crate) fn dispatch(
     }
 }
 
+fn dispatch_follow(args: &ConnectorStatePullArgs, explicit_host: Option<&str>) -> DispatchOutcome {
+    let request = match prepare_follow(args) {
+        Ok(request) => request,
+        Err(error) => return follow_failure(error, false),
+    };
+    let host = match resolve_host_config(explicit_host) {
+        Ok(Some(host)) => host,
+        Ok(None) => return follow_failure(PullFailure::MissingHost, false),
+        Err(_) => return follow_failure(PullFailure::InvalidHost, false),
+    };
+    let client = match HostAdminClient::new(&host.endpoint) {
+        Ok(client) => client,
+        Err(_) => return follow_failure(PullFailure::InvalidHost, false),
+    };
+    let token = match read_admin_token(args.admin_token_file.as_deref()) {
+        Ok(token) => token,
+        Err(error) => return follow_failure(error, false),
+    };
+    match follow(
+        &client,
+        &request,
+        &token,
+        Duration::from_millis(args.timeout_ms),
+    ) {
+        Ok(response) => {
+            let mut outcome = success(&host.endpoint, response);
+            outcome.payload["mode"] = json!("follow");
+            outcome.payload["one_shot"] = json!(true);
+            outcome.payload["discovery"] = json!({
+                "source": "authenticated-donor",
+                "root_frozen_for_transfer": true,
+                "current_head_after_transfer": "unconfirmed",
+            });
+            outcome
+        }
+        Err(error) => follow_failure(error, true),
+    }
+}
+
+fn follow_failure(error: PullFailure, attempted: bool) -> DispatchOutcome {
+    let mut outcome = failure(error, attempted);
+    outcome.payload["mode"] = json!("follow");
+    outcome.payload["one_shot"] = json!(true);
+    outcome
+}
+
 // Deliberately separate from mutating dispatch: no inspection failure may
 // fall through to a pull/recovery, and no read receipt may confirm an import.
 fn dispatch_inspection(
@@ -282,7 +341,11 @@ fn prepare_inspection(
     args: &ConnectorStatePullArgs,
 ) -> std::result::Result<ConnectorStateInspectionRequest, PullFailure> {
     // Also enforce the mode boundary for callers that bypass clap parsing.
-    if !args.inspect || !args.fallback.is_empty() || args.attempt_timeout_ms.is_some() {
+    if !args.inspect
+        || args.follow
+        || !args.fallback.is_empty()
+        || args.attempt_timeout_ms.is_some()
+    {
         return Err(PullFailure::InvalidRequest);
     }
     let request = ConnectorStateInspectionRequest {
@@ -410,6 +473,59 @@ fn inspection_failure(error: PullFailure, attempted: bool) -> DispatchOutcome {
 fn prepare_request(
     args: &ConnectorStatePullArgs,
 ) -> std::result::Result<ConnectorStatePullRequest, PullFailure> {
+    if args.follow {
+        return Err(PullFailure::InvalidRequest);
+    }
+    let authority = prepare_authority(args)?;
+    let root_object_id: ObjectId = args
+        .root
+        .as_deref()
+        .ok_or(PullFailure::InvalidRequest)?
+        .parse()
+        .map_err(|_| PullFailure::InvalidRequest)?;
+    let request = ConnectorStatePullRequest {
+        peer_node: authority.peer_node,
+        request: ConnectorStateExportRequest {
+            grant_id: authority.request.grant_id,
+            scope: authority.request.scope,
+            root_object_id,
+            limits: authority.request.limits,
+        },
+    };
+    request
+        .request
+        .to_json()
+        .map_err(|_| PullFailure::InvalidRequest)?;
+    let encoded = serde_json::to_vec(&request).map_err(|_| PullFailure::InvalidRequest)?;
+    if encoded.len() > MAX_CONNECTOR_STATE_EXPORT_REQUEST_BYTES {
+        return Err(PullFailure::InvalidRequest);
+    }
+    Ok(request)
+}
+
+fn prepare_follow(
+    args: &ConnectorStatePullArgs,
+) -> std::result::Result<ConnectorStateSyncRequest, PullFailure> {
+    if !args.follow
+        || args.inspect
+        || args.root.is_some()
+        || !args.fallback.is_empty()
+        || args.attempt_timeout_ms.is_some()
+    {
+        return Err(PullFailure::InvalidRequest);
+    }
+    let request = prepare_authority(args)?;
+    let encoded =
+        serde_json::to_vec(&json!({"sync": &request})).map_err(|_| PullFailure::InvalidRequest)?;
+    if encoded.len() > MAX_CONNECTOR_STATE_EXPORT_REQUEST_BYTES {
+        return Err(PullFailure::InvalidRequest);
+    }
+    Ok(request)
+}
+
+fn prepare_authority(
+    args: &ConnectorStatePullArgs,
+) -> std::result::Result<ConnectorStateSyncRequest, PullFailure> {
     let connector_id: ConnectorId = args
         .connector
         .parse()
@@ -422,20 +538,18 @@ fn prepare_request(
         .map(str::parse)
         .transpose()
         .map_err(|_| PullFailure::InvalidRequest)?;
-    let root_object_id: ObjectId = args.root.parse().map_err(|_| PullFailure::InvalidRequest)?;
     if args.timeout_ms == 0 || args.timeout_ms > MAX_PULL_TIMEOUT_MS {
         return Err(PullFailure::InvalidRequest);
     }
-    let request = ConnectorStatePullRequest {
+    let request = ConnectorStateSyncRequest {
         peer_node: peer.as_str().to_owned(),
-        request: ConnectorStateExportRequest {
+        request: ConnectorStateDiscoveryRequest {
             grant_id: args.grant.clone(),
             scope: ConnectorStateTransferScope {
                 connector_id,
                 zone_id,
                 instance_id,
             },
-            root_object_id,
             limits: ConnectorStateTransferLimits {
                 max_objects: args.max_objects,
                 max_canonical_bytes: args.max_canonical_bytes,
@@ -443,16 +557,12 @@ fn prepare_request(
             },
         },
     };
-    // Reuse the protocol's metadata and resource-limit validation, then also
-    // bound the complete operator wrapper before any host request is sent.
+    // Scope and limits share the same validation for exact-root and explicit
+    // follow authority. Neither mode silently upgrades the other's grant.
     request
         .request
         .to_json()
         .map_err(|_| PullFailure::InvalidRequest)?;
-    let encoded = serde_json::to_vec(&request).map_err(|_| PullFailure::InvalidRequest)?;
-    if encoded.len() > MAX_CONNECTOR_STATE_EXPORT_REQUEST_BYTES {
-        return Err(PullFailure::InvalidRequest);
-    }
     Ok(request)
 }
 
@@ -535,6 +645,37 @@ fn pull(
     let response: ConnectorStatePullResponse =
         serde_json::from_slice(&body).map_err(|_| PullFailure::InvalidResponse)?;
     validate_response(request, &response)?;
+    Ok(response)
+}
+
+fn follow(
+    client: &HostAdminClient,
+    request: &ConnectorStateSyncRequest,
+    token: &str,
+    timeout: Duration,
+) -> std::result::Result<ConnectorStatePullResponse, PullFailure> {
+    let body = post_pull(
+        client,
+        &request.request.scope.connector_id,
+        &json!({"sync": request}),
+        token,
+        timeout,
+    )?;
+    let response: ConnectorStatePullResponse =
+        serde_json::from_slice(&body).map_err(|_| PullFailure::InvalidResponse)?;
+    // The protected recipient discovers a root and freezes it before transfer.
+    // Verify every caller-supplied authority/resource binding; unlike exact-root
+    // pulls, the caller did not prescribe the discovered object ID.
+    let frozen = ConnectorStatePullRequest {
+        peer_node: request.peer_node.clone(),
+        request: ConnectorStateExportRequest {
+            grant_id: request.request.grant_id.clone(),
+            scope: request.request.scope.clone(),
+            root_object_id: response.root_object_id,
+            limits: request.request.limits,
+        },
+    };
+    validate_response(&frozen, &response)?;
     Ok(response)
 }
 
@@ -854,13 +995,14 @@ mod tests {
     fn args() -> ConnectorStatePullArgs {
         ConnectorStatePullArgs {
             inspect: false,
+            follow: false,
             connector: "fcp.test:request-response:v1".to_owned(),
             zone: "z:work".to_owned(),
             peer: "node-donor".to_owned(),
             grant: "grant-state-root".to_owned(),
             fallback: Vec::new(),
             attempt_timeout_ms: None,
-            root: "11".repeat(32),
+            root: Some("11".repeat(32)),
             instance: Some("inst-source".to_owned()),
             max_objects: 128,
             max_canonical_bytes: 65_536,
@@ -888,6 +1030,239 @@ mod tests {
         }
     }
 
+    fn follow_args() -> ConnectorStatePullArgs {
+        ConnectorStatePullArgs {
+            follow: true,
+            root: None,
+            ..args()
+        }
+    }
+
+    fn follow_cli() -> Vec<String> {
+        [
+            "fwc",
+            "--json",
+            "connector",
+            "state",
+            "pull",
+            "--follow",
+            "--connector",
+            "fcp.test:request-response:v1",
+            "--zone",
+            "z:work",
+            "--peer",
+            "node-donor",
+            "--grant",
+            "grant-state-root",
+            "--instance",
+            "inst-source",
+            "--max-objects",
+            "128",
+            "--max-canonical-bytes",
+            "65536",
+            "--max-wire-bytes",
+            "262144",
+            "--timeout-ms",
+            "2000",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+    }
+
+    #[test]
+    fn cli_follow_discovers_one_root_without_prior_root_or_secret_echo() {
+        let request = prepare_follow(&follow_args()).unwrap();
+        let mut receipt = response(&prepare_request(&args()).unwrap(), true);
+        receipt.root_object_id = "33".repeat(32).parse().unwrap();
+        let host = TestHost::start(Reply::Json(200, json!(receipt)));
+        let directory = tempfile::tempdir().unwrap();
+        let token_path = directory.path().join("private-follow-token");
+        std::fs::write(&token_path, "fixture-admin-secret\n").unwrap();
+        let mut arguments = follow_cli();
+        arguments.extend([
+            "--host".to_owned(),
+            host.endpoint.clone(),
+            "--admin-token-file".to_owned(),
+            token_path.to_string_lossy().into_owned(),
+        ]);
+        let outcome = crate::execute(&arguments).unwrap();
+        let captured = host.finish();
+        assert_eq!(captured.body, json!({"sync": request}));
+        assert_eq!(captured.body.as_object().unwrap().len(), 1);
+        assert!(
+            captured.body["sync"]["request"]
+                .get("root_object_id")
+                .is_none()
+        );
+        assert_eq!(
+            captured.line,
+            "POST /rpc/admin/connectors/fcp.test:request-response:v1/state/pull HTTP/1.1"
+        );
+        assert_eq!(
+            captured.headers["authorization"],
+            "Bearer fixture-admin-secret"
+        );
+        assert_eq!(captured.headers["x-fcp-zone"], "z:owner");
+        assert_eq!(outcome.exit_code, CliExitCode::Success.into());
+        let payload: Value = serde_json::from_str(&outcome.text).unwrap();
+        assert_eq!(payload["mode"], "follow");
+        assert_eq!(payload["one_shot"], true);
+        assert_eq!(payload["replica"], json!(receipt));
+        assert_eq!(payload["discovery"]["root_frozen_for_transfer"], true);
+        assert_eq!(
+            payload["discovery"]["current_head_after_transfer"],
+            "unconfirmed"
+        );
+        assert_eq!(payload["automatic_retry_allowed"], false);
+        assert_eq!(payload["connector_activated"], false);
+        assert_eq!(payload["lease_acquired"], false);
+        assert_eq!(payload["_truth_source"], "host");
+        assert!(!outcome.text.contains("fixture-admin-secret"));
+        assert!(!outcome.text.contains("private-follow-token"));
+    }
+
+    #[test]
+    fn follow_mode_requires_exclusive_authority_before_host_or_credential_access() {
+        for extra in [
+            vec![
+                "--root",
+                "1111111111111111111111111111111111111111111111111111111111111111",
+            ],
+            vec!["--inspect"],
+            vec!["--fallback", "node-backup=grant-backup"],
+            vec!["--attempt-timeout-ms", "100"],
+        ] {
+            let mut arguments = vec!["state-pull".to_owned()];
+            arguments.extend(follow_cli().into_iter().skip(5));
+            arguments.extend(extra.into_iter().map(str::to_owned));
+            let command = <ConnectorStatePullArgs as clap::Args>::augment_args(clap::Command::new(
+                "state-pull",
+            ));
+            assert_eq!(
+                command.try_get_matches_from(arguments).unwrap_err().kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+            );
+        }
+        let mut missing = follow_cli().into_iter().skip(6).collect::<Vec<_>>();
+        missing.insert(0, "state-pull".to_owned());
+        let command =
+            <ConnectorStatePullArgs as clap::Args>::augment_args(clap::Command::new("state-pull"));
+        assert_eq!(
+            command.try_get_matches_from(missing).unwrap_err().kind(),
+            clap::error::ErrorKind::MissingRequiredArgument,
+        );
+
+        for case in 0..10 {
+            let mut arguments = follow_args();
+            match case {
+                0 => arguments.root = args().root,
+                1 => arguments.inspect = true,
+                2 => arguments
+                    .fallback
+                    .push("node-backup=grant-backup".to_owned()),
+                3 => arguments.attempt_timeout_ms = Some(100),
+                4 => arguments.connector = "fcp.test/../../private".to_owned(),
+                5 => arguments.peer = "https://private.example".to_owned(),
+                6 => arguments.grant.clear(),
+                7 => arguments.max_objects = 0,
+                8 => arguments.max_wire_bytes = MAX_CONNECTOR_STATE_TRANSFER_WIRE_BYTES + 1,
+                _ => arguments.timeout_ms = 0,
+            }
+            assert_eq!(prepare_follow(&arguments), Err(PullFailure::InvalidRequest));
+            arguments.admin_token_file = Some(PathBuf::from("/not-opened/private-token"));
+            let outcome = dispatch(&arguments, Some("invalid-host-private-value")).unwrap();
+            assert_eq!(outcome.exit_code, CliExitCode::Validation);
+            assert_eq!(outcome.payload["automatic_retry_allowed"], false);
+            assert!(!outcome.payload.to_string().contains("private"));
+        }
+        assert_eq!(prepare_follow(&args()), Err(PullFailure::InvalidRequest));
+        assert_eq!(
+            prepare_request(&follow_args()),
+            Err(PullFailure::InvalidRequest)
+        );
+    }
+
+    #[test]
+    fn follow_validates_discovered_root_scope_authority_and_resource_receipt() {
+        let request = prepare_follow(&follow_args()).unwrap();
+        let valid = json!(response(&prepare_request(&args()).unwrap(), true));
+        let mut invalid = Vec::new();
+        for (field, value) in [
+            ("schema_version", json!("wrong-schema")),
+            ("peer_node", json!("node-other")),
+            ("grant_id", json!("other-grant")),
+            ("root_object_id", json!("latest")),
+            ("root_object_id", json!(null)),
+            ("object_count", json!(0)),
+            ("object_count", json!(129)),
+            ("canonical_bytes", json!(0)),
+            ("canonical_bytes", json!(65_537)),
+            ("wire_bytes", json!(0)),
+            ("wire_bytes", json!(262_145)),
+            ("replica_only", json!(false)),
+            ("raw_state", json!("reflected-private-state")),
+        ] {
+            let mut body = valid.clone();
+            body[field] = value;
+            invalid.push(body);
+        }
+        for (field, value) in [
+            ("connector_id", json!("fcp.other:request-response:v1")),
+            ("zone_id", json!("z:private")),
+            ("instance_id", json!(null)),
+        ] {
+            let mut body = valid.clone();
+            body["scope"][field] = value;
+            invalid.push(body);
+        }
+        for body in invalid {
+            let host = TestHost::start(Reply::Json(200, body));
+            let client = HostAdminClient::new(&host.endpoint).unwrap();
+            assert_eq!(
+                follow(
+                    &client,
+                    &request,
+                    "fixture-admin-secret",
+                    Duration::from_secs(2)
+                ),
+                Err(PullFailure::InvalidResponse),
+            );
+            assert_eq!(host.finish().body, json!({"sync": &request}));
+        }
+        let outcome = follow_failure(PullFailure::InvalidResponse, true);
+        assert_eq!(outcome.payload["mode"], "follow");
+        assert_eq!(outcome.payload["transfer_outcome"], "unknown");
+        assert_eq!(outcome.payload["automatic_retry_allowed"], false);
+        assert!(outcome.payload.get("replica").is_none());
+    }
+
+    #[test]
+    fn follow_stops_after_uncertain_recipient_response() {
+        let request = prepare_follow(&follow_args()).unwrap();
+        for reply in [Reply::Disconnect, Reply::Stalled] {
+            let host = TestHost::start(reply);
+            let client = HostAdminClient::new(&host.endpoint).unwrap();
+            let error = follow(
+                &client,
+                &request,
+                "fixture-admin-secret",
+                Duration::from_millis(200),
+            )
+            .unwrap_err();
+            assert!(matches!(
+                error,
+                PullFailure::Transport | PullFailure::Timeout
+            ));
+            assert_eq!(host.finish().body, json!({"sync": &request}));
+            let outcome = follow_failure(error, true);
+            assert_eq!(outcome.payload["transfer_outcome"], "unknown");
+            assert_eq!(outcome.payload["automatic_retry_allowed"], false);
+            assert!(outcome.payload.get("discovery").is_none());
+            assert!(outcome.payload.get("replica").is_none());
+        }
+    }
+
     #[test]
     fn cli_pull_reaches_protected_route_without_connector_discovery_or_secret_echo() {
         let request = prepare_request(&args()).unwrap();
@@ -912,7 +1287,7 @@ mod tests {
             "--grant".to_owned(),
             "grant-state-root".to_owned(),
             "--root".to_owned(),
-            format!("objectid:{}", args().root),
+            format!("objectid:{}", args().root.unwrap()),
             "--instance".to_owned(),
             "inst-source".to_owned(),
             "--max-objects".to_owned(),
@@ -941,7 +1316,7 @@ mod tests {
         assert_eq!(captured.body, json!(request));
         assert_eq!(outcome.exit_code, CliExitCode::Success.into());
         assert_eq!(payload["_truth_source"], "host");
-        assert_eq!(payload["replica"]["root_object_id"], args().root);
+        assert_eq!(payload["replica"]["root_object_id"], args().root.unwrap());
         assert_eq!(payload["replica"]["replica_root_published"], true);
         assert_eq!(payload["connector_activated"], false);
         assert_eq!(payload["lease_acquired"], false);
@@ -1117,7 +1492,7 @@ mod tests {
         invalid.peer = "https://untrusted.example".to_owned();
         assert_eq!(prepare_request(&invalid), Err(PullFailure::InvalidRequest));
         let mut invalid = args();
-        invalid.root = "latest".to_owned();
+        invalid.root = Some("latest".to_owned());
         assert_eq!(prepare_request(&invalid), Err(PullFailure::InvalidRequest));
         let mut invalid = args();
         invalid.grant = "x".repeat(513);
@@ -1369,7 +1744,7 @@ mod tests {
             "--max-canonical-bytes", "65536", "--max-wire-bytes", "262144",
         ].into_iter().map(str::to_owned).collect();
         arguments.extend([
-            "--host".to_owned(), host.endpoint.clone(), "--root".to_owned(), args().root,
+            "--host".to_owned(), host.endpoint.clone(), "--root".to_owned(), args().root.unwrap(),
             "--admin-token-file".to_owned(), token_path.to_string_lossy().into_owned(),
         ]);
         let outcome = crate::execute(&arguments).unwrap();
@@ -1478,7 +1853,7 @@ mod tests {
             "--max-canonical-bytes", "65536", "--max-wire-bytes", "262144",
             "--timeout-ms", "2000",
         ].into_iter().map(str::to_owned).collect::<Vec<_>>();
-        arguments.extend(["--root".to_owned(), args().root]);
+        arguments.extend(["--root".to_owned(), args().root.unwrap()]);
         arguments
     }
 
@@ -1589,7 +1964,7 @@ mod tests {
     fn inspection_validates_authority_and_limits_before_any_host_access() {
         let mut invalid = Vec::new();
         let mut arguments = inspection_args();
-        arguments.root = "latest".to_owned();
+        arguments.root = Some("latest".to_owned());
         invalid.push(arguments);
         let mut arguments = inspection_args();
         arguments.peer = "https://untrusted.example/private".to_owned();
