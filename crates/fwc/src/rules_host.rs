@@ -7,8 +7,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, Datelike, Utc};
 use fcp_core::{EventEnvelope, InvokeResponse, InvokeStatus, Provenance, RequestId, SafetyTier};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 
 use crate::invocation_cmd::{LookupFailure, query_invocation, read_admin_token};
@@ -17,8 +18,9 @@ use crate::pipe::budget::ExecutionBudget;
 use crate::reactive_rules::Rule;
 use crate::rules_cmd::{
     self, ExecutionScope, InvocationResult, RuleEventBatch, RuleEventSource, RuleExecutor,
-    RulePollingSource, RuleReconciler, RulesArgs, RulesExecutionOptions, RulesPollOptions,
-    RulesReconcileOptions, has_uncertain_results,
+    RulePollingSource, RuleReconciler, RuleScheduleSource, RulesArgs, RulesExecutionOptions,
+    RulesPollOptions, RulesReconcileOptions, RulesScheduleOptions, ScheduleDefinition,
+    SchedulePage, ScheduleSourceScope, has_uncertain_results,
 };
 use crate::webhook_events::{self, PollStart, WebhookFailure, WebhookPollPage, WebhookSourceScope};
 use crate::{
@@ -48,14 +50,33 @@ pub(crate) fn dispatch(args: &RulesArgs, explicit_host: Option<&str>) -> Result<
             let host = resolve_host_config(explicit_host)?
                 .context("live rules require a configured host or --host")?;
             let mut executor = HostRuleExecutor::new(host, options)?;
-            if let Some(options) = args.poll_options() {
+            if let Some(options) = args.schedule_options() {
+                let mut source = ScheduleRuleSource::new(&executor.host, options)?;
+                if let Some(budget) = budget {
+                    source.budget = budget;
+                    rules_cmd::watch(args, started, |batch, budget| {
+                        let mut next = HostRuleExecutor::new(
+                            executor.host.clone(),
+                            batch
+                                .execution_options()
+                                .context("missing rule action options")?,
+                        )?
+                        .with_budget(budget);
+                        rules_cmd::schedule(batch, &mut next, &mut source)
+                    })
+                } else {
+                    rules_cmd::schedule(args, &mut executor, &mut source)
+                }
+            } else if let Some(options) = args.poll_options() {
                 let mut source = WebhookRuleSource::new(&executor.host, options)?;
                 if let Some(budget) = budget {
                     source.budget = budget;
                     rules_cmd::watch(args, started, |batch, budget| {
                         let mut next = HostRuleExecutor::new(
                             executor.host.clone(),
-                            batch.execution_options().context("missing rule action options")?,
+                            batch
+                                .execution_options()
+                                .context("missing rule action options")?,
                         )?
                         .with_budget(budget);
                         rules_cmd::poll(batch, &mut next, &mut source)
@@ -92,7 +113,9 @@ pub(crate) fn dispatch(args: &RulesArgs, explicit_host: Option<&str>) -> Result<
                     rules_cmd::watch(args, started, |batch, budget| {
                         let mut next = HostRuleExecutor::new(
                             executor.host.clone(),
-                            batch.execution_options().context("missing rule action options")?,
+                            batch
+                                .execution_options()
+                                .context("missing rule action options")?,
                         )?
                         .with_budget(budget);
                         rules_cmd::consume(batch, &mut next, &mut source)
@@ -140,17 +163,20 @@ pub(crate) fn dispatch(args: &RulesArgs, explicit_host: Option<&str>) -> Result<
             )
         }
         Err(error) => {
-            let (kind, exit_code) = if let Some(failure) = error.downcast_ref::<WebhookFailure>() {
-                (failure.details().0, webhook_failure_exit(*failure))
-            } else if let Some(failure) = error.downcast_ref::<StreamFailure>() {
-                let (kind, _, code) = failure.details();
-                (kind, code)
-            } else if let Some(failure) = error.downcast_ref::<LookupFailure>() {
-                let (kind, _, code) = failure.description();
-                (kind, code)
-            } else {
-                ("rules-request-failed", CliExitCode::Validation)
-            };
+            let (kind, exit_code) =
+                if let Some(failure) = error.downcast_ref::<ScheduleSourceFailure>() {
+                    (failure.details().0, webhook_failure_exit(failure.0))
+                } else if let Some(failure) = error.downcast_ref::<WebhookFailure>() {
+                    (failure.details().0, webhook_failure_exit(*failure))
+                } else if let Some(failure) = error.downcast_ref::<StreamFailure>() {
+                    let (kind, _, code) = failure.details();
+                    (kind, code)
+                } else if let Some(failure) = error.downcast_ref::<LookupFailure>() {
+                    let (kind, _, code) = failure.description();
+                    (kind, code)
+                } else {
+                    ("rules-request-failed", CliExitCode::Validation)
+                };
             (
                 json!({"status": "error", "command": "rules",
                     "error": {"type": kind, "message": error.to_string()}}),
@@ -415,6 +441,275 @@ impl RulePollingSource for WebhookRuleSource {
         source_remaining(started, timeout)?;
         Ok(page)
     }
+}
+
+const SCHEDULE_OCCURRENCES_OPERATION: &str = "cron.schedules.occurrences";
+const SCHEDULE_SOURCE_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// The source read uses its own capability and exact connector identity. The
+/// returned schedule definition and occurrence window come from one host call;
+/// no separate metadata read can race a schedule edit.
+struct ScheduleRuleSource {
+    scope: ScheduleSourceScope,
+    client: HostAdminClient,
+    auth: ResolvedLiveAuth,
+    lease_seq: Option<u64>,
+    timeout: Duration,
+    budget: ExecutionBudget,
+}
+
+impl ScheduleRuleSource {
+    fn new(host: &ResolvedHostConfig, options: &RulesScheduleOptions) -> Result<Self> {
+        let invalid = ScheduleSourceFailure(WebhookFailure::InvalidRequest);
+        let connector = options
+            .connector
+            .parse::<fcp_core::ConnectorId>()
+            .map_err(|_| invalid)?;
+        if !(connector.as_str() == "fcp.cron" || connector.as_str().starts_with("fcp.cron:"))
+            || options.schedule_id.is_empty()
+            || options.schedule_id.len() > 512
+            || options.schedule_id.trim() != options.schedule_id
+            || options.schedule_id.chars().any(char::is_control)
+            || !(1..=60).contains(&options.source_timeout_seconds)
+        {
+            return Err(invalid.into());
+        }
+        let zone = options
+            .source_zone
+            .parse::<fcp_core::ZoneId>()
+            .map_err(|_| invalid)?;
+        let endpoint = canonical_host(&host.endpoint).map_err(|_| invalid)?;
+        let auth = resolve_live_auth(&LiveAuthArgs {
+            capability_token_file: Some(options.source_capability_token_file.clone()),
+            holder_key_file: options.source_holder_key_file.clone(),
+            ..LiveAuthArgs::default()
+        })
+        .map_err(|_| ScheduleSourceFailure(WebhookFailure::Credential))?;
+        let client = HostAdminClient::new(&endpoint)
+            .map_err(|_| ScheduleSourceFailure(WebhookFailure::Transport))?;
+        Ok(Self {
+            scope: ScheduleSourceScope {
+                host: endpoint,
+                connector: connector.to_string(),
+                zone: zone.to_string(),
+                schedule_id: options.schedule_id.clone(),
+            },
+            client,
+            auth,
+            lease_seq: options.source_lease_seq,
+            timeout: Duration::from_secs(options.source_timeout_seconds),
+            budget: ExecutionBudget::start(None, Instant::now()),
+        })
+    }
+}
+
+impl RuleScheduleSource for ScheduleRuleSource {
+    fn scope(&self) -> &ScheduleSourceScope {
+        &self.scope
+    }
+
+    fn poll(
+        &mut self,
+        after: DateTime<Utc>,
+        through: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<SchedulePage> {
+        let invalid = ScheduleSourceFailure(WebhookFailure::InvalidRequest);
+        if !(1..=65).contains(&limit)
+            || through < after
+            || !(0..=9999).contains(&after.year())
+            || !(0..=9999).contains(&through.year())
+        {
+            return Err(invalid.into());
+        }
+        let started = Instant::now();
+        let timeout = self
+            .budget
+            .preflight_timeout(self.timeout, started)
+            .map_err(|_| ScheduleSourceFailure(WebhookFailure::Timeout))?;
+        let request_id = RequestId::new(format!("req_cron_schedule_{}", uuid::Uuid::new_v4()));
+        let mut request = HostGuardedInvokeRequest {
+            max_safety_tier: SafetyTier::Safe,
+            request: InvokeRequest {
+                r#type: "invoke".to_owned(),
+                id: request_id.clone(),
+                connector_id: self.scope.connector.parse().map_err(|_| invalid)?,
+                operation: SCHEDULE_OCCURRENCES_OPERATION
+                    .parse()
+                    .map_err(|_| invalid)?,
+                zone_id: self.scope.zone.parse().map_err(|_| invalid)?,
+                input: json!({
+                    "schedule_id": self.scope.schedule_id,
+                    "after": after.to_rfc3339(),
+                    "through": through.to_rfc3339(),
+                    "limit": limit,
+                    "include_schedule": true,
+                }),
+                capability_token: self.auth.capability_token.clone(),
+                holder_proof: self
+                    .auth
+                    .holder_proof_for(&request_id, SCHEDULE_OCCURRENCES_OPERATION)
+                    .map_err(|_| ScheduleSourceFailure(WebhookFailure::Credential))?,
+                context: None,
+                // A new read identity lets an empty window become nonempty on
+                // the next poll, without borrowing any action idempotency key.
+                idempotency_key: Some(format!("cron-schedule:{request_id}")),
+                lease_seq: self.lease_seq,
+                deadline_ms: Some(u64::try_from(timeout.as_millis()).map_err(|_| invalid)?),
+                correlation_id: None,
+                provenance: None,
+                approval_tokens: Vec::new(),
+            },
+        };
+        let preflight: HostPreflightResponse = webhook_source_post(
+            &self.client,
+            "/rpc/preflight/guarded",
+            &request,
+            source_remaining(started, timeout).map_err(schedule_source_error)?,
+            WEBHOOK_SOURCE_ENVELOPE_BYTES,
+        )
+        .map_err(schedule_source_error)?;
+        if !preflight.allowed {
+            return Err(ScheduleSourceFailure(WebhookFailure::Denied).into());
+        }
+        let remaining = source_remaining(started, timeout).map_err(schedule_source_error)?;
+        request.request.deadline_ms =
+            Some(u64::try_from(remaining.as_millis()).map_err(|_| invalid)?);
+        let response: InvokeResponse = webhook_source_post(
+            &self.client,
+            "/rpc/invoke/guarded",
+            &request,
+            remaining,
+            SCHEDULE_SOURCE_RESPONSE_BYTES,
+        )
+        .map_err(schedule_source_error)?;
+        source_remaining(started, timeout).map_err(schedule_source_error)?;
+        if response.r#type != "response" || response.id != request_id {
+            return Err(ScheduleSourceFailure(WebhookFailure::InvalidResponse).into());
+        }
+        let value = match (response.status, response.result, response.error) {
+            (InvokeStatus::Ok, Some(value), None) => value,
+            (InvokeStatus::Error, None, Some(error)) => {
+                return Err(ScheduleSourceFailure(WebhookFailure::from_fcp_error(&error)).into());
+            }
+            _ => return Err(ScheduleSourceFailure(WebhookFailure::InvalidResponse).into()),
+        };
+        let page = decode_schedule_page(&self.scope, after, through, limit, value)?;
+        source_remaining(started, timeout).map_err(schedule_source_error)?;
+        Ok(page)
+    }
+}
+
+fn decode_schedule_page(
+    scope: &ScheduleSourceScope,
+    after: DateTime<Utc>,
+    through: DateTime<Utc>,
+    limit: u32,
+    value: serde_json::Value,
+) -> Result<SchedulePage> {
+    #[derive(Deserialize)]
+    struct Response {
+        schedule_id: String,
+        enabled: bool,
+        schedule: ScheduleDefinition,
+        occurrences: Vec<DateTime<Utc>>,
+    }
+
+    let invalid = ScheduleSourceFailure(WebhookFailure::InvalidResponse);
+    let response: Response = serde_json::from_value(value).map_err(|_| invalid)?;
+    if response.schedule_id != scope.schedule_id
+        || response.schedule.id != scope.schedule_id
+        || response.enabled != response.schedule.enabled
+        || (!response.enabled && !response.occurrences.is_empty())
+        || response.occurrences.len() > limit as usize
+        || response
+            .schedule
+            .payload
+            .as_ref()
+            .is_some_and(|payload| !payload.is_object())
+    {
+        return Err(invalid.into());
+    }
+    let mut previous = after;
+    for occurrence in &response.occurrences {
+        if *occurrence <= previous
+            || *occurrence > through
+            || occurrence.timestamp() % 60 != 0
+            || occurrence.timestamp_subsec_nanos() != 0
+        {
+            return Err(invalid.into());
+        }
+        previous = *occurrence;
+    }
+    Ok(SchedulePage {
+        schedule: response.schedule,
+        occurrences: response.occurrences,
+    })
+}
+
+/// Share bounded source transport without exposing webhook-specific or remote
+/// diagnostics to scheduled-rule callers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ScheduleSourceFailure(WebhookFailure);
+
+impl ScheduleSourceFailure {
+    const fn details(self) -> (&'static str, &'static str) {
+        match self.0 {
+            WebhookFailure::InvalidRequest => (
+                "schedule-source-invalid-request",
+                "invalid Cron schedule source scope, window or polling bounds",
+            ),
+            WebhookFailure::Credential => (
+                "schedule-source-credentials",
+                "could not load Cron schedule read authority",
+            ),
+            WebhookFailure::Transport | WebhookFailure::Http(300..=399) => (
+                "schedule-source-transport",
+                "could not communicate with the selected Cron schedule host",
+            ),
+            WebhookFailure::Timeout => (
+                "schedule-source-timeout",
+                "Cron schedule source deadline expired",
+            ),
+            WebhookFailure::InvalidResponse => (
+                "schedule-source-invalid-response",
+                "Cron schedule source returned an invalid or mismatched response",
+            ),
+            WebhookFailure::ResponseTooLarge | WebhookFailure::PageTooLarge => (
+                "schedule-source-response-too-large",
+                "Cron schedule source response exceeded its bounded size",
+            ),
+            WebhookFailure::Denied | WebhookFailure::Http(401 | 403) => (
+                "schedule-source-denied",
+                "Cron schedule read was denied by source admission",
+            ),
+            WebhookFailure::Http(_)
+            | WebhookFailure::ReplayGap
+            | WebhookFailure::CursorExpired
+            | WebhookFailure::SourceUnavailable => (
+                "schedule-source-unavailable",
+                "Cron schedule source is unavailable",
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for ScheduleSourceFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.details().1)
+    }
+}
+
+impl std::error::Error for ScheduleSourceFailure {}
+
+fn schedule_source_error(error: anyhow::Error) -> anyhow::Error {
+    ScheduleSourceFailure(
+        error
+            .downcast_ref::<WebhookFailure>()
+            .copied()
+            .unwrap_or(WebhookFailure::SourceUnavailable),
+    )
+    .into()
 }
 
 fn source_remaining(started: Instant, timeout: Duration) -> Result<Duration> {
@@ -1468,6 +1763,268 @@ mod tests {
                 Some(&WebhookFailure::Denied)
             );
             assert!(!error.to_string().contains("private-source-policy-detail"));
+            server.join().unwrap();
+        }
+    }
+
+    fn schedule_fixture() -> serde_json::Value {
+        json!({
+            "schedule_id": "daily-digest",
+            "enabled": true,
+            "schedule": {
+                "id": "daily-digest", "name": "Digest", "expression": "* * * * *",
+                "target_operation": "test.notify", "payload": {"channel": "work"},
+                "enabled": true, "created_at": "2026-01-01T00:00:00Z",
+            },
+            "occurrences": ["2026-01-01T00:01:00Z", "2026-01-01T00:02:00Z"],
+        })
+    }
+
+    fn schedule_source_fixture(client: HostAdminClient) -> ScheduleRuleSource {
+        ScheduleRuleSource {
+            scope: ScheduleSourceScope {
+                host: client.endpoint.clone(),
+                connector: "fcp.cron:scheduling:1.0.0".into(),
+                zone: "z:work".into(),
+                schedule_id: "daily-digest".into(),
+            },
+            client,
+            auth: ResolvedLiveAuth::for_test_token(fcp_core::CapabilityToken::test_token()),
+            lease_seq: Some(17),
+            timeout: Duration::from_secs(2),
+            budget: ExecutionBudget::start(None, Instant::now()),
+        }
+    }
+
+    fn schedule_http_server<F>(
+        count: usize,
+        mut respond: F,
+    ) -> (HostAdminClient, std::thread::JoinHandle<()>)
+    where
+        F: FnMut(usize, &str, serde_json::Value) -> serde_json::Value + Send + 'static,
+    {
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client =
+            HostAdminClient::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = std::thread::spawn(move || {
+            for index in 0..count {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let (path, body) = {
+                    let mut reader = BufReader::new(&mut socket);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let path = line.split_whitespace().nth(1).unwrap().to_owned();
+                    assert!(line.starts_with("POST /rpc/"));
+                    let mut length = None;
+                    let mut header_bytes = line.len();
+                    loop {
+                        line.clear();
+                        assert!(reader.read_line(&mut line).unwrap() > 0);
+                        header_bytes += line.len();
+                        assert!(header_bytes < 64 * 1024);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.eq_ignore_ascii_case("content-length")
+                        {
+                            length = Some(value.trim().parse::<usize>().unwrap());
+                        }
+                    }
+                    let length = length.unwrap();
+                    assert!(length <= WEBHOOK_SOURCE_ENVELOPE_BYTES);
+                    let mut bytes = vec![0; length];
+                    reader.read_exact(&mut bytes).unwrap();
+                    (path, serde_json::from_slice(&bytes).unwrap())
+                };
+                let body = serde_json::to_vec(&respond(index, &path, body)).unwrap();
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len(),
+                )
+                .unwrap();
+                socket.write_all(&body).unwrap();
+            }
+        });
+        (client, server)
+    }
+
+    #[test]
+    fn schedule_source_uses_guarded_read_authority_and_fresh_correlated_polls() {
+        let capability = fcp_core::CapabilityToken::test_token();
+        let expected_capability = serde_json::to_value(&capability).unwrap();
+        let mut previous = None::<InvokeRequest>;
+        let mut read_ids = BTreeSet::new();
+        let (client, server) = schedule_http_server(4, move |index, path, body| {
+            let guarded: HostGuardedInvokeRequest = serde_json::from_value(body).unwrap();
+            assert_eq!(guarded.max_safety_tier, SafetyTier::Safe);
+            let request = guarded.request;
+            assert_eq!(request.connector_id.as_str(), "fcp.cron:scheduling:1.0.0");
+            assert_eq!(request.zone_id.as_str(), "z:work");
+            assert_eq!(request.operation.as_str(), SCHEDULE_OCCURRENCES_OPERATION);
+            assert_eq!(
+                serde_json::to_value(&request.capability_token).unwrap(),
+                expected_capability
+            );
+            assert!(request.approval_tokens.is_empty());
+            assert!(request.context.is_none());
+            assert!(request.provenance.is_none());
+            assert_eq!(request.lease_seq, Some(17));
+            assert_eq!(
+                request.input,
+                json!({
+                    "schedule_id": "daily-digest", "after": "2026-01-01T00:00:00+00:00",
+                    "through": "2026-01-01T00:02:00+00:00", "limit": 65,
+                    "include_schedule": true,
+                })
+            );
+            assert!(matches!(request.deadline_ms, Some(1..=2000)));
+            if index % 2 == 0 {
+                assert_eq!(path, "/rpc/preflight/guarded");
+                assert!(read_ids.insert(request.id.to_string()));
+                assert_eq!(
+                    request.idempotency_key,
+                    Some(format!("cron-schedule:{}", request.id))
+                );
+                previous = Some(request);
+                serde_json::to_value(HostPreflightResponse::allowed()).unwrap()
+            } else {
+                assert_eq!(path, "/rpc/invoke/guarded");
+                let preflight = previous.take().unwrap();
+                assert_eq!(request.id, preflight.id);
+                assert_eq!(request.idempotency_key, preflight.idempotency_key);
+                assert!(request.deadline_ms <= preflight.deadline_ms);
+                serde_json::to_value(InvokeResponse::ok(request.id, schedule_fixture())).unwrap()
+            }
+        });
+        let mut source = schedule_source_fixture(client);
+        source.auth = ResolvedLiveAuth::for_test_token(capability);
+        let after = "2026-01-01T00:00:00Z".parse().unwrap();
+        let through = "2026-01-01T00:02:00Z".parse().unwrap();
+        for _ in 0..2 {
+            let page = source.poll(after, through, 65).unwrap();
+            assert_eq!(page.schedule.id, source.scope().schedule_id);
+            assert_eq!(page.occurrences.len(), 2);
+            assert_eq!(page.occurrences[1], through);
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn schedule_source_rejects_mismatched_snapshots_and_occurrence_windows() {
+        let source = schedule_source_fixture(HostAdminClient::new("http://127.0.0.1:1").unwrap());
+        let after = "2026-01-01T00:00:00Z".parse().unwrap();
+        let through = "2026-01-01T00:02:00Z".parse().unwrap();
+        for (pointer, replacement) in [
+            ("/schedule_id", json!("other")),
+            ("/schedule/id", json!("other")),
+            ("/enabled", json!(false)),
+            ("/schedule/enabled", json!(false)),
+            ("/schedule/payload", json!("private-invalid-payload")),
+            ("/schedule", json!(null)),
+            ("/occurrences", json!(["2026-01-01T00:00:00Z"])),
+            ("/occurrences", json!(["2026-01-01T00:03:00Z"])),
+            ("/occurrences", json!(["2026-01-01T00:01:01Z"])),
+            ("/occurrences", json!(["2026-01-01T00:01:00.000001Z"])),
+            (
+                "/occurrences",
+                json!(["2026-01-01T00:01:00Z", "2026-01-01T00:01:00Z"]),
+            ),
+            (
+                "/occurrences",
+                json!(["2026-01-01T00:02:00Z", "2026-01-01T00:01:00Z"]),
+            ),
+        ] {
+            let mut value = schedule_fixture();
+            *value.pointer_mut(pointer).unwrap() = replacement;
+            let error = decode_schedule_page(source.scope(), after, through, 2, value).unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<ScheduleSourceFailure>(),
+                Some(&ScheduleSourceFailure(WebhookFailure::InvalidResponse)),
+            );
+            assert!(!error.to_string().contains("private-"));
+        }
+        assert!(
+            decode_schedule_page(source.scope(), after, through, 1, schedule_fixture()).is_err()
+        );
+        let mut disabled = schedule_fixture();
+        disabled["enabled"] = json!(false);
+        disabled["schedule"]["enabled"] = json!(false);
+        assert!(decode_schedule_page(source.scope(), after, through, 2, disabled.clone()).is_err());
+        disabled["occurrences"] = json!([]);
+        assert!(
+            decode_schedule_page(source.scope(), after, through, 2, disabled)
+                .unwrap()
+                .occurrences
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn schedule_source_stops_on_denial_expired_budget_and_mismatched_envelopes() {
+        let after = "2026-01-01T00:00:00Z".parse().unwrap();
+        let through = "2026-01-01T00:02:00Z".parse().unwrap();
+        let (client, server) = schedule_http_server(1, |_, path, _| {
+            assert_eq!(path, "/rpc/preflight/guarded");
+            serde_json::to_value(HostPreflightResponse::denied("private-policy-detail")).unwrap()
+        });
+        let error = schedule_source_fixture(client)
+            .poll(after, through, 2)
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ScheduleSourceFailure>(),
+            Some(&ScheduleSourceFailure(WebhookFailure::Denied)),
+        );
+        assert!(!error.to_string().contains("private-"));
+        server.join().unwrap();
+
+        let mut expired =
+            schedule_source_fixture(HostAdminClient::new("http://127.0.0.1:1").unwrap());
+        expired.budget = ExecutionBudget::start(
+            Some(1),
+            Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
+        );
+        let error = expired.poll(after, through, 2).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ScheduleSourceFailure>(),
+            Some(&ScheduleSourceFailure(WebhookFailure::Timeout)),
+        );
+
+        for (field, replacement) in [
+            ("id", json!("wrong-request")),
+            ("type", json!("private-unexpected-message")),
+            ("result", json!(null)),
+        ] {
+            let (client, server) = schedule_http_server(2, move |index, path, body| {
+                if index == 0 {
+                    assert_eq!(path, "/rpc/preflight/guarded");
+                    serde_json::to_value(HostPreflightResponse::allowed()).unwrap()
+                } else {
+                    assert_eq!(path, "/rpc/invoke/guarded");
+                    let request: HostGuardedInvokeRequest = serde_json::from_value(body).unwrap();
+                    let mut response = serde_json::to_value(InvokeResponse::ok(
+                        request.request.id,
+                        schedule_fixture(),
+                    ))
+                    .unwrap();
+                    response[field] = replacement.clone();
+                    response
+                }
+            });
+            let error = schedule_source_fixture(client)
+                .poll(after, through, 2)
+                .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<ScheduleSourceFailure>(),
+                Some(&ScheduleSourceFailure(WebhookFailure::InvalidResponse)),
+            );
+            assert!(!error.to_string().contains("private-"));
             server.join().unwrap();
         }
     }

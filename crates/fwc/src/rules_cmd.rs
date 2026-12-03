@@ -22,6 +22,12 @@ use crate::reactive_rules::{
 use crate::pipe::budget::ExecutionBudget;
 use crate::webhook_events::{PollStart, WEBHOOK_EVENT_TOPIC, WebhookPollPage, WebhookSourceScope};
 
+mod schedule;
+pub(crate) use schedule::{
+    RuleScheduleSource, RulesScheduleOptions, ScheduleDefinition, SchedulePage, ScheduleSourceScope,
+    run as schedule,
+};
+
 const MAX_RULES_BYTES: u64 = 1024 * 1024;
 const MAX_EVENTS_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_EVENT_BYTES: usize = 256 * 1024;
@@ -87,6 +93,8 @@ enum RulesCommand {
     Consume(RulesConsumeOptions),
     /// Process one webhook page and commit its cursor only after every action succeeds.
     Poll(RulesPollOptions),
+    /// Execute a bounded page of due Cron occurrences with durable replay protection.
+    Schedule(RulesScheduleOptions),
     /// Watch a source for a finite number of batches with durable replay protection.
     Watch(RulesWatchOptions),
     /// Settle one uncertain action only from matching durable host completion evidence.
@@ -114,6 +122,8 @@ enum RulesWatchSource {
     Poll(RulesPollOptions),
     /// Poll an existing native stream and acknowledge each settled prefix.
     Consume(RulesConsumeOptions),
+    /// Execute due Cron occurrences while retaining the same durable consumer.
+    Schedule(RulesScheduleOptions),
 }
 
 impl RulesWatchOptions {
@@ -301,6 +311,17 @@ impl RulesArgs {
         }
     }
 
+    pub(crate) fn schedule_options(&self) -> Option<&RulesScheduleOptions> {
+        match &self.command {
+            RulesCommand::Schedule(options) => Some(options),
+            RulesCommand::Watch(RulesWatchOptions {
+                source: RulesWatchSource::Schedule(options),
+                ..
+            }) => Some(options),
+            _ => None,
+        }
+    }
+
     pub(crate) fn reconcile_options(&self) -> Option<&RulesReconcileOptions> {
         match &self.command {
             RulesCommand::Reconcile(options) => Some(options),
@@ -313,9 +334,11 @@ impl RulesArgs {
             RulesCommand::Run(options) if !options.dry_run => Some(&options.execution),
             RulesCommand::Consume(options) => Some(&options.execution),
             RulesCommand::Poll(options) => Some(&options.execution),
+            RulesCommand::Schedule(options) => Some(&options.execution),
             RulesCommand::Watch(options) => Some(match &options.source {
                 RulesWatchSource::Poll(options) => &options.execution,
                 RulesWatchSource::Consume(options) => &options.execution,
+                RulesWatchSource::Schedule(options) => &options.execution,
             }),
             _ => None,
         }
@@ -486,6 +509,7 @@ pub(crate) fn dispatch(args: &RulesArgs) -> Result<RulesOutput> {
         RulesCommand::Run(_) => anyhow::bail!("live rules require the host execution bridge"),
         RulesCommand::Consume(_) => anyhow::bail!("stream rules require the native stream bridge"),
         RulesCommand::Poll(_) => anyhow::bail!("webhook rules require the polling source bridge"),
+        RulesCommand::Schedule(_) => anyhow::bail!("scheduled rules require the Cron source bridge"),
         RulesCommand::Watch(_) => anyhow::bail!("rules watch requires the live source bridge"),
         RulesCommand::Reconcile(_) => {
             anyhow::bail!("rule reconciliation requires the host evidence bridge")
@@ -543,6 +567,13 @@ pub(crate) fn watch(
                 RulesCommand::Poll(options)
             }
             RulesWatchSource::Consume(options) => RulesCommand::Consume(options.clone()),
+            RulesWatchSource::Schedule(options) => {
+                let mut options = options.clone();
+                if index > 0 {
+                    options.after = None;
+                }
+                RulesCommand::Schedule(options)
+            }
         };
         let batch_args = RulesArgs {
             rules_file: Some(path.clone()),
@@ -631,7 +662,8 @@ pub(crate) fn watch(
     let mut result = output(
         "watch",
         json!({
-            "source_kind": if args.poll_options().is_some() { "webhook_poll" } else { "native_stream" },
+            "source_kind": if args.poll_options().is_some() { "webhook_poll" }
+                else if args.schedule_options().is_some() { "cron_schedule" } else { "native_stream" },
             "limits": {"max_batches": options.max_batches, "timeout_seconds": options.timeout_seconds,
                 "poll_interval_ms": options.poll_interval_ms},
             "batch_count": batches.len(), "batches": batches, "totals": totals,
@@ -1847,17 +1879,19 @@ fn settled_event_prefix(payload: &Value, rules: usize, events: usize) -> usize {
             let Some(rows) = results.get(index * rules..(index + 1) * rules) else {
                 return false;
             };
-            rows.iter().all(|row| {
-                row["event"] == index + 1
-                    && match row["outcome"].as_str() {
-                        Some("no_match") => true,
-                        Some("executed") => row["state_persisted"] == true,
-                        Some("duplicate") => row["previous_outcome"] == "completed",
-                        _ => false,
-                    }
-            })
+            rows.iter().all(|row| settled_evaluation(row, index + 1))
         })
         .count()
+}
+
+fn settled_evaluation(row: &Value, event: usize) -> bool {
+    row["event"] == event
+        && match row["outcome"].as_str() {
+            Some("no_match") => true,
+            Some("executed") => row["state_persisted"] == true,
+            Some("duplicate") => row["previous_outcome"] == "completed",
+            _ => false,
+        }
 }
 
 struct PlannedEvaluation {
@@ -2144,6 +2178,8 @@ struct RunState {
     sources: BTreeMap<String, SourceCursorState>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     native_sources: BTreeMap<String, NativeSourceState>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    scheduled_sources: BTreeMap<String, schedule::ScheduleCursorState>,
 }
 
 impl RunState {
@@ -2152,7 +2188,8 @@ impl RunState {
             self.attempts.len() <= MAX_RUN_ATTEMPTS
                 && self.rules.len() <= MAX_RUNTIME_RULES
                 && self.sources.len() <= MAX_POLL_SOURCES
-                && self.native_sources.len() <= MAX_POLL_SOURCES,
+                && self.native_sources.len() <= MAX_POLL_SOURCES
+                && self.scheduled_sources.len() <= MAX_POLL_SOURCES,
             "rules execution state exceeds its entry limit"
         );
         let mut total_triggers = 0usize;
@@ -2205,6 +2242,9 @@ impl RunState {
             source.validate(key)?;
         }
         for (key, source) in &self.native_sources {
+            source.validate(key)?;
+        }
+        for (key, source) in &self.scheduled_sources {
             source.validate(key)?;
         }
         Ok(())
@@ -2440,6 +2480,19 @@ impl RunState {
                     "native stream source is already bound or its checkpoint capacity is full"
                 );
             }
+            JournalEntry::ScheduleCursor {
+                key,
+                checkpoint,
+                previous_after,
+                completed,
+                ..
+            } => schedule::validate_cursor_entry(
+                self,
+                key,
+                checkpoint,
+                *previous_after,
+                completed,
+            )?,
         }
         Ok(())
     }
@@ -2524,6 +2577,20 @@ impl RunState {
             }
             JournalEntry::NativeSource { key, checkpoint } => {
                 self.native_sources.insert(key, checkpoint);
+                Ok(())
+            }
+            JournalEntry::ScheduleCursor {
+                key,
+                checkpoint,
+                completed,
+                committed_at,
+                ..
+            } => {
+                self.release_completed(
+                    &schedule::completion_keys(&key, &checkpoint, &completed)?,
+                    committed_at,
+                )?;
+                self.scheduled_sources.insert(key, checkpoint);
                 Ok(())
             }
             JournalEntry::Checkpoint { .. } => unreachable!("checkpoint rejected before mutation"),
@@ -2617,6 +2684,15 @@ enum JournalEntry {
     NativeSource {
         key: String,
         checkpoint: NativeSourceState,
+    },
+    /// Advance a pinned Cron consumer and release its settled actions in one
+    /// durable record. An unchanged or uncertain cursor never loses replay custody.
+    ScheduleCursor {
+        key: String,
+        checkpoint: schedule::ScheduleCursorState,
+        previous_after: Option<DateTime<Utc>>,
+        completed: Vec<schedule::ScheduleCompletion>,
+        committed_at: DateTime<Utc>,
     },
 }
 

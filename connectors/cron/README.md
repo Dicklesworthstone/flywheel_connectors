@@ -15,7 +15,29 @@ The connector maintains a bounded catalog on the local node. Operators can keep 
 
 `cron.schedules.occurrences` returns the UTC minutes a stored, enabled schedule matches. Sign the request with `cron.schedules.read` for `cron:schedule:{schedule_id}`. Supply an exclusive RFC 3339 `after` and, optionally, an inclusive `through`. The default page size is 10 and `limit` accepts 1–100. Pass the last returned timestamp as the next `after` to continue. Disabled schedules return an empty array. A query leaves trigger history untouched.
 
+Set `include_schedule: true` to include the exact stored `schedule` object with
+the occurrence page. Both are read under the same catalog lock. This lets a
+consumer pin the expression, target metadata, payload, enabled flag, and
+identity without racing a second catalog query. The default response omits that
+object, and the signed response-byte allowance still applies to the whole reply.
+
 For example, with `0 9 * * MON-FRI`, the window from `2026-01-01T09:00:00Z` through `2026-01-05T09:00:00Z` includes Friday January 2 and Monday January 5 at 09:00 UTC. Offset timestamps are normalized to UTC. When day-of-month and weekday both begin with a restriction, either can match. When either begins with a wildcard, both must match.
+
+## Executing scheduled rules
+
+The [scheduled rule runner](../../README.md#scheduled-rules-from-cron) connects
+this occurrence API to actual host-admitted actions. `fwc rules schedule`
+processes one bounded due page; `fwc rules watch schedule` polls in a bounded
+foreground session. The consumer stores its cursor, pins the exact schedule and
+selected rules, catches up oldest due occurrences first, and retains uncertain
+actions for reconciliation before progress can advance.
+
+Each rule uses the exact Cron source connector and event type `cron.schedule.due`.
+The source read capability is independent of each action's credentials and lease.
+The stored `target_operation` and `payload` are event data; execution comes from
+the registered rule action and normal host admission. Source reads never call
+`cron.trigger`. Inspect the rules action journal for scheduled execution evidence;
+`cron.executions.list` retains its manual-trigger meaning.
 
 ## Current Runtime Snapshot
 
@@ -112,7 +134,9 @@ This README documents the runtime truth and keeps current drift visible:
 - Memory-mode schedules and executions can survive a same-process work-zone reconfiguration.
 - There is no dedicated tracked verification shell script for this connector.
 
-Timer polling and target dispatch remain future work.
+The connector subprocess does not poll a clock or dispatch target operations.
+The CLI's scheduled rule runner supplies bounded foreground polling and guarded
+action execution through the selected host.
 
 ## First-Slice Scope
 
@@ -206,8 +230,8 @@ Target operations and payloads remain inert catalog data. A cron capability gran
 The current implementation does not include:
 
 - cross-node replication or migration of the local SQLite catalog
-- actual periodic clock polling or timer execution
-- dispatch of `target_operation` through the gateway or another connector
+- autonomous clock polling inside the connector subprocess
+- implicit dispatch of the stored `target_operation` without a registered rule
 - distributed leader election, shard placement, or mesh-wide singleton enforcement
 - retry policy, backoff policy, failure classification, or completion status transitions
 - cron timezone support beyond UTC

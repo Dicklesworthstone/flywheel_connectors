@@ -2094,7 +2094,8 @@ async fn occurrence_queries_bind_the_resource_and_page_utc_times_without_trigger
             json!({
                 "operation": "cron.schedules.create",
                 "input": {"name": format!("daily-{enabled}"), "expression": "0 9 * * MON-FRI",
-                    "target_operation": "op.test", "enabled": enabled}
+                    "target_operation": "op.test", "enabled": enabled,
+                    "payload": {"message": "scheduled", "count": 7}}
             }),
         )
         .await
@@ -2128,6 +2129,36 @@ async fn occurrence_queries_bind_the_resource_and_page_utc_times_without_trigger
         let result = page.result.unwrap();
         assert_eq!(result["schedule_id"], id);
         assert_eq!(result["enabled"], enabled);
+        assert!(result.get("schedule").is_none());
+        let mut pinned_query = query.clone();
+        pinned_query["include_schedule"] = json!(true);
+        let pinned = invoke(&mut c, json!({"operation": op, "input": pinned_query}))
+            .await
+            .unwrap();
+        assert_eq!(pinned["schedule_id"], pinned["schedule"]["id"]);
+        assert_eq!(pinned["enabled"], pinned["schedule"]["enabled"]);
+        assert_eq!(pinned["occurrences"], result["occurrences"]);
+        assert_eq!(pinned["schedule"]["expression"], "0 9 * * MON-FRI");
+        assert_eq!(pinned["schedule"]["target_operation"], "op.test");
+        assert_eq!(
+            pinned["schedule"]["payload"],
+            json!({"message": "scheduled", "count": 7})
+        );
+        let catalog = invoke(
+            &mut c,
+            json!({"operation": "cron.schedules.list", "input": {}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            catalog["schedules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|schedule| schedule["id"] == id)
+                .unwrap(),
+            &pinned["schedule"]
+        );
         if enabled {
             assert_eq!(result["occurrences"], json!(["2026-01-02T09:00:00Z"]));
             let mut next = query.clone();
@@ -2143,6 +2174,7 @@ async fn occurrence_queries_bind_the_resource_and_page_utc_times_without_trigger
             ("limit", json!(0)),
             ("through", json!("2025-12-31T00:00:00Z")),
             ("after", json!("not a timestamp")),
+            ("include_schedule", json!("true")),
         ] {
             let mut invalid = query.clone();
             invalid[key] = bad;

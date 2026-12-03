@@ -1673,9 +1673,74 @@ the receiver's currently volatile backlog durable. Reconcile missing deliveries
 before choosing a new consumer or deliberately starting after retained history.
 No source payloads or capability tokens are stored in the cursor/action journal.
 
+#### Scheduled rules from Cron
+
+`fwc rules schedule` turns due Cron occurrences into guarded rule actions. The
+source is an existing schedule in the admitted Cron connector. Register a rule
+whose trigger names that exact canonical connector and `cron.schedule.due`:
+
+```toml
+[[rules]]
+name = "scheduled-issue-scan"
+trigger = { connector = "fcp.cron", type = "cron.schedule.due" }
+action = { connector = "fcp.github", operation = "github.search_issues", input = { query = "repo:example/project is:issue is:open" } }
+throttle = { max = 60, window = "1h" }
+```
+
+```bash
+fwc rules add scheduled-rules.toml
+
+# Bootstrap one consumer explicitly at the current UTC time.
+fwc --host http://127.0.0.1:8787 rules schedule \
+  --connector fcp.cron --source-zone z:work --schedule-id '<schedule-id>' \
+  --consumer issue-scan --after now --rule scheduled-issue-scan \
+  --source-capability-token-file cron-read.cbor --source-lease-seq 7 \
+  --zone z:work --rule-capability-token-file scheduled-issue-scan=github.cbor
+
+# Resume its saved position and poll for a bounded foreground session.
+fwc --host http://127.0.0.1:8787 rules watch \
+  --max-batches 360 --timeout-seconds 3600 --poll-interval-ms 10000 schedule \
+  --connector fcp.cron --source-zone z:work --schedule-id '<schedule-id>' \
+  --consumer issue-scan --rule scheduled-issue-scan \
+  --source-capability-token-file cron-read.cbor --source-lease-seq 7 \
+  --zone z:work --rule-capability-token-file scheduled-issue-scan=github.cbor
+```
+
+Source authority grants `cron.schedules.occurrences` under `cron.schedules.read`
+for `cron:schedule:<schedule-id>`. It is separate from each action's capability,
+holder key, approvals, and singleton lease. Both source reads and actions use
+normal guarded host admission. Use the actual current source lease sequence and
+instance-bound credentials issued for your deployment.
+
+A new consumer requires `--after now` or an explicit RFC 3339 timestamp; an
+existing consumer requires that flag to be omitted. Each batch freezes the CLI's
+current UTC time as its cutoff and requests the oldest due occurrences after the
+saved cursor. `--max-events` defaults to 10 and accepts 1–64. Bounded lookahead
+detects remaining backlog, so repeated batches catch up without skipping due
+times. Schedule times and the exact definition arrive in one atomic Cron read.
+The journal pins the source, consumer, full definition digest, selected rules,
+and action scopes before any effect. A changed binding is refused; a new consumer
+explicitly adopts a changed schedule or rule selection.
+
+Events contain `schedule_id`, `scheduled_at`, and the full pinned `schedule`
+under `event.payload`, with flattened leaves in `event.data`. For example,
+`{{event.payload/schedule/payload | value}}` preserves the schedule's typed
+payload when the target schema accepts it. The stored `target_operation` is data;
+only explicitly registered rule actions and their independent capabilities can
+cause execution. Multiple rules can map one occurrence to different targets.
+
+Occurrence identities remain stable across retries and process restarts. The
+cursor and replay-retention release are committed together only after every
+action in the page settles. Failures, uncertainty, throttling, or a disabled
+schedule stop progress. Use `rules reconcile` for uncertain actions, then resume
+the same consumer; choosing a fresh consumer would create a separate effect
+stream. The action journal records execution evidence. `cron.executions.list`
+continues to describe manual `cron.trigger` records. The CLI runs in the
+foreground with finite limits; no background scheduler is installed.
+
 #### Watching a source across bounded batches
 
-`fwc rules watch poll` and `fwc rules watch consume` repeatedly process the
+`fwc rules watch poll`, `fwc rules watch consume`, and `fwc rules watch schedule` repeatedly process the
 corresponding source without an external polling loop. They accept the same
 source and action options as the one-batch commands above. For example:
 

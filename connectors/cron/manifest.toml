@@ -5,7 +5,7 @@ min_mesh_version = "2.0.0"
 min_protocol = "fcp2-sym/2.0"
 protocol_features = []
 max_datagram_bytes = 65000
-interface_hash = "blake3-256:fcp.interface.v2:83c4a677f2d75bbafe642afb1a70682ca2c484706be393de9cb682f0d0e5fa4d"
+interface_hash = "blake3-256:fcp.interface.v2:bb1eeaff9e319c2687be72869f5179abe174f41318724fbf75bd0e0247bd2d12"
 
 [connector]
 id = "fcp.cron"
@@ -308,6 +308,10 @@ format = "date-time"
 type = "string"
 format = "date-time"
 
+[provides.operations."cron.schedules.occurrences".input_schema.properties.include_schedule]
+type = "boolean"
+default = false
+
 [provides.operations."cron.schedules.occurrences".input_schema.properties.limit]
 type = "integer"
 minimum = 1
@@ -323,6 +327,33 @@ type = "string"
 
 [provides.operations."cron.schedules.occurrences".output_schema.properties.enabled]
 type = "boolean"
+
+[provides.operations."cron.schedules.occurrences".output_schema.properties.schedule]
+type = "object"
+additionalProperties = false
+required = ["id", "name", "expression", "target_operation", "enabled", "created_at"]
+
+[provides.operations."cron.schedules.occurrences".output_schema.properties.schedule.properties.id]
+type = "string"
+
+[provides.operations."cron.schedules.occurrences".output_schema.properties.schedule.properties.name]
+type = "string"
+
+[provides.operations."cron.schedules.occurrences".output_schema.properties.schedule.properties.expression]
+type = "string"
+
+[provides.operations."cron.schedules.occurrences".output_schema.properties.schedule.properties.target_operation]
+type = "string"
+
+[provides.operations."cron.schedules.occurrences".output_schema.properties.schedule.properties.payload]
+type = "object"
+
+[provides.operations."cron.schedules.occurrences".output_schema.properties.schedule.properties.enabled]
+type = "boolean"
+
+[provides.operations."cron.schedules.occurrences".output_schema.properties.schedule.properties.created_at]
+type = "string"
+format = "date-time"
 
 [provides.operations."cron.schedules.occurrences".output_schema.properties.occurrences]
 type = "array"

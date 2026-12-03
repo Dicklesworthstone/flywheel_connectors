@@ -923,11 +923,21 @@ impl CronCatalog {
         } else {
             Vec::new()
         };
-        Ok(json!({
+        let mut result = json!({
             "schedule_id": schedule.id,
             "enabled": schedule.enabled,
             "occurrences": times,
-        }))
+        });
+        if window.include_schedule {
+            // The definition and its occurrence page are read under the same
+            // catalog lock. Consumers can pin this exact source without a
+            // second catalog read racing a schedule replacement.
+            result["schedule"] =
+                serde_json::to_value(schedule).map_err(|_| CronError::Internal {
+                    message: "Cannot encode schedule definition".into(),
+                })?;
+        }
+        Ok(result)
     }
 
     fn prepare_create(&self, input: &serde_json::Value) -> Result<Schedule, CronError> {
@@ -1141,6 +1151,7 @@ struct OccurrenceWindow {
     after: chrono::DateTime<Utc>,
     through: Option<chrono::DateTime<Utc>>,
     limit: usize,
+    include_schedule: bool,
 }
 
 impl OccurrenceWindow {
@@ -1170,10 +1181,17 @@ impl OccurrenceWindow {
                 ))?,
             None => 10,
         };
+        let include_schedule = match input.get("include_schedule") {
+            None => false,
+            Some(value) => value.as_bool().ok_or(CronError::InvalidOccurrenceQuery(
+                "include_schedule must be a boolean",
+            ))?,
+        };
         Ok(Self {
             after,
             through,
             limit,
+            include_schedule,
         })
     }
 }
@@ -1254,6 +1272,7 @@ fn operations_info() -> Vec<OperationInfo> {
                     },
                     "after": { "type": "string", "format": "date-time" },
                     "through": { "type": "string", "format": "date-time" },
+                    "include_schedule": { "type": "boolean", "default": false },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
@@ -1268,6 +1287,20 @@ fn operations_info() -> Vec<OperationInfo> {
                 "properties": {
                     "schedule_id": { "type": "string" },
                     "enabled": { "type": "boolean" },
+                    "schedule": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["id", "name", "expression", "target_operation", "enabled", "created_at"],
+                        "properties": {
+                            "id": { "type": "string" },
+                            "name": { "type": "string" },
+                            "expression": { "type": "string" },
+                            "target_operation": { "type": "string" },
+                            "payload": { "type": "object" },
+                            "enabled": { "type": "boolean" },
+                            "created_at": { "type": "string", "format": "date-time" }
+                        }
+                    },
                     "occurrences": {
                         "type": "array",
                         "maxItems": 100,
