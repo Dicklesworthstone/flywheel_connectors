@@ -187,6 +187,13 @@ pub struct GraphqlError {
 /// Query resource limit violation detected before request dispatch.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum GraphqlLimitExceeded {
+    /// The query cannot be safely bounded because its document is malformed.
+    #[error("invalid GraphQL document: {reason}")]
+    InvalidDocument {
+        /// Redaction-safe structural failure; never includes query text.
+        reason: String,
+    },
+
     /// Query text exceeded the configured byte limit.
     #[error("query is {actual_bytes} bytes, exceeding limit {max_bytes}")]
     QueryTooLarge {

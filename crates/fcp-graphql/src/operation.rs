@@ -1,5 +1,7 @@
 //! Operation types and typed GraphQL traits.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::{GraphqlError, GraphqlLimitExceeded};
@@ -111,105 +113,317 @@ fn validate_query_limits(
         });
     }
 
-    let tokens = tokenize_query(query);
-    let mut selection_depth = 0usize;
-    let mut max_depth_seen = 0usize;
-    let mut paren_depth = 0usize;
-    let mut bracket_depth = 0usize;
-    let mut alias_count = 0usize;
-    let mut root_field_count = 0usize;
-    let mut alias_target_pending = false;
-    let mut skip_directive_name = false;
-    let mut inline_fragment_type_pending = false;
+    let selections = QuerySelections::parse(tokenize_query(query), limits.introspection)?;
+    selections.validate(limits)
+}
 
-    for (index, token) in tokens.iter().enumerate() {
-        match *token {
-            GraphqlToken::LParen => {
-                paren_depth = paren_depth.saturating_add(1);
-            }
-            GraphqlToken::RParen => {
-                paren_depth = paren_depth.saturating_sub(1);
-            }
-            GraphqlToken::LBracket => {
-                bracket_depth = bracket_depth.saturating_add(1);
-            }
-            GraphqlToken::RBracket => {
-                bracket_depth = bracket_depth.saturating_sub(1);
-            }
-            GraphqlToken::LBrace if paren_depth == 0 && bracket_depth == 0 => {
-                selection_depth = selection_depth.saturating_add(1);
-                max_depth_seen = max_depth_seen.max(selection_depth);
-                if max_depth_seen > limits.max_depth {
-                    return Err(GraphqlLimitExceeded::DepthExceeded {
-                        actual_depth: max_depth_seen,
-                        max_depth: limits.max_depth,
-                    });
-                }
-                alias_target_pending = false;
-                skip_directive_name = false;
-                inline_fragment_type_pending = false;
-            }
-            GraphqlToken::RBrace if paren_depth == 0 && bracket_depth == 0 => {
-                selection_depth = selection_depth.saturating_sub(1);
-                alias_target_pending = false;
-                skip_directive_name = false;
-                inline_fragment_type_pending = false;
-            }
-            GraphqlToken::At if in_selection_level(selection_depth, paren_depth, bracket_depth) => {
-                skip_directive_name = true;
-            }
-            GraphqlToken::Ellipsis
-                if in_selection_level(selection_depth, paren_depth, bracket_depth) =>
-            {
-                alias_target_pending = false;
-                inline_fragment_type_pending = true;
-            }
-            GraphqlToken::Name(name)
-                if in_selection_level(selection_depth, paren_depth, bracket_depth) =>
-            {
-                if skip_directive_name {
-                    skip_directive_name = false;
-                    continue;
-                }
-                if inline_fragment_type_pending {
-                    if name != "on" {
-                        inline_fragment_type_pending = false;
-                    }
-                    continue;
-                }
-                if alias_target_pending {
-                    validate_introspection_field(name, limits.introspection)?;
-                    alias_target_pending = false;
-                    root_field_count = validate_root_field_count(
-                        selection_depth,
-                        root_field_count,
-                        limits.max_root_fields,
-                    )?;
-                    continue;
-                }
-                if matches!(tokens.get(index + 1), Some(GraphqlToken::Colon)) {
-                    alias_count = alias_count.saturating_add(1);
-                    if alias_count > limits.max_aliases {
-                        return Err(GraphqlLimitExceeded::AliasLimitExceeded {
-                            actual_aliases: alias_count,
-                            max_aliases: limits.max_aliases,
-                        });
-                    }
-                    alias_target_pending = true;
-                    continue;
-                }
-                validate_introspection_field(name, limits.introspection)?;
-                root_field_count = validate_root_field_count(
-                    selection_depth,
-                    root_field_count,
-                    limits.max_root_fields,
-                )?;
-            }
-            _ => {}
+#[derive(Clone, Copy)]
+enum QuerySelection<'a> {
+    Field { aliased: bool, child: Option<usize> },
+    Inline(usize),
+    Fragment(&'a str),
+}
+
+/// Selection sets live in an arena so parsing, validation and destruction use
+/// no call-stack recursion, even for a hostile deeply nested document.
+struct QuerySelections<'a> {
+    sets: Vec<Vec<QuerySelection<'a>>>,
+    operations: Vec<usize>,
+    fragments: BTreeMap<&'a str, usize>,
+}
+
+/// Parse only the executable structure needed for resource bounds. Schema,
+/// argument and directive semantics remain the GraphQL server's responsibility.
+struct SelectionParser<'a> {
+    tokens: Vec<GraphqlToken<'a>>,
+    position: usize,
+    document: QuerySelections<'a>,
+    introspection: GraphqlIntrospectionPolicy,
+}
+
+fn invalid_query_structure(reason: &str) -> GraphqlLimitExceeded {
+    GraphqlLimitExceeded::InvalidDocument {
+        reason: reason.to_owned(),
+    }
+}
+
+impl<'a> SelectionParser<'a> {
+    fn peek(&self) -> Option<GraphqlToken<'a>> {
+        self.tokens.get(self.position).copied()
+    }
+
+    fn name(&mut self) -> Result<&'a str, GraphqlLimitExceeded> {
+        if let Some(GraphqlToken::Name(name)) = self.peek() {
+            self.position += 1;
+            Ok(name)
+        } else {
+            Err(invalid_query_structure("expected a GraphQL name"))
         }
     }
 
-    Ok(())
+    fn arguments(&mut self) -> Result<(), GraphqlLimitExceeded> {
+        if self.peek() != Some(GraphqlToken::LParen) {
+            return Ok(());
+        }
+        let mut delimiters = vec![GraphqlToken::RParen];
+        self.position += 1;
+        while let Some(token) = self.peek() {
+            self.position += 1;
+            match token {
+                GraphqlToken::LParen => delimiters.push(GraphqlToken::RParen),
+                GraphqlToken::LBracket => delimiters.push(GraphqlToken::RBracket),
+                GraphqlToken::LBrace => delimiters.push(GraphqlToken::RBrace),
+                GraphqlToken::RParen | GraphqlToken::RBracket | GraphqlToken::RBrace => {
+                    if delimiters.pop() != Some(token) {
+                        return Err(invalid_query_structure("unbalanced argument delimiters"));
+                    }
+                    if delimiters.is_empty() {
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Err(invalid_query_structure("unterminated argument region"))
+    }
+
+    fn directives(&mut self) -> Result<(), GraphqlLimitExceeded> {
+        while self.peek() == Some(GraphqlToken::At) {
+            self.position += 1;
+            self.name()?;
+            self.arguments()?;
+        }
+        Ok(())
+    }
+
+    fn start_set(&mut self) -> Result<usize, GraphqlLimitExceeded> {
+        if self.peek() != Some(GraphqlToken::LBrace) {
+            return Err(invalid_query_structure("expected a selection set"));
+        }
+        self.position += 1;
+        let id = self.document.sets.len();
+        self.document.sets.push(Vec::new());
+        Ok(id)
+    }
+
+    fn selection_set(&mut self) -> Result<usize, GraphqlLimitExceeded> {
+        let root = self.start_set()?;
+        let mut stack = vec![root];
+        while let Some(&current) = stack.last() {
+            match self.peek() {
+                Some(GraphqlToken::RBrace) => {
+                    if self.document.sets[current].is_empty() {
+                        return Err(invalid_query_structure("empty selection set"));
+                    }
+                    self.position += 1;
+                    stack.pop();
+                }
+                Some(GraphqlToken::Name(_)) => {
+                    let first = self.name()?;
+                    let aliased = self.peek() == Some(GraphqlToken::Colon);
+                    let field = if aliased {
+                        self.position += 1;
+                        self.name()?
+                    } else {
+                        first
+                    };
+                    validate_introspection_field(field, self.introspection)?;
+                    self.arguments()?;
+                    self.directives()?;
+                    let child = if self.peek() == Some(GraphqlToken::LBrace) {
+                        let id = self.start_set()?;
+                        stack.push(id);
+                        Some(id)
+                    } else {
+                        None
+                    };
+                    self.document.sets[current].push(QuerySelection::Field { aliased, child });
+                }
+                Some(GraphqlToken::Ellipsis) => {
+                    self.position += 1;
+                    match self.peek() {
+                        Some(GraphqlToken::Name("on")) => {
+                            self.position += 1;
+                            self.name()?;
+                        }
+                        Some(GraphqlToken::Name(_)) => {
+                            let fragment = self.name()?;
+                            self.directives()?;
+                            self.document.sets[current].push(QuerySelection::Fragment(fragment));
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    self.directives()?;
+                    let child = self.start_set()?;
+                    self.document.sets[current].push(QuerySelection::Inline(child));
+                    stack.push(child);
+                }
+                _ => {
+                    return Err(invalid_query_structure(
+                        "incomplete or invalid selection set",
+                    ));
+                }
+            }
+        }
+        Ok(root)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct SelectionCost {
+    depth: u128,
+    aliases: u128,
+    roots: u128,
+}
+
+impl<'a> QuerySelections<'a> {
+    fn parse(
+        tokens: Vec<GraphqlToken<'a>>,
+        introspection: GraphqlIntrospectionPolicy,
+    ) -> Result<Self, GraphqlLimitExceeded> {
+        let mut parser = SelectionParser {
+            tokens,
+            position: 0,
+            document: Self {
+                sets: Vec::new(),
+                operations: Vec::new(),
+                fragments: BTreeMap::new(),
+            },
+            introspection,
+        };
+        while let Some(token) = parser.peek() {
+            let fragment = match token {
+                GraphqlToken::Name("fragment") => {
+                    parser.position += 1;
+                    let name = parser.name()?;
+                    if name == "on" || parser.name()? != "on" {
+                        return Err(invalid_query_structure("invalid fragment definition"));
+                    }
+                    parser.name()?;
+                    Some(name)
+                }
+                GraphqlToken::Name("query" | "mutation" | "subscription") => {
+                    parser.position += 1;
+                    if matches!(parser.peek(), Some(GraphqlToken::Name(_))) {
+                        parser.name()?;
+                    }
+                    parser.arguments()?;
+                    None
+                }
+                GraphqlToken::LBrace => None,
+                _ => return Err(invalid_query_structure("invalid operation definition")),
+            };
+            parser.directives()?;
+            let root = parser.selection_set()?;
+            if let Some(name) = fragment {
+                if parser.document.fragments.insert(name, root).is_some() {
+                    return Err(invalid_query_structure("duplicate fragment definition"));
+                }
+            } else {
+                parser.document.operations.push(root);
+            }
+        }
+        if parser.document.operations.is_empty() {
+            return Err(invalid_query_structure("missing operation definition"));
+        }
+        Ok(parser.document)
+    }
+
+    fn dependency(
+        &self,
+        selection: QuerySelection<'a>,
+    ) -> Result<Option<usize>, GraphqlLimitExceeded> {
+        match selection {
+            QuerySelection::Field { child, .. } => Ok(child),
+            QuerySelection::Inline(id) => Ok(Some(id)),
+            QuerySelection::Fragment(name) => self
+                .fragments
+                .get(name)
+                .copied()
+                .map(Some)
+                .ok_or_else(|| invalid_query_structure("undefined fragment spread")),
+        }
+    }
+
+    fn validate(&self, limits: GraphqlQueryLimits) -> Result<(), GraphqlLimitExceeded> {
+        let mut colors = vec![0_u8; self.sets.len()];
+        let mut costs = vec![SelectionCost::default(); self.sets.len()];
+        // One beyond the configured usize limit must remain representable, even
+        // when the configured limit is usize::MAX. No fragment is expanded.
+        let depth_cap = limits.max_depth as u128 + 1;
+        let alias_cap = limits.max_aliases as u128 + 1;
+        let root_cap = limits.max_root_fields as u128 + 1;
+        // Visit every definition, including unused fragments, so unresolved or
+        // cyclic spreads cannot hide outside the selected operation.
+        for start in 0..self.sets.len() {
+            if colors[start] != 0 {
+                continue;
+            }
+            colors[start] = 1;
+            let mut stack = vec![(start, 0_usize)];
+            while let Some((id, next)) = stack.last_mut() {
+                if let Some(&selection) = self.sets[*id].get(*next) {
+                    *next += 1;
+                    if let Some(child) = self.dependency(selection)? {
+                        match colors[child] {
+                            0 => {
+                                colors[child] = 1;
+                                stack.push((child, 0));
+                            }
+                            1 => return Err(invalid_query_structure("cyclic fragment spread")),
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
+                let mut cost = SelectionCost::default();
+                for &selection in &self.sets[*id] {
+                    let inherited = self
+                        .dependency(selection)?
+                        .map_or_else(SelectionCost::default, |child| costs[child]);
+                    let item = match selection {
+                        QuerySelection::Field { aliased, .. } => SelectionCost {
+                            depth: (inherited.depth + 1).min(depth_cap),
+                            aliases: (inherited.aliases + u128::from(aliased)).min(alias_cap),
+                            roots: 1,
+                        },
+                        QuerySelection::Inline(_) | QuerySelection::Fragment(_) => inherited,
+                    };
+                    cost.depth = cost.depth.max(item.depth);
+                    cost.aliases = (cost.aliases + item.aliases).min(alias_cap);
+                    cost.roots = (cost.roots + item.roots).min(root_cap);
+                }
+                costs[*id] = cost;
+                colors[*id] = 2;
+                stack.pop();
+            }
+        }
+        // Alternative operations are never summed together, but each must fit.
+        // Repeated spreads are charged at each use as a conservative upper bound.
+        for &operation in &self.operations {
+            let cost = costs[operation];
+            if cost.depth > limits.max_depth as u128 {
+                return Err(GraphqlLimitExceeded::DepthExceeded {
+                    actual_depth: usize::try_from(cost.depth).unwrap_or(usize::MAX),
+                    max_depth: limits.max_depth,
+                });
+            }
+            if cost.aliases > limits.max_aliases as u128 {
+                return Err(GraphqlLimitExceeded::AliasLimitExceeded {
+                    actual_aliases: usize::try_from(cost.aliases).unwrap_or(usize::MAX),
+                    max_aliases: limits.max_aliases,
+                });
+            }
+            if cost.roots > limits.max_root_fields as u128 {
+                return Err(GraphqlLimitExceeded::RootFieldLimitExceeded {
+                    actual_root_fields: usize::try_from(cost.roots).unwrap_or(usize::MAX),
+                    max_root_fields: limits.max_root_fields,
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 fn validate_introspection_field(
@@ -222,32 +436,6 @@ fn validate_introspection_field(
         });
     }
     Ok(())
-}
-
-const fn validate_root_field_count(
-    selection_depth: usize,
-    root_field_count: usize,
-    max_root_fields: usize,
-) -> Result<usize, GraphqlLimitExceeded> {
-    if selection_depth != 1 {
-        return Ok(root_field_count);
-    }
-    let actual_root_fields = root_field_count.saturating_add(1);
-    if actual_root_fields > max_root_fields {
-        return Err(GraphqlLimitExceeded::RootFieldLimitExceeded {
-            actual_root_fields,
-            max_root_fields,
-        });
-    }
-    Ok(actual_root_fields)
-}
-
-const fn in_selection_level(
-    selection_depth: usize,
-    paren_depth: usize,
-    bracket_depth: usize,
-) -> bool {
-    selection_depth > 0 && paren_depth == 0 && bracket_depth == 0
 }
 
 fn tokenize_query(query: &str) -> Vec<GraphqlToken<'_>> {
@@ -668,12 +856,12 @@ mod tests {
             Err(GraphqlLimitExceeded::DepthExceeded { .. })
         ));
 
-        // A trailing backslash must not run the scan past the end of input.
-        assert!(
-            GraphqlQueryLimits::default()
-                .validate(r#"query { f(note: """unterminated\"#)
-                .is_ok()
-        );
+        // A trailing backslash must not run the scan past the end of input;
+        // an incomplete selection document cannot be safely bounded.
+        assert!(matches!(
+            GraphqlQueryLimits::default().validate(r#"query { f(note: """unterminated\"#),
+            Err(GraphqlLimitExceeded::InvalidDocument { .. })
+        ));
     }
 
     #[test]
@@ -761,6 +949,168 @@ mod tests {
                 "#,
             )
             .unwrap();
+    }
+
+    #[test]
+    fn query_limits_expand_named_fragment_depth_before_dispatch() {
+        let query = "query Viewer { viewer { ...User } } \
+                     fragment User on User { friend { ...Profile } } \
+                     fragment Profile on User { profile { id } }";
+        assert_eq!(
+            GraphqlQueryLimits::new(4096, 3, 50, 50).validate(query),
+            Err(GraphqlLimitExceeded::DepthExceeded {
+                actual_depth: 4,
+                max_depth: 3,
+            })
+        );
+        GraphqlQueryLimits::new(4096, 4, 50, 50)
+            .validate(query)
+            .unwrap();
+    }
+
+    #[test]
+    fn query_limits_inline_fragments_preserve_field_depth_and_root_counts() {
+        let query = "query { ... on Query { ... @include(if: true) { first: ping } } \
+                     ... on Query { second } }";
+        GraphqlQueryLimits::new(4096, 1, 1, 2)
+            .validate(query)
+            .unwrap();
+        assert_eq!(
+            GraphqlQueryLimits::new(4096, 1, 1, 1).validate(query),
+            Err(GraphqlLimitExceeded::RootFieldLimitExceeded {
+                actual_root_fields: 2,
+                max_root_fields: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn query_limits_count_aliases_at_each_fragment_use() {
+        let aliases = "query { left { ...User } right { ...User } } \
+                       fragment User on User { label: name }";
+        assert_eq!(
+            GraphqlQueryLimits::new(4096, 2, 1, 50).validate(aliases),
+            Err(GraphqlLimitExceeded::AliasLimitExceeded {
+                actual_aliases: 2,
+                max_aliases: 1,
+            })
+        );
+        let roots = "query { ...Roots ...Roots } \
+                     fragment Roots on Query { first: viewer second: node }";
+        assert_eq!(
+            GraphqlQueryLimits::new(4096, 1, 50, 3).validate(roots),
+            Err(GraphqlLimitExceeded::RootFieldLimitExceeded {
+                actual_root_fields: 4,
+                max_root_fields: 3,
+            })
+        );
+    }
+
+    #[test]
+    fn query_limits_validate_operation_alternatives_without_charging_definitions() {
+        let query = "query First { ...Root } query Second { ...Root } \
+                     fragment Root on Query { alias: ping } \
+                     fragment Unused on Query { a b c d e }";
+        GraphqlQueryLimits::new(4096, 1, 1, 1)
+            .validate(query)
+            .unwrap();
+        let query = "query Small { ping } query TooWide { ping pong }";
+        assert_eq!(
+            GraphqlQueryLimits::new(4096, 1, 1, 1).validate(query),
+            Err(GraphqlLimitExceeded::RootFieldLimitExceeded {
+                actual_root_fields: 2,
+                max_root_fields: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn query_limits_reject_unbounded_or_ambiguous_fragment_graphs() {
+        for query in [
+            "",
+            "query { }",
+            "query { ...Missing }",
+            "query { ...A } fragment A on Query { ...A }",
+            "query { ...A } fragment A on Query { child { ...B } } fragment B on Query { ...A }",
+            "query { ping } fragment Unused on Query { ...Unused }",
+            "query { ping } fragment Unused on Query { ...Missing }",
+            "query { ...A } fragment A on Query { a } fragment A on Query { b }",
+            "fragment A on Query { ping }",
+            "query { viewer { id }",
+            "query { viewer(input: { value: true]) { id } }",
+            "query { ... on { ping } }",
+            "query { alias: }",
+        ] {
+            assert!(
+                matches!(
+                    GraphqlQueryLimits::default().validate(query),
+                    Err(GraphqlLimitExceeded::InvalidDocument { .. })
+                ),
+                "unbounded document must be rejected: {query}"
+            );
+        }
+    }
+
+    #[test]
+    fn query_limits_bound_exponential_fragment_fanout_without_expanding_it() {
+        let mut query = "query { ...F0 } ".to_owned();
+        for index in 0..128 {
+            use std::fmt::Write;
+            write!(
+                query,
+                "fragment F{index} on Query {{ ...F{} ...F{} }} ",
+                index + 1,
+                index + 1,
+            )
+            .unwrap();
+        }
+        query.push_str("fragment F128 on Query { alias: ping }");
+        assert!(matches!(
+            GraphqlQueryLimits::new(query.len(), 1, usize::MAX, usize::MAX).validate(&query),
+            Err(GraphqlLimitExceeded::AliasLimitExceeded { .. })
+                | Err(GraphqlLimitExceeded::RootFieldLimitExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn query_limits_deep_documents_do_not_use_recursive_parser_or_drop() {
+        let depth = 8_000;
+        let query = format!("{}id{}", "{ field ".repeat(depth), " }".repeat(depth));
+        assert!(matches!(
+            GraphqlQueryLimits::new(query.len(), 10, 50, 50).validate(&query),
+            Err(GraphqlLimitExceeded::DepthExceeded { .. })
+        ));
+        GraphqlQueryLimits::new(query.len(), depth, 50, 50)
+            .validate(&query)
+            .unwrap();
+    }
+
+    #[test]
+    fn query_limits_preserve_fragment_directives_values_and_introspection_policy() {
+        let query = r#"
+            query Safe($input: [Filter!] = [{ fields: { ignored: true } }]) @cache(ttl: 10) {
+                ...Root @include(if: true)
+            }
+            fragment Root on Query @defer {
+                viewer(input: $input, note: "...Missing { alias: __schema }") {
+                    ... @skip(if: false) { id }
+                }
+            }
+        "#;
+        GraphqlQueryLimits::new(query.len(), 2, 0, 1)
+            .with_introspection_policy(GraphqlIntrospectionPolicy::Deny)
+            .validate(query)
+            .unwrap();
+        let query =
+            "query { ...Fields } fragment Fields on Query { schema: __schema { types { name } } }";
+        assert_eq!(
+            GraphqlQueryLimits::default()
+                .with_introspection_policy(GraphqlIntrospectionPolicy::Deny)
+                .validate(query),
+            Err(GraphqlLimitExceeded::IntrospectionDisabled {
+                field_name: "__schema".to_owned(),
+            })
+        );
     }
 
     // ---- GraphqlRequest ----

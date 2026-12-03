@@ -163,6 +163,17 @@ impl GraphqlOperation for TooDeepSubscription {
     const OPERATION_NAME: &'static str = "TooDeep";
 }
 
+struct FragmentedSubscription;
+
+impl GraphqlOperation for FragmentedSubscription {
+    type Variables = EmptyVars;
+    type ResponseData = ViewerResponse;
+
+    const QUERY: &'static str = "subscription Fragmented { event { ...Payload } } \
+                                fragment Payload on Event { child { id } }";
+    const OPERATION_NAME: &'static str = "Fragmented";
+}
+
 struct SequenceResponder {
     counter: Arc<AtomicUsize>,
 }
@@ -605,12 +616,7 @@ async fn subscription_negotiates_protocol_and_handles_heartbeats_before_and_afte
             "active unsolicited pong",
         )
         .await;
-        send_json(
-            &mut ws,
-            serde_json::json!({"type": "ping"}),
-            "active ping",
-        )
-        .await;
+        send_json(&mut ws, serde_json::json!({"type": "ping"}), "active ping").await;
         let pong: serde_json::Value =
             serde_json::from_str(&recv_text(&mut ws, "active pong").await).expect("pong JSON");
         assert_eq!(pong, serde_json::json!({"type": "pong"}));
@@ -666,11 +672,12 @@ async fn subscription_requires_server_subprotocol_selection_before_authenticatio
             Ok(Some(Message::Text(_) | Message::Binary(_)))
         ));
     });
-    let client = GraphqlSubscriptionClient::new(format!("ws://{addr}"), "test")
-        .with_config(GraphqlSubscriptionConfig {
+    let client = GraphqlSubscriptionClient::new(format!("ws://{addr}"), "test").with_config(
+        GraphqlSubscriptionConfig {
             init_payload: Some(serde_json::json!({"token": "never-send-this"})),
             ..GraphqlSubscriptionConfig::default()
-        });
+        },
+    );
     let error = match client.subscribe::<ViewerQuery>(EmptyVars {}).await {
         Ok(_) => panic!("unnegotiated subprotocol must be rejected"),
         Err(error) => error,
@@ -707,11 +714,12 @@ async fn subscription_heartbeat_does_not_extend_ack_deadline() {
             fcp_async_core::time::sleep(Duration::from_millis(10)).await;
         }
     });
-    let client = GraphqlSubscriptionClient::new(format!("ws://{addr}"), "test")
-        .with_config(GraphqlSubscriptionConfig {
+    let client = GraphqlSubscriptionClient::new(format!("ws://{addr}"), "test").with_config(
+        GraphqlSubscriptionConfig {
             ack_timeout: Duration::from_millis(60),
             ..GraphqlSubscriptionConfig::default()
-        });
+        },
+    );
     let started = Instant::now();
     let result = fcp_async_core::time::timeout(
         Duration::from_secs(1),
@@ -777,8 +785,8 @@ async fn subscription_rejects_invalid_local_handshake_before_connecting() {
     for config in configs {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
-        let client = GraphqlSubscriptionClient::new(format!("ws://{addr}"), "test")
-            .with_config(config);
+        let client =
+            GraphqlSubscriptionClient::new(format!("ws://{addr}"), "test").with_config(config);
         assert!(matches!(
             client.subscribe::<ViewerQuery>(EmptyVars {}).await,
             Err(GraphqlClientError::Protocol { .. })
@@ -950,6 +958,77 @@ async fn rejects_batch_query_limit_violation_before_http_dispatch() {
 }
 
 #[fcp_async_core::runtime::test]
+async fn rejects_fragment_resource_bypass_before_single_or_batch_http_dispatch() {
+    let server = MockServer::start().await;
+    let cases = [
+        (
+            "query { viewer { ...Details } } fragment Details on User { profile { id } }",
+            GraphqlQueryLimits::new(4096, 2, 50, 50),
+            GraphqlLimitExceeded::DepthExceeded {
+                actual_depth: 3,
+                max_depth: 2,
+            },
+        ),
+        (
+            "query { ...Root ...Root } fragment Root on Query { first: ping second: pong }",
+            GraphqlQueryLimits::new(4096, 10, 3, 50),
+            GraphqlLimitExceeded::AliasLimitExceeded {
+                actual_aliases: 4,
+                max_aliases: 3,
+            },
+        ),
+        (
+            "query { ...Root ...Root } fragment Root on Query { ping pong }",
+            GraphqlQueryLimits::new(4096, 10, 50, 3),
+            GraphqlLimitExceeded::RootFieldLimitExceeded {
+                actual_root_fields: 4,
+                max_root_fields: 3,
+            },
+        ),
+        (
+            "query { ...Cycle } fragment Cycle on Query { ...Cycle }",
+            GraphqlQueryLimits::default(),
+            GraphqlLimitExceeded::InvalidDocument {
+                reason: "cyclic fragment spread".to_owned(),
+            },
+        ),
+        (
+            "query { ...Missing }",
+            GraphqlQueryLimits::default(),
+            GraphqlLimitExceeded::InvalidDocument {
+                reason: "undefined fragment spread".to_owned(),
+            },
+        ),
+    ];
+    for (query, limits, expected) in cases {
+        let client = GraphqlClientBuilder::new(server.uri())
+            .with_query_limits(limits)
+            .build()
+            .expect("client");
+        let request = GraphqlRequest::new(GraphqlQuery::new(query), serde_json::json!({}));
+        let error = client
+            .execute_request::<_, serde_json::Value>(request, None, None, true)
+            .await
+            .expect_err("fragment violation must fail before single dispatch");
+        assert_eq!(limit_exceeded_kind(&error), &expected);
+
+        let items = vec![
+            fcp_graphql::GraphqlBatchItem::new(
+                GraphqlQuery::new(ViewerQuery::QUERY),
+                serde_json::json!({}),
+            ),
+            fcp_graphql::GraphqlBatchItem::new(GraphqlQuery::new(query), serde_json::json!({})),
+        ];
+        let error = client
+            .execute_batch_request::<_, serde_json::Value>(items, None, None, true)
+            .await
+            .expect_err("fragment violation must prevent the entire batch dispatch");
+        assert_eq!(limit_exceeded_kind(&error), &expected);
+    }
+    assert_no_graphql_http_requests(&server).await;
+}
+
+#[fcp_async_core::runtime::test]
 async fn rejects_disabled_introspection_in_batch_before_http_dispatch() {
     let server = MockServer::start().await;
     let client = GraphqlClientBuilder::new(server.uri())
@@ -1027,6 +1106,38 @@ async fn rejects_subscription_query_limit_violation_before_connect() {
             max_depth: 10
         } if *actual_depth > 10
     ));
+}
+
+#[fcp_async_core::runtime::test]
+async fn rejects_fragment_subscription_depth_before_opening_a_socket() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let client = GraphqlSubscriptionClient::new(format!("ws://{addr}"), "test").with_config(
+        GraphqlSubscriptionConfig {
+            query_limits: GraphqlQueryLimits::new(4096, 2, 50, 50),
+            ..GraphqlSubscriptionConfig::default()
+        },
+    );
+    let error = match client
+        .subscribe::<FragmentedSubscription>(EmptyVars {})
+        .await
+    {
+        Ok(_) => panic!("fragment depth must be checked before opening a socket"),
+        Err(error) => error,
+    };
+    assert_eq!(
+        limit_exceeded_kind(&error),
+        &GraphqlLimitExceeded::DepthExceeded {
+            actual_depth: 3,
+            max_depth: 2,
+        }
+    );
+    assert!(
+        fcp_async_core::time::timeout(Duration::from_millis(30), listener.accept())
+            .await
+            .is_err(),
+        "fragment validation must not establish a subscription connection"
+    );
 }
 
 #[fcp_async_core::runtime::test]
@@ -1714,7 +1825,9 @@ async fn execute_query_non_idempotent_no_retry() {
 
     assert!(matches!(
         err,
-        GraphqlClientError::OutcomeUnknown { status_code: Some(500) }
+        GraphqlClientError::OutcomeUnknown {
+            status_code: Some(500)
+        }
     ));
     assert!(!err.is_retryable());
     let wire = err.to_fcp_error("provider").to_response();
@@ -2223,14 +2336,22 @@ async fn subscription_ack_then_close_exhausts_reconnect_budget() {
                 "ACK-only sessions must not replenish the retry budget"
             );
         });
-        let client = reconnecting_subscription_client(
-            format!("ws://{addr}"),
-            2,
-            Duration::from_millis(20),
+        let client =
+            reconnecting_subscription_client(format!("ws://{addr}"), 2, Duration::from_millis(20));
+        let mut stream = client
+            .subscribe::<ViewerQuery>(EmptyVars {})
+            .await
+            .expect("subscribe");
+        let error = stream
+            .next()
+            .await
+            .expect("terminal error")
+            .expect_err("retry exhaustion");
+        assert!(
+            error
+                .to_string()
+                .contains("reconnect exhausted after 2 attempts")
         );
-        let mut stream = client.subscribe::<ViewerQuery>(EmptyVars {}).await.expect("subscribe");
-        let error = stream.next().await.expect("terminal error").expect_err("retry exhaustion");
-        assert!(error.to_string().contains("reconnect exhausted after 2 attempts"));
         assert!(stream.next().await.is_none());
         server.await.expect("server");
     })
@@ -2256,21 +2377,29 @@ async fn subscription_delivered_events_replenish_reconnect_budget() {
                 )
                 .await;
                 if index == 3 {
-                    send_json(&mut ws, serde_json::json!({"type": "complete", "id": "1"}), "complete").await;
+                    send_json(
+                        &mut ws,
+                        serde_json::json!({"type": "complete", "id": "1"}),
+                        "complete",
+                    )
+                    .await;
                 } else {
                     close_test_websocket(&mut ws).await;
                 }
             }
         });
-        let client = reconnecting_subscription_client(
-            format!("ws://{addr}"),
-            1,
-            Duration::from_millis(20),
-        );
-        let mut stream = client.subscribe::<ViewerQuery>(EmptyVars {}).await.expect("subscribe");
+        let client =
+            reconnecting_subscription_client(format!("ws://{addr}"), 1, Duration::from_millis(20));
+        let mut stream = client
+            .subscribe::<ViewerQuery>(EmptyVars {})
+            .await
+            .expect("subscribe");
         for index in 0..4 {
             let event = stream.next().await.expect("event").expect("valid event");
-            assert_eq!(event.data.expect("data").viewer.id, format!("event-{index}"));
+            assert_eq!(
+                event.data.expect("data").viewer.id,
+                format!("event-{index}")
+            );
         }
         assert!(stream.next().await.is_none());
         server.await.expect("server");
@@ -2306,7 +2435,10 @@ async fn websocket_mutation_is_dispatched_once_after_ambiguous_disconnect() {
             .expect("terminal result")
             .expect_err("disconnected");
         assert!(!error.is_retryable());
-        assert!(matches!(error, GraphqlClientError::OutcomeUnknown { status_code: None }));
+        assert!(matches!(
+            error,
+            GraphqlClientError::OutcomeUnknown { status_code: None }
+        ));
         let wire = error.to_fcp_error("provider").to_response();
         assert!(!wire.retryable);
         assert!(wire.message.contains("outcome unknown"));
@@ -2343,15 +2475,24 @@ async fn subscription_reconnect_preserves_provider_retry_floor() {
                 "recovered event",
             )
             .await;
-            send_json(&mut recovered, serde_json::json!({"type": "complete", "id": "1"}), "complete").await;
+            send_json(
+                &mut recovered,
+                serde_json::json!({"type": "complete", "id": "1"}),
+                "complete",
+            )
+            .await;
         });
-        let client = reconnecting_subscription_client(
-            format!("ws://{addr}"),
-            3,
-            Duration::from_millis(20),
-        );
-        let mut stream = client.subscribe::<ViewerQuery>(EmptyVars {}).await.expect("subscribe");
-        let event = stream.next().await.expect("recovered event").expect("event");
+        let client =
+            reconnecting_subscription_client(format!("ws://{addr}"), 3, Duration::from_millis(20));
+        let mut stream = client
+            .subscribe::<ViewerQuery>(EmptyVars {})
+            .await
+            .expect("subscribe");
+        let event = stream
+            .next()
+            .await
+            .expect("recovered event")
+            .expect("event");
         assert_eq!(event.data.expect("data").viewer.id, "after-provider-floor");
         assert!(stream.next().await.is_none());
         server.await.expect("server");
@@ -2366,7 +2507,10 @@ async fn subscription_reconnect_stops_on_refusal_or_unwaitable_retry_floor() {
         for (status, headers) in [
             (401, ""),
             (403, ""),
-            (503, "X-FCP-Backpressure-Reason: budget-exhausted\r\nRetry-After: 1\r\n"),
+            (
+                503,
+                "X-FCP-Backpressure-Reason: budget-exhausted\r\nRetry-After: 1\r\n",
+            ),
             (429, "Retry-After: 3600\r\n"),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -2389,14 +2533,25 @@ async fn subscription_reconnect_stops_on_refusal_or_unwaitable_retry_floor() {
                 4,
                 Duration::from_millis(20),
             );
-            let mut stream = client.subscribe::<ViewerQuery>(EmptyVars {}).await.expect("subscribe");
-            let error = stream.next().await.expect("terminal refusal").expect_err("refused");
+            let mut stream = client
+                .subscribe::<ViewerQuery>(EmptyVars {})
+                .await
+                .expect("subscribe");
+            let error = stream
+                .next()
+                .await
+                .expect("terminal refusal")
+                .expect_err("refused");
             if status == 503 {
                 assert!(!error.is_retryable(), "host budget refusal is terminal");
                 assert!(error.to_string().contains("budget-exhausted"));
             } else {
                 match error {
-                    GraphqlClientError::HttpStatus { status: actual, retry_after, .. } => {
+                    GraphqlClientError::HttpStatus {
+                        status: actual,
+                        retry_after,
+                        ..
+                    } => {
                         assert_eq!(actual.as_u16(), status);
                         assert_eq!(
                             retry_after,
@@ -2431,12 +2586,12 @@ async fn subscription_drop_during_backoff_prevents_redial() {
                 "dropped subscription must not reconnect after backoff"
             );
         });
-        let client = reconnecting_subscription_client(
-            format!("ws://{addr}"),
-            3,
-            Duration::from_millis(400),
-        );
-        let stream = client.subscribe::<ViewerQuery>(EmptyVars {}).await.expect("subscribe");
+        let client =
+            reconnecting_subscription_client(format!("ws://{addr}"), 3, Duration::from_millis(400));
+        let stream = client
+            .subscribe::<ViewerQuery>(EmptyVars {})
+            .await
+            .expect("subscribe");
         closed_rx.await.expect("initial socket closed");
         fcp_async_core::time::sleep(Duration::from_millis(50)).await;
         drop(stream);
@@ -2472,7 +2627,9 @@ async fn subscription_drop_interrupts_reconnect_upgrade_and_ack_wait() {
                         "cancelled reconnect must release the socket"
                     );
                 } else {
-                    let _request = read_http_headers(&mut reconnect).await.expect("upgrade request");
+                    let _request = read_http_headers(&mut reconnect)
+                        .await
+                        .expect("upgrade request");
                     started_tx.send(()).expect("consumer");
                     let mut byte = [0_u8; 1];
                     let read = fcp_async_core::time::timeout(
@@ -2488,7 +2645,10 @@ async fn subscription_drop_interrupts_reconnect_upgrade_and_ack_wait() {
                     )
                     .await
                     .expect("cancellation must interrupt the five-second upgrade wait");
-                    assert!(matches!(read, Ok(0) | Err(_)), "cancelled upgrade socket remains live");
+                    assert!(
+                        matches!(read, Ok(0) | Err(_)),
+                        "cancelled upgrade socket remains live"
+                    );
                 }
                 assert!(
                     fcp_async_core::time::timeout(Duration::from_millis(150), listener.accept())
@@ -2502,7 +2662,10 @@ async fn subscription_drop_interrupts_reconnect_upgrade_and_ack_wait() {
                 3,
                 Duration::from_millis(20),
             );
-            let stream = client.subscribe::<ViewerQuery>(EmptyVars {}).await.expect("subscribe");
+            let stream = client
+                .subscribe::<ViewerQuery>(EmptyVars {})
+                .await
+                .expect("subscribe");
             started_rx.await.expect("reconnect wait started");
             drop(stream);
             server.await.expect("server");
@@ -2545,10 +2708,21 @@ async fn subscription_malformed_payload_is_terminal_after_queued_events() {
                 2,
                 Duration::from_millis(20),
             );
-            let mut stream = client.subscribe::<ViewerQuery>(EmptyVars {}).await.expect("subscribe");
-            let queued = stream.next().await.expect("queued event").expect("valid event");
+            let mut stream = client
+                .subscribe::<ViewerQuery>(EmptyVars {})
+                .await
+                .expect("subscribe");
+            let queued = stream
+                .next()
+                .await
+                .expect("queued event")
+                .expect("valid event");
             assert_eq!(queued.data.expect("data").viewer.id, "queued-before-error");
-            let error = stream.next().await.expect("terminal error").expect_err("malformed payload");
+            let error = stream
+                .next()
+                .await
+                .expect("terminal error")
+                .expect_err("malformed payload");
             assert!(matches!(error, GraphqlClientError::Protocol { .. }));
             assert!(stream.next().await.is_none());
             server.await.expect("server");
