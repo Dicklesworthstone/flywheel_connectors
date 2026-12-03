@@ -1,47 +1,53 @@
 //! Pull an explicitly authorized root into a host-owned connector-state replica.
 //!
-//! Explicit fallback donors form one bounded host-side recovery plan. The CLI
-//! still sends exactly one request to the selected recipient, never retries an
+//! Explicit fallback donors form one bounded host-side recovery plan. A pull
+//! sends exactly one request to the selected recipient, never retries an
 //! ambiguous response, and validates the complete ordered attempt receipt.
 //! `--inspect` instead checks an already-retained exact root without asking the
 //! host to contact a donor or to perform another import.
 //! `--follow` discovers and imports one current root under separately configured
 //! follow grants. It is one bounded synchronization, never a polling loop.
+//! `--follow --watch` repeats only after a verified receipt has been flushed,
+//! under one deadline and count limit. Any uncertain attempt stops the watch.
+//! As with other synchronous CLI writers, blocked output must make progress
+//! before execution can return; it never grants another request a fresh budget.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use clap::Args;
 use fcp_core::{ConnectorId, InstanceId, ObjectId, TailscaleNodeId, ZoneId};
 use fcp_host::{
-    ConnectorStateDiscoveryRequest, ConnectorStateSyncRequest,
-    ConnectorStateInspectionRequest, ConnectorStateInspectionResponse,
-    ConnectorStateInspectionStatus,
     CONNECTOR_STATE_RECOVERY_SCHEMA_VERSION, CONNECTOR_STATE_TRANSFER_SCHEMA_VERSION,
-    ConnectorStateExportRequest, ConnectorStateRecoveryOutcome, ConnectorStateRecoveryRequest,
-    ConnectorStateRecoveryResponse,
-    ConnectorStatePullRequest, ConnectorStatePullResponse, ConnectorStateTransferLimits,
+    ConnectorStateDiscoveryRequest, ConnectorStateExportRequest, ConnectorStateInspectionRequest,
+    ConnectorStateInspectionResponse, ConnectorStateInspectionStatus, ConnectorStatePullRequest,
+    ConnectorStatePullResponse, ConnectorStateRecoveryOutcome, ConnectorStateRecoveryRequest,
+    ConnectorStateRecoveryResponse, ConnectorStateSyncRequest, ConnectorStateTransferLimits,
     ConnectorStateTransferScope, MAX_CONNECTOR_STATE_EXPORT_REQUEST_BYTES,
-    MAX_CONNECTOR_STATE_TRANSFER_CANONICAL_BYTES, MAX_CONNECTOR_STATE_TRANSFER_OBJECTS,
-    MAX_CONNECTOR_STATE_TRANSFER_WIRE_BYTES,
     MAX_CONNECTOR_STATE_RECOVERY_CANDIDATES, MAX_CONNECTOR_STATE_RECOVERY_REQUEST_BYTES,
-    MAX_CONNECTOR_STATE_RECOVERY_TIMEOUT_MS,
+    MAX_CONNECTOR_STATE_RECOVERY_TIMEOUT_MS, MAX_CONNECTOR_STATE_TRANSFER_CANONICAL_BYTES,
+    MAX_CONNECTOR_STATE_TRANSFER_OBJECTS, MAX_CONNECTOR_STATE_TRANSFER_WIRE_BYTES,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use crate::{
-    CliExitCode, CommandAvailability, CommandEnvelope, DispatchOutcome, HostAdminClient,
-    KnowledgeState, inject_truth_source_metadata, resolve_host_config, sha256_prefixed,
+    CliExitCode, CommandAvailability, CommandEnvelope, Commands, ConnectorCommand,
+    ConnectorStateCommand, DispatchOutcome, ExecutionOutcome, HostAdminClient, KnowledgeState,
+    OutputFormat, PreparedCli, inject_truth_source_metadata, pipe::budget::ExecutionBudget,
+    resolve_host_config, sha256_prefixed,
 };
 
 const ADMIN_TOKEN_ENV: &str = "FCP_HOST_ADMIN_BEARER_TOKEN";
 const MAX_ADMIN_TOKEN_BYTES: u64 = 65_536;
 const MAX_PULL_RESPONSE_BYTES: u64 = 16 * 1024;
 const MAX_PULL_TIMEOUT_MS: u64 = 300_000;
+const DEFAULT_WATCH_POLL_INTERVAL_MS: u64 = 1_000;
+const DEFAULT_WATCH_MAX_SYNCS: u64 = 100;
 
 #[derive(Args, Debug, Serialize)]
 pub(crate) struct ConnectorStatePullArgs {
@@ -59,6 +65,21 @@ pub(crate) struct ConnectorStatePullArgs {
     /// configure a follow grant; an exact-root grant never grants this authority.
     #[arg(long, conflicts_with_all = ["root", "inspect", "fallback", "attempt_timeout_ms"])]
     follow: bool,
+
+    /// Repeat successful follow synchronizations, emitting flushed NDJSON.
+    ///
+    /// One --timeout-ms budget covers setup, requests, output and polling. Any
+    /// uncertain attempt stops immediately; a watch never retries a failure.
+    #[arg(long, requires = "follow", conflicts_with_all = ["root", "inspect", "fallback", "attempt_timeout_ms"])]
+    watch: bool,
+
+    /// Wait after a confirmed watch receipt; defaults to 1000 milliseconds.
+    #[arg(long, requires = "watch", value_parser = clap::value_parser!(u64).range(100..=60_000))]
+    poll_interval_ms: Option<u64>,
+
+    /// Maximum confirmed watch synchronizations; defaults to 100.
+    #[arg(long, requires = "watch", value_parser = clap::value_parser!(u64).range(1..=10_000))]
+    max_syncs: Option<u64>,
 
     /// Exact canonical connector ID; local installation is not required.
     #[arg(long)]
@@ -115,6 +136,7 @@ pub(crate) struct ConnectorStatePullArgs {
     ///
     /// With --fallback, also bounds the entire host recovery plan and must be
     /// at most 60000. A timeout does not prove that replica import did not occur.
+    /// With --watch, this is the original overall deadline, including poll waits.
     #[arg(long, default_value_t = 30_000, value_parser = clap::value_parser!(u64).range(1..=MAX_PULL_TIMEOUT_MS))]
     timeout_ms: u64,
 
@@ -130,6 +152,8 @@ pub(crate) struct ConnectorStatePullArgs {
 enum PullFailure {
     InvalidRequest,
     InvalidRecovery,
+    InvalidWatch,
+    IncompatibleWatchFormat,
     MissingHost,
     InvalidHost,
     MissingCredential,
@@ -154,6 +178,16 @@ impl PullFailure {
                 "Recovery requires at most seven PEER=GRANT fallbacks, distinct donors and grants, and positive attempt/total deadlines with attempt <= total <= 60000 ms. --attempt-timeout-ms requires --fallback.",
                 CliExitCode::Validation,
             ),
+            Self::InvalidWatch => (
+                "invalid-state-watch-request",
+                "State watch requires --follow --watch, a poll interval of 100..=60000 ms and 1..=10000 synchronizations. Watch options cannot be used with an exact root, inspection or fallback recovery; watch must use streaming dispatch.",
+                CliExitCode::Validation,
+            ),
+            Self::IncompatibleWatchFormat => (
+                "incompatible-state-watch-format",
+                "State watch emits flushed NDJSON records. Use the default format, --format ndjson or --format jsonl without buffered rendering transforms, row limits or token statistics.",
+                CliExitCode::Validation,
+            ),
             Self::MissingHost => (
                 "missing-state-pull-host",
                 "State pull requires a selected recipient host. Supply --host or configure a host context.",
@@ -161,7 +195,7 @@ impl PullFailure {
             ),
             Self::InvalidHost => (
                 "invalid-state-pull-host",
-                "The selected recipient host endpoint or client configuration is invalid.",
+                "State transfer requires HTTPS, literal loopback HTTP, or a Unix socket with a valid host read deadline. The selected host endpoint or client configuration does not meet those requirements.",
                 CliExitCode::Validation,
             ),
             Self::MissingCredential => (
@@ -208,10 +242,456 @@ impl PullFailure {
     }
 }
 
+// The loop owns admission and pacing; transport validation and flushed output
+// are separate callbacks. A callback error never authorizes another attempt.
+#[derive(Debug, PartialEq, Eq)]
+enum WatchStop<E> {
+    SyncLimit,
+    Deadline,
+    Failed(E),
+    OutputClosed,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct WatchRun<E> {
+    attempted_syncs: u64,
+    successful_syncs: u64,
+    stopped: WatchStop<E>,
+}
+
+fn watch_loop<R, E>(
+    budget: ExecutionBudget,
+    poll_interval_ms: u64,
+    max_syncs: u64,
+    mut synchronize: impl FnMut(Duration) -> std::result::Result<R, E>,
+    mut emit: impl FnMut(u64, R) -> std::io::Result<()>,
+) -> WatchRun<E> {
+    let mut run = WatchRun {
+        attempted_syncs: 0,
+        successful_syncs: 0,
+        stopped: WatchStop::Deadline,
+    };
+    loop {
+        if run.successful_syncs >= max_syncs {
+            run.stopped = WatchStop::SyncLimit;
+            return run;
+        }
+        let Ok(Some(remaining)) = budget.remaining_ms(Instant::now()) else {
+            return run;
+        };
+        run.attempted_syncs += 1;
+        let receipt = match synchronize(Duration::from_millis(remaining)) {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                run.stopped = WatchStop::Failed(error);
+                return run;
+            }
+        };
+        let sequence = run.successful_syncs + 1;
+        if emit(sequence, receipt).is_err() {
+            run.stopped = WatchStop::OutputClosed;
+            return run;
+        }
+        run.successful_syncs = sequence;
+        // A slow flush consumes the original budget. Successful output never
+        // refreshes it, and blocked output cannot be preempted by this thread.
+        let Ok(Some(remaining)) = budget.remaining_ms(Instant::now()) else {
+            return run;
+        };
+        if run.successful_syncs >= max_syncs {
+            run.stopped = WatchStop::SyncLimit;
+            return run;
+        }
+        std::thread::sleep(Duration::from_millis(poll_interval_ms.min(remaining)));
+    }
+}
+
+#[cfg(test)]
+mod watch_control_tests {
+    use super::{ExecutionBudget, WatchStop, watch_loop};
+    use std::cell::RefCell;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn watch_control_flushes_each_receipt_before_the_next_request_and_stops_at_limit() {
+        let events = RefCell::new(Vec::new());
+        let run = watch_loop(
+            ExecutionBudget::start(Some(5_000), Instant::now()),
+            0,
+            3,
+            |_| {
+                events.borrow_mut().push("request");
+                Ok::<_, &'static str>(17)
+            },
+            |sequence, receipt| {
+                assert!((1..=3).contains(&sequence));
+                assert_eq!(receipt, 17);
+                events.borrow_mut().push("flush");
+                Ok(())
+            },
+        );
+        assert_eq!(run.stopped, WatchStop::SyncLimit);
+        assert_eq!(run.attempted_syncs, 3);
+        assert_eq!(run.successful_syncs, 3);
+        assert_eq!(
+            events.into_inner(),
+            ["request", "flush", "request", "flush", "request", "flush"]
+        );
+    }
+
+    #[test]
+    fn watch_control_never_retries_an_attempted_error() {
+        let mut requests = 0;
+        let mut emitted = Vec::new();
+        let run = watch_loop(
+            ExecutionBudget::start(Some(5_000), Instant::now()),
+            0,
+            100,
+            |_| {
+                requests += 1;
+                if requests == 1 {
+                    Ok(19)
+                } else {
+                    Err("uncertain")
+                }
+            },
+            |sequence, receipt| {
+                emitted.push((sequence, receipt));
+                Ok(())
+            },
+        );
+        assert_eq!(run.stopped, WatchStop::Failed("uncertain"));
+        assert_eq!(requests, 2);
+        assert_eq!(run.attempted_syncs, 2);
+        assert_eq!(run.successful_syncs, 1);
+        assert_eq!(emitted, [(1, 19)]);
+    }
+
+    #[test]
+    fn watch_control_stops_on_partial_or_failed_output() {
+        let mut requests = 0;
+        let run = watch_loop(
+            ExecutionBudget::start(Some(5_000), Instant::now()),
+            0,
+            100,
+            |_| {
+                requests += 1;
+                Ok::<_, &'static str>(23)
+            },
+            |_, _| Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+        );
+        assert_eq!(run.stopped, WatchStop::OutputClosed);
+        assert_eq!(requests, 1);
+        assert_eq!(run.attempted_syncs, 1);
+        assert_eq!(run.successful_syncs, 0);
+    }
+
+    #[test]
+    fn watch_control_expired_setup_budget_authorizes_no_request() {
+        let started = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+        let run = watch_loop(
+            ExecutionBudget::start(Some(100), started),
+            100,
+            100,
+            |_| -> std::result::Result<(), &'static str> {
+                panic!("expired setup budget must not authorize a request")
+            },
+            |_, _| panic!("there is no confirmed receipt"),
+        );
+        assert_eq!(run.stopped, WatchStop::Deadline);
+        assert_eq!(run.attempted_syncs, 0);
+        assert_eq!(run.successful_syncs, 0);
+    }
+
+    #[test]
+    fn watch_control_output_time_never_renews_the_original_deadline() {
+        let started = Instant::now();
+        let run = watch_loop(
+            ExecutionBudget::start(Some(100), started),
+            0,
+            100,
+            |timeout| {
+                assert!(timeout <= Duration::from_millis(100));
+                Ok::<_, &'static str>(29)
+            },
+            |sequence, _| {
+                assert_eq!(sequence, 1);
+                std::thread::sleep(Duration::from_millis(120));
+                Ok(())
+            },
+        );
+        assert_eq!(run.stopped, WatchStop::Deadline);
+        assert_eq!(run.attempted_syncs, 1);
+        assert_eq!(run.successful_syncs, 1);
+    }
+
+    #[test]
+    fn watch_control_poll_wait_is_bounded_by_the_remaining_budget() {
+        let run = watch_loop(
+            ExecutionBudget::start(Some(100), Instant::now()),
+            100,
+            100,
+            |_| Ok::<_, &'static str>(31),
+            |sequence, _| {
+                assert_eq!(sequence, 1);
+                Ok(())
+            },
+        );
+        assert_eq!(run.stopped, WatchStop::Deadline);
+        assert_eq!(run.attempted_syncs, 1);
+        assert_eq!(run.successful_syncs, 1);
+    }
+}
+
+pub(crate) fn execute_watch_if_requested(
+    prepared: &PreparedCli,
+) -> Result<Option<ExecutionOutcome>> {
+    if watch_args(prepared).is_none() {
+        return Ok(None);
+    }
+    let stdout = std::io::stdout();
+    let mut writer = stdout.lock();
+    Ok(Some(ExecutionOutcome {
+        text: String::new(),
+        exit_code: execute_watch_with_writer(prepared, &mut writer)?,
+    }))
+}
+
+fn watch_args(prepared: &PreparedCli) -> Option<&ConnectorStatePullArgs> {
+    let Commands::Connector(connector) = &prepared.cli.command else {
+        return None;
+    };
+    let ConnectorCommand::State(state) = &connector.command else {
+        return None;
+    };
+    let ConnectorStateCommand::Pull(args) = &state.command else {
+        return None;
+    };
+    args.watch.then_some(args)
+}
+
+struct PreparedWatch {
+    client: HostAdminClient,
+    token: Zeroizing<String>,
+    request: ConnectorStateSyncRequest,
+    endpoint_hash: String,
+    poll_interval_ms: u64,
+    max_syncs: u64,
+}
+
+fn prepare_watch(
+    prepared: &PreparedCli,
+    args: &ConnectorStatePullArgs,
+    budget: ExecutionBudget,
+) -> std::result::Result<PreparedWatch, PullFailure> {
+    // Unlike tail's event limit, the global row limit is a buffered rendering
+    // transform. Watch has its own explicit maximum synchronization count.
+    if !matches!(
+        prepared.format,
+        OutputFormat::Toon | OutputFormat::Ndjson | OutputFormat::Jsonl
+    ) || prepared.render_options.has_transform()
+        || prepared.cli.token_stats
+        || !prepared.cli.columns.is_empty()
+        || prepared.cli.sort_by.is_some()
+        || prepared.cli.limit != 0
+        || prepared.cli.no_headers
+    {
+        return Err(PullFailure::IncompatibleWatchFormat);
+    }
+    let poll_interval_ms = args
+        .poll_interval_ms
+        .unwrap_or(DEFAULT_WATCH_POLL_INTERVAL_MS);
+    let max_syncs = args.max_syncs.unwrap_or(DEFAULT_WATCH_MAX_SYNCS);
+    if !args.watch
+        || !args.follow
+        || !(100..=60_000).contains(&poll_interval_ms)
+        || !(1..=10_000).contains(&max_syncs)
+    {
+        return Err(PullFailure::InvalidWatch);
+    }
+    let request = prepare_follow(args)?;
+    let _ = budget
+        .remaining_ms(Instant::now())
+        .map_err(|_| PullFailure::Timeout)?;
+    let host = resolve_host_config(prepared.cli.host.as_deref())
+        .map_err(|_| PullFailure::InvalidHost)?
+        .ok_or(PullFailure::MissingHost)?;
+    let _ = budget
+        .remaining_ms(Instant::now())
+        .map_err(|_| PullFailure::Timeout)?;
+    // Owner credentials must never inherit an environment proxy or travel to
+    // an unprotected remote HTTP endpoint. Redirects and retries are disabled.
+    let client = HostAdminClient::for_invocation_inspection(&host.endpoint)
+        .map_err(|_| PullFailure::InvalidHost)?;
+    let _ = budget
+        .remaining_ms(Instant::now())
+        .map_err(|_| PullFailure::Timeout)?;
+    let token = read_admin_token(args.admin_token_file.as_deref())?;
+    let _ = budget
+        .remaining_ms(Instant::now())
+        .map_err(|_| PullFailure::Timeout)?;
+    Ok(PreparedWatch {
+        client,
+        token,
+        request,
+        endpoint_hash: sha256_prefixed(host.endpoint.as_bytes()),
+        poll_interval_ms,
+        max_syncs,
+    })
+}
+
+fn execute_watch_with_writer(prepared: &PreparedCli, writer: &mut dyn Write) -> Result<ExitCode> {
+    let started = Instant::now();
+    let Some(args) = watch_args(prepared) else {
+        anyhow::bail!("state watch requires the connector state pull --watch command");
+    };
+    // Setup and credential resolution consume this same deadline. Neither a
+    // successful request nor a successful flush creates a new command budget.
+    let budget = ExecutionBudget::start(Some(args.timeout_ms), started);
+    let watch = match prepare_watch(prepared, args, budget) {
+        Ok(watch) => watch,
+        Err(error) => {
+            let mut record = watch_record("error", 0, 0, None, started);
+            let exit_code = watch_error_fields(&mut record, error, None);
+            return Ok(if write_watch_record(writer, &record).is_ok() {
+                exit_code.into()
+            } else {
+                CliExitCode::Transport.into()
+            });
+        }
+    };
+    let mut start = watch_record("start", 0, 0, None, started);
+    start["request"] = json!(&watch.request);
+    start["host_endpoint_hash"] = json!(&watch.endpoint_hash);
+    start["timeout_ms"] = json!(args.timeout_ms);
+    start["poll_interval_ms"] = json!(watch.poll_interval_ms);
+    start["max_syncs"] = json!(watch.max_syncs);
+    start["transfer_outcome"] = json!("not-started");
+    if write_watch_record(writer, &start).is_err() {
+        return Ok(CliExitCode::Transport.into());
+    }
+
+    let mut last_verified_root = None;
+    let run = watch_loop(
+        budget,
+        watch.poll_interval_ms,
+        watch.max_syncs,
+        |timeout| follow(&watch.client, &watch.request, &watch.token, timeout),
+        |sequence, receipt| {
+            let root = receipt.root_object_id;
+            let mut record = watch_record("replica", sequence, sequence, Some(root), started);
+            record["sequence"] = json!(sequence);
+            record["replica"] = json!(receipt);
+            record["transfer_outcome"] = json!("verified");
+            write_watch_record(writer, &record)?;
+            // Evidence advances only after the complete verified receipt was
+            // delivered. This root need not be either peer's current head.
+            last_verified_root = Some(root);
+            Ok(())
+        },
+    );
+    if matches!(run.stopped, WatchStop::OutputClosed) {
+        // A partial frame may already be on stdout. Never append a summary or
+        // return an anyhow error that the outer renderer could print after it.
+        return Ok(CliExitCode::Transport.into());
+    }
+    let mut terminal = watch_record(
+        "complete",
+        run.attempted_syncs,
+        run.successful_syncs,
+        last_verified_root,
+        started,
+    );
+    terminal["transfer_outcome"] = json!(if run.successful_syncs == 0 {
+        "not-started"
+    } else {
+        "verified"
+    });
+    let exit_code = match run.stopped {
+        WatchStop::SyncLimit => {
+            terminal["reason"] = json!("sync-limit");
+            CliExitCode::Success
+        }
+        WatchStop::Deadline => {
+            if run.successful_syncs == 0 {
+                watch_error_fields(&mut terminal, PullFailure::Timeout, None)
+            } else {
+                terminal["reason"] = json!("deadline");
+                CliExitCode::Success
+            }
+        }
+        WatchStop::Failed(error) => {
+            // A lost/error receipt never erases earlier confirmed evidence,
+            // but it cannot establish the outcome of the current attempt.
+            watch_error_fields(&mut terminal, error, Some(run.attempted_syncs))
+        }
+        WatchStop::OutputClosed => unreachable!("output failure handled above"),
+    };
+    Ok(if write_watch_record(writer, &terminal).is_ok() {
+        exit_code.into()
+    } else {
+        CliExitCode::Transport.into()
+    })
+}
+
+fn watch_record(
+    record_type: &str,
+    attempted_syncs: u64,
+    successful_syncs: u64,
+    last_verified_root: Option<ObjectId>,
+    started: Instant,
+) -> Value {
+    json!({
+        "type": record_type, "command": "connector", "subcommand": "state pull",
+        "mode": "watch", "source": if attempted_syncs == 0 { "local-validation" } else { "host-admin-api" },
+        "attempted_syncs": attempted_syncs, "successful_syncs": successful_syncs,
+        "last_verified_root": last_verified_root, "elapsed_ms": started.elapsed().as_millis(),
+        "replica_only": true, "connector_activated": false, "lease_acquired": false,
+        "automatic_retry_allowed": false,
+        "current_donor_head": "unconfirmed", "current_replica_head": "unconfirmed",
+    })
+}
+
+fn watch_error_fields(
+    record: &mut Value,
+    error: PullFailure,
+    attempted_sync: Option<u64>,
+) -> CliExitCode {
+    let (kind, message, exit_code) = error.description();
+    let message = if error == PullFailure::Timeout && attempted_sync.is_none() {
+        "State watch exhausted its original deadline before starting a synchronization. No state import was requested."
+    } else {
+        message
+    };
+    record["type"] = json!("error");
+    record["reason"] = json!("failed");
+    record["attempted_sync"] = json!(attempted_sync);
+    record["transfer_outcome"] = json!(if attempted_sync.is_some() {
+        "unknown"
+    } else {
+        "not-started"
+    });
+    record["error"] = json!({
+        "type": kind, "message": message,
+        "http_status": match error { PullFailure::Http(status) => Some(status), _ => None },
+    });
+    exit_code
+}
+
+fn write_watch_record(writer: &mut dyn Write, record: &Value) -> std::io::Result<()> {
+    serde_json::to_writer(&mut *writer, record).map_err(std::io::Error::other)?;
+    writer.write_all(b"\n")?;
+    writer.flush()
+}
+
 pub(crate) fn dispatch(
     args: &ConnectorStatePullArgs,
     explicit_host: Option<&str>,
 ) -> Result<DispatchOutcome> {
+    // Streaming watches must never silently become buffered one-shot mutations.
+    if args.watch || args.poll_interval_ms.is_some() || args.max_syncs.is_some() {
+        return Ok(failure(PullFailure::InvalidWatch, false));
+    }
     if args.inspect {
         return Ok(dispatch_inspection(args, explicit_host));
     }
@@ -232,7 +712,7 @@ pub(crate) fn dispatch(
         Ok(None) => return Ok(failure(PullFailure::MissingHost, false)),
         Err(_) => return Ok(failure(PullFailure::InvalidHost, false)),
     };
-    let client = match HostAdminClient::new(&host.endpoint) {
+    let client = match HostAdminClient::for_invocation_inspection(&host.endpoint) {
         Ok(client) => client,
         Err(_) => return Ok(failure(PullFailure::InvalidHost, false)),
     };
@@ -241,10 +721,17 @@ pub(crate) fn dispatch(
         Err(error) => return Ok(failure(error, false)),
     };
     if let Some(plan) = recovery {
-        return Ok(match recover(&client, &plan, &token, Duration::from_millis(args.timeout_ms)) {
-            Ok(response) => recovery_success(&host.endpoint, response),
-            Err(error) => failure(error, true),
-        });
+        return Ok(
+            match recover(
+                &client,
+                &plan,
+                &token,
+                Duration::from_millis(args.timeout_ms),
+            ) {
+                Ok(response) => recovery_success(&host.endpoint, response),
+                Err(error) => failure(error, true),
+            },
+        );
     }
     match pull(
         &client,
@@ -267,7 +754,7 @@ fn dispatch_follow(args: &ConnectorStatePullArgs, explicit_host: Option<&str>) -
         Ok(None) => return follow_failure(PullFailure::MissingHost, false),
         Err(_) => return follow_failure(PullFailure::InvalidHost, false),
     };
-    let client = match HostAdminClient::new(&host.endpoint) {
+    let client = match HostAdminClient::for_invocation_inspection(&host.endpoint) {
         Ok(client) => client,
         Err(_) => return follow_failure(PullFailure::InvalidHost, false),
     };
@@ -318,7 +805,7 @@ fn dispatch_inspection(
         Ok(None) => return inspection_failure(PullFailure::MissingHost, false),
         Err(_) => return inspection_failure(PullFailure::InvalidHost, false),
     };
-    let client = match HostAdminClient::new(&host.endpoint) {
+    let client = match HostAdminClient::for_invocation_inspection(&host.endpoint) {
         Ok(client) => client,
         Err(_) => return inspection_failure(PullFailure::InvalidHost, false),
     };
@@ -377,7 +864,10 @@ fn inspect_replica(
     Ok(response)
 }
 
-fn inspection_success(endpoint: &str, response: ConnectorStateInspectionResponse) -> DispatchOutcome {
+fn inspection_success(
+    endpoint: &str,
+    response: ConnectorStateInspectionResponse,
+) -> DispatchOutcome {
     let (observed, message) = match response.status {
         ConnectorStateInspectionStatus::Verified => (
             "verified",
@@ -404,12 +894,18 @@ fn inspection_success(endpoint: &str, response: ConnectorStateInspectionResponse
     });
     CommandEnvelope::new(CommandAvailability::LiveRuntime, "connector").inject_into(&mut payload);
     inject_truth_source_metadata(&mut payload, KnowledgeState::HostBacked);
-    DispatchOutcome { payload, exit_code: CliExitCode::Success }
+    DispatchOutcome {
+        payload,
+        exit_code: CliExitCode::Success,
+    }
 }
 
 fn inspection_failure(error: PullFailure, attempted: bool) -> DispatchOutcome {
     let (kind, message) = match error {
-        PullFailure::InvalidRequest | PullFailure::InvalidRecovery => (
+        PullFailure::InvalidRequest
+        | PullFailure::InvalidRecovery
+        | PullFailure::InvalidWatch
+        | PullFailure::IncompatibleWatchFormat => (
             "invalid-state-inspection-request",
             "Inspection requires exact connector, zone, donor, grant and root bindings with bounded limits, and cannot be combined with fallback donors or an attempt timeout.",
         ),
@@ -419,7 +915,7 @@ fn inspection_failure(error: PullFailure, attempted: bool) -> DispatchOutcome {
         ),
         PullFailure::InvalidHost => (
             "invalid-state-inspection-host",
-            "The selected host endpoint or client configuration is invalid.",
+            "State inspection requires HTTPS, literal loopback HTTP, or a Unix socket with a valid host read deadline. The selected host endpoint or client configuration does not meet those requirements.",
         ),
         PullFailure::MissingCredential => (
             "missing-admin-credential",
@@ -467,13 +963,16 @@ fn inspection_failure(error: PullFailure, attempted: bool) -> DispatchOutcome {
     if attempted {
         inject_truth_source_metadata(&mut payload, KnowledgeState::HostBacked);
     }
-    DispatchOutcome { payload, exit_code: error.description().2 }
+    DispatchOutcome {
+        payload,
+        exit_code: error.description().2,
+    }
 }
 
 fn prepare_request(
     args: &ConnectorStatePullArgs,
 ) -> std::result::Result<ConnectorStatePullRequest, PullFailure> {
-    if args.follow {
+    if args.follow || args.watch || args.poll_interval_ms.is_some() || args.max_syncs.is_some() {
         return Err(PullFailure::InvalidRequest);
     }
     let authority = prepare_authority(args)?;
@@ -513,6 +1012,9 @@ fn prepare_follow(
         || args.attempt_timeout_ms.is_some()
     {
         return Err(PullFailure::InvalidRequest);
+    }
+    if !args.watch && (args.poll_interval_ms.is_some() || args.max_syncs.is_some()) {
+        return Err(PullFailure::InvalidWatch);
     }
     let request = prepare_authority(args)?;
     let encoded =
@@ -588,7 +1090,9 @@ fn prepare_recovery(
         if fallback.len() > 1025 {
             return Err(PullFailure::InvalidRecovery);
         }
-        let (peer, grant) = fallback.split_once('=').ok_or(PullFailure::InvalidRecovery)?;
+        let (peer, grant) = fallback
+            .split_once('=')
+            .ok_or(PullFailure::InvalidRecovery)?;
         let mut candidate = primary.clone();
         candidate.peer_node = peer.to_owned();
         candidate.request.grant_id = grant.to_owned();
@@ -596,7 +1100,9 @@ fn prepare_recovery(
     }
     let plan = ConnectorStateRecoveryRequest {
         candidates,
-        attempt_timeout_ms: args.attempt_timeout_ms.unwrap_or(10_000_u64.min(args.timeout_ms)),
+        attempt_timeout_ms: args
+            .attempt_timeout_ms
+            .unwrap_or(10_000_u64.min(args.timeout_ms)),
         total_timeout_ms: args.timeout_ms,
     };
     plan.validate().map_err(|_| PullFailure::InvalidRecovery)?;
@@ -641,7 +1147,13 @@ fn pull(
     token: &str,
     timeout: Duration,
 ) -> std::result::Result<ConnectorStatePullResponse, PullFailure> {
-    let body = post_pull(client, &request.request.scope.connector_id, request, token, timeout)?;
+    let body = post_pull(
+        client,
+        &request.request.scope.connector_id,
+        request,
+        token,
+        timeout,
+    )?;
     let response: ConnectorStatePullResponse =
         serde_json::from_slice(&body).map_err(|_| PullFailure::InvalidResponse)?;
     validate_response(request, &response)?;
@@ -685,9 +1197,15 @@ fn recover(
     token: &str,
     timeout: Duration,
 ) -> std::result::Result<ConnectorStateRecoveryResponse, PullFailure> {
-    request.validate().map_err(|_| PullFailure::InvalidRecovery)?;
+    request
+        .validate()
+        .map_err(|_| PullFailure::InvalidRecovery)?;
     let body = post_pull(
-        client, &request.candidates[0].request.scope.connector_id, request, token, timeout,
+        client,
+        &request.candidates[0].request.scope.connector_id,
+        request,
+        token,
+        timeout,
     )?;
     let response: ConnectorStateRecoveryResponse =
         serde_json::from_slice(&body).map_err(|_| PullFailure::InvalidResponse)?;
@@ -702,10 +1220,7 @@ fn post_pull(
     token: &str,
     timeout: Duration,
 ) -> std::result::Result<Vec<u8>, PullFailure> {
-    let path = format!(
-        "/rpc/admin/connectors/{}/state/pull",
-        connector_id,
-    );
+    let path = format!("/rpc/admin/connectors/{}/state/pull", connector_id,);
     // One selected-host request: no discovery, redirects or client-side retry.
     // An explicit recovery plan authorizes only host-side download failover.
     // An interrupted recipient response cannot prove no import occurred.
@@ -871,6 +1386,7 @@ mod tests {
 
     enum Reply {
         Json(u16, Value),
+        DelayedJson(Duration, Value),
         Redirect(String),
         Oversized(bool),
         Stalled,
@@ -881,6 +1397,7 @@ mod tests {
         line: String,
         headers: BTreeMap<String, String>,
         body: Value,
+        received_at: Instant,
     }
 
     struct TestHost {
@@ -892,6 +1409,10 @@ mod tests {
 
     impl TestHost {
         fn start(reply: Reply) -> Self {
+            Self::start_many(vec![reply])
+        }
+
+        fn start_many(replies: Vec<Reply>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -899,72 +1420,88 @@ mod tests {
             let (release, released) = mpsc::channel();
             let worker = thread::spawn(move || {
                 let deadline = Instant::now() + Duration::from_secs(5);
-                let mut stream = loop {
-                    match listener.accept() {
-                        Ok((stream, _)) => break stream,
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                        Err(error) => panic!("test host accept: {error}"),
-                    }
-                    match released.recv_timeout(Duration::from_millis(10)) {
-                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            assert!(Instant::now() < deadline, "state pull did not connect");
+                for reply in replies {
+                    let mut stream = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                            Err(error) => panic!("test host accept: {error}"),
                         }
-                    }
-                };
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                stream
-                    .set_write_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                let mut headers = BTreeMap::new();
-                loop {
-                    let mut header = String::new();
-                    assert!(reader.read_line(&mut header).unwrap() > 0);
-                    if header == "\r\n" {
-                        break;
-                    }
-                    let (key, value) = header.split_once(':').unwrap();
-                    headers.insert(key.to_ascii_lowercase(), value.trim().to_owned());
-                }
-                let length: usize = headers["content-length"].parse().unwrap();
-                assert!(length <= MAX_CONNECTOR_STATE_RECOVERY_REQUEST_BYTES);
-                let mut body = vec![0; length];
-                reader.read_exact(&mut body).unwrap();
-                capture
-                    .send(CapturedRequest {
-                        line: line.trim().to_owned(),
-                        headers,
-                        body: serde_json::from_slice(&body).unwrap(),
-                    })
-                    .unwrap();
-                match reply {
-                    Reply::Json(status, body) => {
-                        let body = body.to_string();
-                        write!(stream, "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-                    }
-                    Reply::Redirect(location) => {
-                        write!(stream, "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
-                    }
-                    Reply::Oversized(known_length) => {
-                        let length = usize::try_from(MAX_PULL_RESPONSE_BYTES).unwrap() + 1;
-                        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n").unwrap();
-                        if known_length {
-                            write!(stream, "Content-Length: {length}\r\n").unwrap();
+                        match released.recv_timeout(Duration::from_millis(10)) {
+                            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                assert!(Instant::now() < deadline, "state pull did not connect");
+                            }
                         }
-                        stream.write_all(b"\r\n").unwrap();
-                        let _ = stream.write_all(&vec![b' '; length]);
+                    };
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    stream
+                        .set_write_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let mut headers = BTreeMap::new();
+                    loop {
+                        let mut header = String::new();
+                        assert!(reader.read_line(&mut header).unwrap() > 0);
+                        if header == "\r\n" {
+                            break;
+                        }
+                        let (key, value) = header.split_once(':').unwrap();
+                        headers.insert(key.to_ascii_lowercase(), value.trim().to_owned());
                     }
-                    Reply::Stalled => {
-                        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 512\r\nConnection: close\r\n\r\n{").unwrap();
-                        stream.flush().unwrap();
-                        let _ = released.recv_timeout(Duration::from_secs(5));
+                    let length: usize = headers["content-length"].parse().unwrap();
+                    assert!(length <= MAX_CONNECTOR_STATE_RECOVERY_REQUEST_BYTES);
+                    let mut body = vec![0; length];
+                    reader.read_exact(&mut body).unwrap();
+                    capture
+                        .send(CapturedRequest {
+                            line: line.trim().to_owned(),
+                            headers,
+                            body: serde_json::from_slice(&body).unwrap(),
+                            received_at: Instant::now(),
+                        })
+                        .unwrap();
+                    match reply {
+                        Reply::Json(status, body) => {
+                            let body = body.to_string();
+                            write!(stream, "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                        }
+                        Reply::DelayedJson(delay, body) => {
+                            if released.recv_timeout(delay) != Err(mpsc::RecvTimeoutError::Timeout)
+                            {
+                                return;
+                            }
+                            let body = body.to_string();
+                            let _ = write!(
+                                stream,
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                        }
+                        Reply::Redirect(location) => {
+                            write!(stream, "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                        }
+                        Reply::Oversized(known_length) => {
+                            let length = usize::try_from(MAX_PULL_RESPONSE_BYTES).unwrap() + 1;
+                            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n").unwrap();
+                            if known_length {
+                                write!(stream, "Content-Length: {length}\r\n").unwrap();
+                            }
+                            stream.write_all(b"\r\n").unwrap();
+                            let _ = stream.write_all(&vec![b' '; length]);
+                        }
+                        Reply::Stalled => {
+                            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 512\r\nConnection: close\r\n\r\n{").unwrap();
+                            stream.flush().unwrap();
+                            let _ = released.recv_timeout(Duration::from_secs(5));
+                            return;
+                        }
+                        Reply::Disconnect => {}
                     }
-                    Reply::Disconnect => {}
                 }
             });
             Self {
@@ -981,6 +1518,12 @@ mod tests {
             self.worker.take().unwrap().join().unwrap();
             captured
         }
+
+        fn finish_many(mut self) -> Vec<CapturedRequest> {
+            let _ = self.release.send(());
+            self.worker.take().unwrap().join().unwrap();
+            self.captured.try_iter().collect()
+        }
     }
 
     impl Drop for TestHost {
@@ -996,6 +1539,9 @@ mod tests {
         ConnectorStatePullArgs {
             inspect: false,
             follow: false,
+            watch: false,
+            poll_interval_ms: None,
+            max_syncs: None,
             connector: "fcp.test:request-response:v1".to_owned(),
             zone: "z:work".to_owned(),
             peer: "node-donor".to_owned(),
@@ -1068,6 +1614,604 @@ mod tests {
         .into_iter()
         .map(str::to_owned)
         .collect()
+    }
+
+    fn prepared_watch(endpoint: &str, extra: &[&str]) -> (tempfile::TempDir, PreparedCli) {
+        let directory = tempfile::tempdir().unwrap();
+        let token = directory.path().join("private-watch-token");
+        std::fs::write(&token, "fixture-admin-secret\n").unwrap();
+        let mut arguments = [
+            "fwc",
+            "--host",
+            endpoint,
+            "connector",
+            "state",
+            "pull",
+            "--follow",
+            "--watch",
+            "--connector",
+            "fcp.test:request-response:v1",
+            "--zone",
+            "z:work",
+            "--peer",
+            "node-donor",
+            "--grant",
+            "grant-state-root",
+            "--instance",
+            "inst-source",
+            "--max-objects",
+            "128",
+            "--max-canonical-bytes",
+            "65536",
+            "--max-wire-bytes",
+            "262144",
+            "--admin-token-file",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        arguments.push(token.to_string_lossy().into_owned());
+        arguments.extend(extra.iter().map(|value| (*value).to_owned()));
+        (
+            directory,
+            crate::prepare_cli(&arguments).expect("valid watch arguments"),
+        )
+    }
+
+    fn watch_args_mut(prepared: &mut PreparedCli) -> &mut ConnectorStatePullArgs {
+        let Commands::Connector(connector) = &mut prepared.cli.command else {
+            panic!("connector command expected");
+        };
+        let ConnectorCommand::State(state) = &mut connector.command else {
+            panic!("connector state command expected");
+        };
+        let ConnectorStateCommand::Pull(args) = &mut state.command else {
+            panic!("connector state pull command expected");
+        };
+        args
+    }
+
+    fn watch_records(bytes: &[u8]) -> Vec<Value> {
+        std::str::from_utf8(bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[derive(Default)]
+    struct WatchWriter {
+        bytes: Vec<u8>,
+        flushes: usize,
+        fail_flush: Option<usize>,
+        partial_after_flush: Option<(usize, usize)>,
+        delay_first_flush: Duration,
+        failed: bool,
+        calls_after_failure: usize,
+    }
+
+    impl Write for WatchWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.failed {
+                self.calls_after_failure += 1;
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            if let Some((after, remaining)) = &mut self.partial_after_flush {
+                if self.flushes >= *after {
+                    if *remaining == 0 {
+                        self.failed = true;
+                        return Err(std::io::ErrorKind::BrokenPipe.into());
+                    }
+                    let length = bytes.len().min(*remaining);
+                    self.bytes.extend_from_slice(&bytes[..length]);
+                    *remaining -= length;
+                    return Ok(length);
+                }
+            }
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.failed {
+                self.calls_after_failure += 1;
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            self.flushes += 1;
+            if self.fail_flush == Some(self.flushes) {
+                self.failed = true;
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            if self.flushes == 1 && !self.delay_first_flush.is_zero() {
+                thread::sleep(self.delay_first_flush);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn watch_streams_advancing_and_unchanged_roots_with_pacing_and_a_count_limit() {
+        let request = prepare_request(&args()).unwrap();
+        let first = response(&request, true);
+        let mut advanced = first.clone();
+        advanced.root_object_id = "33".repeat(32).parse().unwrap();
+        let mut unchanged = advanced.clone();
+        unchanged.replica_root_published = false;
+        let host = TestHost::start_many(vec![
+            Reply::Json(200, json!(first)),
+            Reply::Json(200, json!(advanced)),
+            Reply::Json(200, json!(unchanged)),
+            Reply::Json(200, json!(first)),
+        ]);
+        let (_directory, prepared) = prepared_watch(
+            &host.endpoint,
+            &[
+                "--format",
+                "ndjson",
+                "--poll-interval-ms",
+                "100",
+                "--max-syncs",
+                "3",
+                "--timeout-ms",
+                "2000",
+            ],
+        );
+        let expected = prepare_follow(watch_args(&prepared).unwrap()).unwrap();
+        let mut writer = WatchWriter::default();
+        assert_eq!(
+            execute_watch_with_writer(&prepared, &mut writer).unwrap(),
+            CliExitCode::Success.into()
+        );
+        let requests = host.finish_many();
+        assert_eq!(requests.len(), 3);
+        for request in &requests {
+            assert_eq!(request.body, json!({"sync": &expected}));
+            assert_eq!(
+                request.headers["authorization"],
+                "Bearer fixture-admin-secret"
+            );
+            assert_eq!(request.headers["x-fcp-zone"], "z:owner");
+        }
+        for pair in requests.windows(2) {
+            assert!(
+                pair[1].received_at.duration_since(pair[0].received_at)
+                    >= Duration::from_millis(100)
+            );
+        }
+        let records = watch_records(&writer.bytes);
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| record["type"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["start", "replica", "replica", "replica", "complete"]
+        );
+        assert_eq!(writer.flushes, records.len());
+        assert_eq!(records[0]["poll_interval_ms"], 100);
+        assert_eq!(records[0]["max_syncs"], 3);
+        assert_eq!(records[0]["last_verified_root"], Value::Null);
+        for (index, receipt) in [first, advanced, unchanged].into_iter().enumerate() {
+            assert_eq!(records[index + 1]["sequence"], index + 1);
+            assert_eq!(records[index + 1]["replica"], json!(receipt));
+            assert_eq!(
+                records[index + 1]["last_verified_root"],
+                json!(receipt.root_object_id)
+            );
+        }
+        let terminal = records.last().unwrap();
+        assert_eq!(terminal["reason"], "sync-limit");
+        assert_eq!(terminal["attempted_syncs"], 3);
+        assert_eq!(terminal["successful_syncs"], 3);
+        assert_eq!(terminal["last_verified_root"], "33".repeat(32));
+        assert_eq!(terminal["current_donor_head"], "unconfirmed");
+        assert_eq!(terminal["current_replica_head"], "unconfirmed");
+        for record in &records {
+            assert_eq!(record["automatic_retry_allowed"], false);
+            assert_eq!(record["connector_activated"], false);
+            assert_eq!(record["lease_acquired"], false);
+        }
+        let encoded = String::from_utf8(writer.bytes).unwrap();
+        assert!(!encoded.contains("fixture-admin-secret"));
+        assert!(!encoded.contains("private-watch-token"));
+    }
+
+    #[test]
+    fn watch_stops_on_auth_transport_and_receipt_errors_preserving_prior_evidence() {
+        let valid = json!(response(&prepare_request(&args()).unwrap(), true));
+        let mut mismatched = valid.clone();
+        mismatched["grant_id"] = json!("wrong-grant");
+        for reply in [
+            Reply::Json(401, json!({"message": "reflected-private-state"})),
+            Reply::Json(403, json!({"message": "fixture-admin-secret"})),
+            Reply::Json(500, json!({})),
+            Reply::Json(200, mismatched),
+            Reply::Json(200, json!({"sync": valid.clone()})),
+            Reply::Oversized(false),
+            Reply::Disconnect,
+        ] {
+            let host = TestHost::start_many(vec![
+                Reply::Json(200, valid.clone()),
+                reply,
+                Reply::Json(200, valid.clone()),
+            ]);
+            let (_directory, prepared) = prepared_watch(
+                &host.endpoint,
+                &[
+                    "--poll-interval-ms",
+                    "100",
+                    "--max-syncs",
+                    "3",
+                    "--timeout-ms",
+                    "2000",
+                ],
+            );
+            let mut writer = Vec::new();
+            assert_ne!(
+                execute_watch_with_writer(&prepared, &mut writer).unwrap(),
+                CliExitCode::Success.into()
+            );
+            assert_eq!(host.finish_many().len(), 2);
+            let records = watch_records(&writer);
+            assert_eq!(records.len(), 3);
+            let terminal = records.last().unwrap();
+            assert_eq!(terminal["type"], "error");
+            assert_eq!(terminal["attempted_sync"], 2);
+            assert_eq!(terminal["attempted_syncs"], 2);
+            assert_eq!(terminal["successful_syncs"], 1);
+            assert_eq!(terminal["last_verified_root"], "11".repeat(32));
+            assert_eq!(terminal["transfer_outcome"], "unknown");
+            assert_eq!(terminal["automatic_retry_allowed"], false);
+            assert!(terminal.get("replica").is_none());
+            let encoded = String::from_utf8(writer).unwrap();
+            assert!(!encoded.contains("reflected-private-state"));
+            assert!(!encoded.contains("fixture-admin-secret"));
+        }
+    }
+
+    #[test]
+    fn watch_inflight_deadline_is_uncertain_and_never_retried() {
+        let valid = json!(response(&prepare_request(&args()).unwrap(), true));
+        for prior_success in [false, true] {
+            let mut replies = Vec::new();
+            if prior_success {
+                replies.push(Reply::Json(200, valid.clone()));
+            }
+            replies.extend([Reply::Stalled, Reply::Json(200, valid.clone())]);
+            let host = TestHost::start_many(replies);
+            let (_directory, prepared) = prepared_watch(
+                &host.endpoint,
+                &[
+                    "--poll-interval-ms",
+                    "100",
+                    "--max-syncs",
+                    "3",
+                    "--timeout-ms",
+                    "500",
+                ],
+            );
+            let mut writer = Vec::new();
+            assert_eq!(
+                execute_watch_with_writer(&prepared, &mut writer).unwrap(),
+                CliExitCode::Transport.into()
+            );
+            let expected_attempts = usize::from(prior_success) + 1;
+            assert_eq!(host.finish_many().len(), expected_attempts);
+            let records = watch_records(&writer);
+            let terminal = records.last().unwrap();
+            assert_eq!(terminal["type"], "error");
+            assert_eq!(terminal["error"]["type"], "state-pull-timeout");
+            assert_eq!(terminal["transfer_outcome"], "unknown");
+            assert_eq!(terminal["successful_syncs"], usize::from(prior_success));
+            assert_eq!(terminal["attempted_sync"], expected_attempts);
+            assert_eq!(
+                terminal["last_verified_root"],
+                if prior_success {
+                    json!("11".repeat(32))
+                } else {
+                    Value::Null
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn watch_network_time_and_poll_wait_share_the_original_deadline() {
+        let valid = json!(response(&prepare_request(&args()).unwrap(), true));
+        let host = TestHost::start_many(vec![
+            Reply::DelayedJson(Duration::from_millis(250), valid.clone()),
+            Reply::Json(200, valid),
+        ]);
+        let (_directory, prepared) = prepared_watch(
+            &host.endpoint,
+            &[
+                "--poll-interval-ms",
+                "1000",
+                "--max-syncs",
+                "3",
+                "--timeout-ms",
+                "600",
+            ],
+        );
+        let mut writer = Vec::new();
+        assert_eq!(
+            execute_watch_with_writer(&prepared, &mut writer).unwrap(),
+            CliExitCode::Success.into()
+        );
+        assert_eq!(host.finish_many().len(), 1);
+        let records = watch_records(&writer);
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[2]["type"], "complete");
+        assert_eq!(records[2]["reason"], "deadline");
+        assert_eq!(records[2]["successful_syncs"], 1);
+        assert_eq!(records[2]["attempted_syncs"], 1);
+        assert_eq!(records[2]["last_verified_root"], "11".repeat(32));
+    }
+
+    #[test]
+    fn watch_closed_output_prevents_further_requests_and_terminal_frames() {
+        let valid = json!(response(&prepare_request(&args()).unwrap(), true));
+        for (mut writer, expected_requests) in [
+            (
+                WatchWriter {
+                    fail_flush: Some(1),
+                    ..WatchWriter::default()
+                },
+                0,
+            ),
+            (
+                WatchWriter {
+                    partial_after_flush: Some((0, 12)),
+                    ..WatchWriter::default()
+                },
+                0,
+            ),
+            (
+                WatchWriter {
+                    fail_flush: Some(2),
+                    ..WatchWriter::default()
+                },
+                1,
+            ),
+            (
+                WatchWriter {
+                    partial_after_flush: Some((1, 12)),
+                    ..WatchWriter::default()
+                },
+                1,
+            ),
+        ] {
+            let host = TestHost::start_many(vec![
+                Reply::Json(200, valid.clone()),
+                Reply::Json(200, valid.clone()),
+            ]);
+            let (_directory, prepared) = prepared_watch(
+                &host.endpoint,
+                &[
+                    "--poll-interval-ms",
+                    "100",
+                    "--max-syncs",
+                    "3",
+                    "--timeout-ms",
+                    "2000",
+                ],
+            );
+            assert_eq!(
+                execute_watch_with_writer(&prepared, &mut writer).unwrap(),
+                CliExitCode::Transport.into()
+            );
+            assert_eq!(host.finish_many().len(), expected_requests);
+            assert!(writer.failed);
+            assert_eq!(writer.calls_after_failure, 0);
+            let encoded = String::from_utf8(writer.bytes).unwrap();
+            assert!(!encoded.contains("\"type\":\"complete\""));
+            assert!(!encoded.contains("\"type\":\"error\""));
+        }
+    }
+
+    #[test]
+    fn watch_setup_and_start_flush_expiry_are_not_successful_synchronizations() {
+        let valid = json!(response(&prepare_request(&args()).unwrap(), true));
+        let host = TestHost::start_many(vec![Reply::Json(200, valid.clone())]);
+        let (_directory, mut prepared) = prepared_watch(&host.endpoint, &[]);
+        watch_args_mut(&mut prepared).admin_token_file =
+            Some(PathBuf::from("/not-opened/private-token"));
+        let expired = ExecutionBudget::start(
+            Some(100),
+            Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
+        );
+        assert!(matches!(
+            prepare_watch(&prepared, watch_args(&prepared).unwrap(), expired),
+            Err(PullFailure::Timeout)
+        ));
+        assert!(host.finish_many().is_empty());
+
+        let host = TestHost::start_many(vec![Reply::Json(200, valid)]);
+        let (_directory, prepared) = prepared_watch(
+            &host.endpoint,
+            &[
+                "--poll-interval-ms",
+                "100",
+                "--max-syncs",
+                "3",
+                "--timeout-ms",
+                "500",
+            ],
+        );
+        let mut writer = WatchWriter {
+            delay_first_flush: Duration::from_millis(600),
+            ..WatchWriter::default()
+        };
+        assert_eq!(
+            execute_watch_with_writer(&prepared, &mut writer).unwrap(),
+            CliExitCode::Transport.into()
+        );
+        assert!(host.finish_many().is_empty());
+        let records = watch_records(&writer.bytes);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["type"], "start");
+        assert_eq!(records[1]["type"], "error");
+        assert_eq!(records[1]["error"]["type"], "state-pull-timeout");
+        assert_eq!(records[1]["successful_syncs"], 0);
+        assert_eq!(records[1]["attempted_syncs"], 0);
+        assert_eq!(records[1]["attempted_sync"], Value::Null);
+        assert_eq!(records[1]["last_verified_root"], Value::Null);
+        assert_eq!(records[1]["transfer_outcome"], "not-started");
+    }
+
+    #[test]
+    fn watch_validates_formats_options_and_buffered_dispatch_before_access() {
+        for extra in [
+            vec!["--json"],
+            vec!["--limit", "1"],
+            vec!["--columns", "replica"],
+            vec!["--sort-by", "root"],
+            vec!["--no-headers"],
+            vec!["--token-stats"],
+            vec!["--template", "{{mode}}"],
+            vec!["--format", "ndjson", "--extract", "."],
+        ] {
+            let (_directory, mut prepared) = prepared_watch("http://127.0.0.1:1", &extra);
+            prepared.cli.host = Some("invalid-host-private-value".to_owned());
+            watch_args_mut(&mut prepared).admin_token_file =
+                Some(PathBuf::from("/not-opened/private-token"));
+            let mut writer = Vec::new();
+            assert_eq!(
+                execute_watch_with_writer(&prepared, &mut writer).unwrap(),
+                CliExitCode::Validation.into()
+            );
+            let records = watch_records(&writer);
+            assert_eq!(records.len(), 1);
+            assert_eq!(
+                records[0]["error"]["type"],
+                "incompatible-state-watch-format"
+            );
+            assert_eq!(records[0]["transfer_outcome"], "not-started");
+            assert_eq!(records[0]["attempted_syncs"], 0);
+            assert!(!String::from_utf8(writer).unwrap().contains("private"));
+        }
+        for case in 0..5 {
+            let (_directory, mut prepared) = prepared_watch("http://127.0.0.1:1", &[]);
+            let args = watch_args_mut(&mut prepared);
+            match case {
+                0 => args.follow = false,
+                1 => args.poll_interval_ms = Some(99),
+                2 => args.poll_interval_ms = Some(60_001),
+                3 => args.max_syncs = Some(0),
+                _ => args.max_syncs = Some(10_001),
+            }
+            args.admin_token_file = Some(PathBuf::from("/not-opened/private-token"));
+            let mut writer = Vec::new();
+            assert_eq!(
+                execute_watch_with_writer(&prepared, &mut writer).unwrap(),
+                CliExitCode::Validation.into()
+            );
+            assert_eq!(
+                watch_records(&writer)[0]["error"]["type"],
+                "invalid-state-watch-request"
+            );
+        }
+        let (_directory, prepared) = prepared_watch("http://127.0.0.1:1", &[]);
+        let args = watch_args(&prepared).unwrap();
+        let outcome = dispatch(args, Some("invalid-host-private-value")).unwrap();
+        assert_eq!(outcome.exit_code, CliExitCode::Validation);
+        assert_eq!(
+            outcome.payload["error"]["type"],
+            "invalid-state-watch-request"
+        );
+        assert_eq!(outcome.payload["transfer_outcome"], "not-started");
+        let watch = prepare_watch(
+            &prepared,
+            args,
+            ExecutionBudget::start(Some(2_000), Instant::now()),
+        )
+        .unwrap_or_else(|_| panic!("valid watch defaults"));
+        assert_eq!(watch.poll_interval_ms, 1_000);
+        assert_eq!(watch.max_syncs, 100);
+    }
+
+    #[test]
+    fn watch_parser_requires_follow_and_exclusive_bounded_watch_options() {
+        for extra in [
+            vec!["--poll-interval-ms", "100"],
+            vec!["--max-syncs", "1"],
+            vec!["--watch", "--poll-interval-ms", "99"],
+            vec!["--watch", "--poll-interval-ms", "60001"],
+            vec!["--watch", "--max-syncs", "0"],
+            vec!["--watch", "--max-syncs", "10001"],
+            vec!["--watch", "--inspect"],
+            vec!["--watch", "--fallback", "node-backup=grant-backup"],
+        ] {
+            let mut arguments = vec!["state-pull".to_owned()];
+            arguments.extend(follow_cli().into_iter().skip(5));
+            arguments.extend(extra.into_iter().map(str::to_owned));
+            let command = <ConnectorStatePullArgs as clap::Args>::augment_args(clap::Command::new(
+                "state-pull",
+            ));
+            assert!(command.try_get_matches_from(arguments).is_err());
+        }
+        let mut arguments = vec!["state-pull".to_owned()];
+        arguments.extend(follow_cli().into_iter().skip(6));
+        arguments.push("--watch".to_owned());
+        let command =
+            <ConnectorStatePullArgs as clap::Args>::augment_args(clap::Command::new("state-pull"));
+        assert!(command.try_get_matches_from(arguments).is_err());
+
+        let mut arguments = vec!["state-pull".to_owned()];
+        arguments.extend(follow_cli().into_iter().skip(5));
+        arguments.extend(
+            [
+                "--watch",
+                "--poll-interval-ms",
+                "60000",
+                "--max-syncs",
+                "10000",
+            ]
+            .map(str::to_owned),
+        );
+        let command =
+            <ConnectorStatePullArgs as clap::Args>::augment_args(clap::Command::new("state-pull"));
+        assert!(command.try_get_matches_from(arguments).is_ok());
+    }
+
+    #[test]
+    fn all_state_modes_reject_unprotected_hosts_before_credentials_or_network() {
+        for mut arguments in [args(), follow_args(), inspection_args(), recovery_args()] {
+            arguments.admin_token_file = Some(PathBuf::from("/not-opened/private-token"));
+            for endpoint in [
+                "http://100.64.0.2",
+                "http://localhost",
+                "http://donor.example",
+            ] {
+                let outcome = dispatch(&arguments, Some(endpoint)).unwrap();
+                assert_eq!(outcome.exit_code, CliExitCode::Validation);
+                assert_eq!(
+                    outcome.payload["error"]["type"],
+                    if arguments.inspect {
+                        "invalid-state-inspection-host"
+                    } else {
+                        "invalid-state-pull-host"
+                    }
+                );
+                assert!(!outcome.payload.to_string().contains("private-token"));
+            }
+        }
+        for endpoint in [
+            "http://100.64.0.2",
+            "http://localhost",
+            "http://donor.example",
+        ] {
+            let (_directory, mut prepared) = prepared_watch(endpoint, &[]);
+            watch_args_mut(&mut prepared).admin_token_file =
+                Some(PathBuf::from("/not-opened/private-token"));
+            let mut writer = Vec::new();
+            assert_eq!(
+                execute_watch_with_writer(&prepared, &mut writer).unwrap(),
+                CliExitCode::Validation.into()
+            );
+            let records = watch_records(&writer);
+            assert_eq!(records[0]["error"]["type"], "invalid-state-pull-host");
+            assert_eq!(records[0]["transfer_outcome"], "not-started");
+            assert_eq!(records[0]["attempted_syncs"], 0);
+        }
     }
 
     #[test]
@@ -1561,19 +2705,25 @@ mod tests {
     ) -> ConnectorStateRecoveryResponse {
         ConnectorStateRecoveryResponse {
             schema_version: CONNECTOR_STATE_RECOVERY_SCHEMA_VERSION.to_owned(),
-            attempts: plan.candidates.iter().take(selected + 1).enumerate().map(|(index, candidate)| {
-                fcp_host::ConnectorStateRecoveryAttempt {
-                    peer_node: candidate.peer_node.clone(),
-                    grant_id: candidate.request.grant_id.clone(),
-                    outcome: if index == selected {
-                        ConnectorStateRecoveryOutcome::Retained
-                    } else if index == 0 {
-                        ConnectorStateRecoveryOutcome::DownloadDeadline
-                    } else {
-                        ConnectorStateRecoveryOutcome::DownloadFailed
+            attempts: plan
+                .candidates
+                .iter()
+                .take(selected + 1)
+                .enumerate()
+                .map(
+                    |(index, candidate)| fcp_host::ConnectorStateRecoveryAttempt {
+                        peer_node: candidate.peer_node.clone(),
+                        grant_id: candidate.request.grant_id.clone(),
+                        outcome: if index == selected {
+                            ConnectorStateRecoveryOutcome::Retained
+                        } else if index == 0 {
+                            ConnectorStateRecoveryOutcome::DownloadDeadline
+                        } else {
+                            ConnectorStateRecoveryOutcome::DownloadFailed
+                        },
                     },
-                }
-            }).collect(),
+                )
+                .collect(),
             replica: response(&plan.candidates[selected], published),
         }
     }
@@ -1592,17 +2742,37 @@ mod tests {
         assert_eq!(plan.total_timeout_ms, arguments.timeout_ms);
         for candidate in &plan.candidates {
             assert_eq!(candidate.request.scope, primary.request.scope);
-            assert_eq!(candidate.request.root_object_id, primary.request.root_object_id);
+            assert_eq!(
+                candidate.request.root_object_id,
+                primary.request.root_object_id
+            );
             assert_eq!(candidate.request.limits, primary.request.limits);
         }
         arguments.attempt_timeout_ms = None;
         arguments.timeout_ms = 15_000;
-        assert_eq!(prepare_recovery(&arguments, &primary).unwrap().unwrap().attempt_timeout_ms, 10_000);
+        assert_eq!(
+            prepare_recovery(&arguments, &primary)
+                .unwrap()
+                .unwrap()
+                .attempt_timeout_ms,
+            10_000
+        );
         arguments.timeout_ms = 1;
-        assert_eq!(prepare_recovery(&arguments, &primary).unwrap().unwrap().attempt_timeout_ms, 1);
+        assert_eq!(
+            prepare_recovery(&arguments, &primary)
+                .unwrap()
+                .unwrap()
+                .attempt_timeout_ms,
+            1
+        );
         arguments.fallback = vec!["node-backup=grant=with=equals".to_owned()];
         assert_eq!(
-            prepare_recovery(&arguments, &primary).unwrap().unwrap().candidates[1].request.grant_id,
+            prepare_recovery(&arguments, &primary)
+                .unwrap()
+                .unwrap()
+                .candidates[1]
+                .request
+                .grant_id,
             "grant=with=equals",
         );
     }
@@ -1611,15 +2781,23 @@ mod tests {
     fn recovery_options_reject_malformed_and_duplicate_authority_before_host_access() {
         let primary = prepare_request(&args()).unwrap();
         for fallback in [
-            "missing-separator".to_owned(), "=grant-backup".to_owned(),
-            "node-backup=".to_owned(), "https://peer.example=grant-backup".to_owned(),
-            " node-backup=grant-backup".to_owned(), "node-donor=grant-backup".to_owned(),
-            "node-backup=grant-state-root".to_owned(), "node-backup=bad\ngrant".to_owned(),
-            format!("node-backup={}", "x".repeat(513)), "x".repeat(1026),
+            "missing-separator".to_owned(),
+            "=grant-backup".to_owned(),
+            "node-backup=".to_owned(),
+            "https://peer.example=grant-backup".to_owned(),
+            " node-backup=grant-backup".to_owned(),
+            "node-donor=grant-backup".to_owned(),
+            "node-backup=grant-state-root".to_owned(),
+            "node-backup=bad\ngrant".to_owned(),
+            format!("node-backup={}", "x".repeat(513)),
+            "x".repeat(1026),
         ] {
             let mut arguments = recovery_args();
             arguments.fallback = vec![fallback];
-            assert_eq!(prepare_recovery(&arguments, &primary), Err(PullFailure::InvalidRecovery));
+            assert_eq!(
+                prepare_recovery(&arguments, &primary),
+                Err(PullFailure::InvalidRecovery)
+            );
         }
         for fallbacks in [
             vec!["node-backup=grant-a", "node-backup=grant-b"],
@@ -1627,14 +2805,20 @@ mod tests {
         ] {
             let mut arguments = recovery_args();
             arguments.fallback = fallbacks.into_iter().map(str::to_owned).collect();
-            assert_eq!(prepare_recovery(&arguments, &primary), Err(PullFailure::InvalidRecovery));
+            assert_eq!(
+                prepare_recovery(&arguments, &primary),
+                Err(PullFailure::InvalidRecovery)
+            );
         }
         let mut arguments = recovery_args();
         arguments.fallback = vec!["bad/secret-peer=secret-marker".to_owned()];
         arguments.admin_token_file = Some(PathBuf::from("/not-opened/private-token"));
         let outcome = dispatch(&arguments, Some("not-a-host-secret")).unwrap();
         assert_eq!(outcome.exit_code, CliExitCode::Validation);
-        assert_eq!(outcome.payload["error"]["type"], "invalid-state-recovery-plan");
+        assert_eq!(
+            outcome.payload["error"]["type"],
+            "invalid-state-recovery-plan"
+        );
         assert_eq!(outcome.payload["transfer_outcome"], "not-started");
         assert!(!outcome.payload.to_string().contains("secret"));
         assert!(withhold_argument_echo(&outcome.payload));
@@ -1645,23 +2829,42 @@ mod tests {
         let primary = prepare_request(&args()).unwrap();
         let mut arguments = recovery_args();
         arguments.fallback = (1..MAX_CONNECTOR_STATE_RECOVERY_CANDIDATES)
-            .map(|index| format!("node-{index}=grant-{index}")).collect();
+            .map(|index| format!("node-{index}=grant-{index}"))
+            .collect();
         let plan = prepare_recovery(&arguments, &primary).unwrap().unwrap();
-        assert_eq!(plan.candidates.len(), MAX_CONNECTOR_STATE_RECOVERY_CANDIDATES);
+        assert_eq!(
+            plan.candidates.len(),
+            MAX_CONNECTOR_STATE_RECOVERY_CANDIDATES
+        );
         arguments.fallback.push("node-extra=grant-extra".to_owned());
-        assert_eq!(prepare_recovery(&arguments, &primary), Err(PullFailure::InvalidRecovery));
-        for (attempt, total) in [(0, 1000), (1001, 1000), (1, 0), (1, 60_001), (u64::MAX, 1000)] {
+        assert_eq!(
+            prepare_recovery(&arguments, &primary),
+            Err(PullFailure::InvalidRecovery)
+        );
+        for (attempt, total) in [
+            (0, 1000),
+            (1001, 1000),
+            (1, 0),
+            (1, 60_001),
+            (u64::MAX, 1000),
+        ] {
             let mut arguments = recovery_args();
             arguments.attempt_timeout_ms = Some(attempt);
             arguments.timeout_ms = total;
-            assert_eq!(prepare_recovery(&arguments, &primary), Err(PullFailure::InvalidRecovery));
+            assert_eq!(
+                prepare_recovery(&arguments, &primary),
+                Err(PullFailure::InvalidRecovery)
+            );
         }
         let mut arguments = recovery_args();
         arguments.timeout_ms = MAX_CONNECTOR_STATE_RECOVERY_TIMEOUT_MS;
         arguments.attempt_timeout_ms = Some(arguments.timeout_ms);
         assert!(prepare_recovery(&arguments, &primary).is_ok());
         arguments.fallback.clear();
-        assert_eq!(prepare_recovery(&arguments, &primary), Err(PullFailure::InvalidRecovery));
+        assert_eq!(
+            prepare_recovery(&arguments, &primary),
+            Err(PullFailure::InvalidRecovery)
+        );
     }
 
     #[test]
@@ -1673,9 +2876,21 @@ mod tests {
                 validate_recovery_response(&plan, &receipt).unwrap();
                 let outcome = recovery_success("http://127.0.0.1:8787", receipt);
                 assert_eq!(outcome.exit_code, CliExitCode::Success);
-                assert_eq!(outcome.payload["recovery"]["attempts"].as_array().unwrap().len(), selected + 1);
-                assert_eq!(outcome.payload["replica"]["peer_node"], plan.candidates[selected].peer_node);
-                assert_eq!(outcome.payload["replica"]["replica_root_published"], published);
+                assert_eq!(
+                    outcome.payload["recovery"]["attempts"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    selected + 1
+                );
+                assert_eq!(
+                    outcome.payload["replica"]["peer_node"],
+                    plan.candidates[selected].peer_node
+                );
+                assert_eq!(
+                    outcome.payload["replica"]["replica_root_published"],
+                    published
+                );
                 assert_eq!(outcome.payload["automatic_retry_allowed"], false);
                 assert_eq!(outcome.payload["connector_activated"], false);
                 assert_eq!(outcome.payload["lease_acquired"], false);
@@ -1723,7 +2938,10 @@ mod tests {
             invalid.push(serde_json::from_value(changed).unwrap());
         }
         for receipt in invalid {
-            assert_eq!(validate_recovery_response(&plan, &receipt), Err(PullFailure::InvalidResponse));
+            assert_eq!(
+                validate_recovery_response(&plan, &receipt),
+                Err(PullFailure::InvalidResponse)
+            );
         }
     }
 
@@ -1735,28 +2953,66 @@ mod tests {
         let token_path = directory.path().join("admin.token");
         std::fs::write(&token_path, "fixture-admin-secret\n").unwrap();
         let mut arguments: Vec<String> = [
-            "fwc", "--json", "connector", "state", "pull",
-            "--connector", "fcp.test:request-response:v1", "--zone", "z:work",
-            "--peer", "node-donor", "--grant", "grant-state-root",
-            "--fallback", "node-backup=grant-backup", "--fallback", "node-spare=grant-spare",
-            "--attempt-timeout-ms", "500", "--timeout-ms", "2000",
-            "--instance", "inst-source", "--max-objects", "128",
-            "--max-canonical-bytes", "65536", "--max-wire-bytes", "262144",
-        ].into_iter().map(str::to_owned).collect();
+            "fwc",
+            "--json",
+            "connector",
+            "state",
+            "pull",
+            "--connector",
+            "fcp.test:request-response:v1",
+            "--zone",
+            "z:work",
+            "--peer",
+            "node-donor",
+            "--grant",
+            "grant-state-root",
+            "--fallback",
+            "node-backup=grant-backup",
+            "--fallback",
+            "node-spare=grant-spare",
+            "--attempt-timeout-ms",
+            "500",
+            "--timeout-ms",
+            "2000",
+            "--instance",
+            "inst-source",
+            "--max-objects",
+            "128",
+            "--max-canonical-bytes",
+            "65536",
+            "--max-wire-bytes",
+            "262144",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
         arguments.extend([
-            "--host".to_owned(), host.endpoint.clone(), "--root".to_owned(), args().root.unwrap(),
-            "--admin-token-file".to_owned(), token_path.to_string_lossy().into_owned(),
+            "--host".to_owned(),
+            host.endpoint.clone(),
+            "--root".to_owned(),
+            args().root.unwrap(),
+            "--admin-token-file".to_owned(),
+            token_path.to_string_lossy().into_owned(),
         ]);
         let outcome = crate::execute(&arguments).unwrap();
         let captured = host.finish();
         assert_eq!(captured.body, json!(plan));
-        assert_eq!(captured.line, "POST /rpc/admin/connectors/fcp.test:request-response:v1/state/pull HTTP/1.1");
-        assert_eq!(captured.headers["authorization"], "Bearer fixture-admin-secret");
+        assert_eq!(
+            captured.line,
+            "POST /rpc/admin/connectors/fcp.test:request-response:v1/state/pull HTTP/1.1"
+        );
+        assert_eq!(
+            captured.headers["authorization"],
+            "Bearer fixture-admin-secret"
+        );
         assert_eq!(captured.headers["x-fcp-zone"], "z:owner");
         assert_eq!(outcome.exit_code, CliExitCode::Success.into());
         let payload: Value = serde_json::from_str(&outcome.text).unwrap();
         assert_eq!(payload["replica"]["peer_node"], "node-backup");
-        assert_eq!(payload["recovery"]["attempts"][0]["outcome"], "download_deadline");
+        assert_eq!(
+            payload["recovery"]["attempts"][0]["outcome"],
+            "download_deadline"
+        );
         assert_eq!(payload["recovery"]["attempts"][1]["outcome"], "retained");
         assert_eq!(payload["_truth_source"], "host");
         assert_eq!(payload["automatic_retry_allowed"], false);
@@ -1774,11 +3030,21 @@ mod tests {
         attempt_extra["attempts"][0]["error_body"] = json!("private-state");
         let mut wrong_winner = valid;
         wrong_winner["replica"]["peer_node"] = json!("node-other");
-        for body in [json!(response(&plan.candidates[0], true)), extra, attempt_extra, wrong_winner] {
+        for body in [
+            json!(response(&plan.candidates[0], true)),
+            extra,
+            attempt_extra,
+            wrong_winner,
+        ] {
             let host = TestHost::start(Reply::Json(200, body));
             let client = HostAdminClient::new(&host.endpoint).unwrap();
             assert_eq!(
-                recover(&client, &plan, "fixture-admin-secret", Duration::from_secs(2)),
+                recover(
+                    &client,
+                    &plan,
+                    "fixture-admin-secret",
+                    Duration::from_secs(2)
+                ),
                 Err(PullFailure::InvalidResponse),
             );
             host.finish();
@@ -1796,15 +3062,30 @@ mod tests {
         let destination = TcpListener::bind("127.0.0.1:0").unwrap();
         destination.set_nonblocking(true).unwrap();
         for (reply, expected) in [
-            (Reply::Redirect(format!("http://{}/capture", destination.local_addr().unwrap())), PullFailure::Http(307)),
-            (Reply::Json(503, json!({"error": "private-state fixture-admin-secret"})), PullFailure::Http(503)),
+            (
+                Reply::Redirect(format!(
+                    "http://{}/capture",
+                    destination.local_addr().unwrap()
+                )),
+                PullFailure::Http(307),
+            ),
+            (
+                Reply::Json(503, json!({"error": "private-state fixture-admin-secret"})),
+                PullFailure::Http(503),
+            ),
             (Reply::Oversized(true), PullFailure::ResponseTooLarge),
             (Reply::Oversized(false), PullFailure::ResponseTooLarge),
             (Reply::Disconnect, PullFailure::Transport),
         ] {
             let host = TestHost::start(reply);
             let client = HostAdminClient::new(&host.endpoint).unwrap();
-            let error = recover(&client, &plan, "fixture-admin-secret", Duration::from_secs(2)).unwrap_err();
+            let error = recover(
+                &client,
+                &plan,
+                "fixture-admin-secret",
+                Duration::from_secs(2),
+            )
+            .unwrap_err();
             assert_eq!(error, expected);
             assert_eq!(host.finish().body, json!(plan));
             let outcome = failure(error, true);
@@ -1813,11 +3094,18 @@ mod tests {
             assert!(!outcome.payload.to_string().contains("private-state"));
             assert!(!outcome.payload.to_string().contains("fixture-admin-secret"));
         }
-        assert!(matches!(destination.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+        assert!(
+            matches!(destination.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+        );
         let host = TestHost::start(Reply::Stalled);
         let client = HostAdminClient::new(&host.endpoint).unwrap();
         assert_eq!(
-            recover(&client, &plan, "fixture-admin-secret", Duration::from_millis(200)),
+            recover(
+                &client,
+                &plan,
+                "fixture-admin-secret",
+                Duration::from_millis(200)
+            ),
             Err(PullFailure::Timeout),
         );
         host.finish();
@@ -1846,13 +3134,34 @@ mod tests {
 
     fn inspection_cli() -> Vec<String> {
         let mut arguments = [
-            "fwc", "--json", "connector", "state", "pull", "--inspect",
-            "--connector", "fcp.test:request-response:v1", "--zone", "z:work",
-            "--peer", "node-donor", "--grant", "grant-state-root",
-            "--instance", "inst-source", "--max-objects", "128",
-            "--max-canonical-bytes", "65536", "--max-wire-bytes", "262144",
-            "--timeout-ms", "2000",
-        ].into_iter().map(str::to_owned).collect::<Vec<_>>();
+            "fwc",
+            "--json",
+            "connector",
+            "state",
+            "pull",
+            "--inspect",
+            "--connector",
+            "fcp.test:request-response:v1",
+            "--zone",
+            "z:work",
+            "--peer",
+            "node-donor",
+            "--grant",
+            "grant-state-root",
+            "--instance",
+            "inst-source",
+            "--max-objects",
+            "128",
+            "--max-canonical-bytes",
+            "65536",
+            "--max-wire-bytes",
+            "262144",
+            "--timeout-ms",
+            "2000",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
         arguments.extend(["--root".to_owned(), args().root.unwrap()]);
         arguments
     }
@@ -1867,15 +3176,23 @@ mod tests {
         std::fs::write(&token_path, "fixture-admin-secret\n").unwrap();
         let mut arguments = inspection_cli();
         arguments.extend([
-            "--host".to_owned(), host.endpoint.clone(),
-            "--admin-token-file".to_owned(), token_path.to_string_lossy().into_owned(),
+            "--host".to_owned(),
+            host.endpoint.clone(),
+            "--admin-token-file".to_owned(),
+            token_path.to_string_lossy().into_owned(),
         ]);
         let outcome = crate::execute(&arguments).unwrap();
         let captured = host.finish();
         assert_eq!(captured.body, json!(request));
         assert_eq!(captured.body.as_object().unwrap().len(), 1);
-        assert_eq!(captured.line, "POST /rpc/admin/connectors/fcp.test:request-response:v1/state/pull HTTP/1.1");
-        assert_eq!(captured.headers["authorization"], "Bearer fixture-admin-secret");
+        assert_eq!(
+            captured.line,
+            "POST /rpc/admin/connectors/fcp.test:request-response:v1/state/pull HTTP/1.1"
+        );
+        assert_eq!(
+            captured.headers["authorization"],
+            "Bearer fixture-admin-secret"
+        );
         assert_eq!(captured.headers["x-fcp-zone"], "z:owner");
         assert_eq!(outcome.exit_code, CliExitCode::Success.into());
         let payload: Value = serde_json::from_str(&outcome.text).unwrap();
@@ -1891,7 +3208,13 @@ mod tests {
         assert!(withhold_argument_echo(&payload));
         assert!(!outcome.text.contains("fixture-admin-secret"));
         assert!(!outcome.text.contains("private-inspection-token"));
-        for field in ["replica", "recovery", "transfer_succeeded", "current_replica_root", "durable"] {
+        for field in [
+            "replica",
+            "recovery",
+            "transfer_succeeded",
+            "current_replica_root",
+            "durable",
+        ] {
             assert!(payload.get(field).is_none(), "unexpected claim: {field}");
         }
     }
@@ -1899,16 +3222,22 @@ mod tests {
     #[test]
     fn cli_missing_root_is_a_read_observation_not_a_failed_or_retryable_import() {
         let request = prepare_inspection(&inspection_args()).unwrap();
-        let host = TestHost::start(Reply::Json(200, json!(inspection_response(
-            &request, ConnectorStateInspectionStatus::RootNotFound,
-        ))));
+        let host = TestHost::start(Reply::Json(
+            200,
+            json!(inspection_response(
+                &request,
+                ConnectorStateInspectionStatus::RootNotFound,
+            )),
+        ));
         let directory = tempfile::tempdir().unwrap();
         let token_path = directory.path().join("admin.token");
         std::fs::write(&token_path, "fixture-admin-secret").unwrap();
         let mut arguments = inspection_cli();
         arguments.extend([
-            "--host".to_owned(), host.endpoint.clone(),
-            "--admin-token-file".to_owned(), token_path.to_string_lossy().into_owned(),
+            "--host".to_owned(),
+            host.endpoint.clone(),
+            "--admin-token-file".to_owned(),
+            token_path.to_string_lossy().into_owned(),
         ]);
         let outcome = crate::execute(&arguments).unwrap();
         assert_eq!(host.finish().body, json!(request));
@@ -1929,14 +3258,19 @@ mod tests {
         for extra in [
             vec!["--fallback", "node-backup=grant-backup"],
             vec!["--attempt-timeout-ms", "100"],
-            vec!["--fallback", "node-backup=grant-backup", "--attempt-timeout-ms", "100"],
+            vec![
+                "--fallback",
+                "node-backup=grant-backup",
+                "--attempt-timeout-ms",
+                "100",
+            ],
         ] {
             let mut arguments = vec!["state-pull".to_owned()];
             arguments.extend(inspection_cli().into_iter().skip(5));
             arguments.extend(extra.into_iter().map(str::to_owned));
-            let command = <ConnectorStatePullArgs as clap::Args>::augment_args(
-                clap::Command::new("state-pull"),
-            );
+            let command = <ConnectorStatePullArgs as clap::Args>::augment_args(clap::Command::new(
+                "state-pull",
+            ));
             assert_eq!(
                 command.try_get_matches_from(arguments).unwrap_err().kind(),
                 clap::error::ErrorKind::ArgumentConflict,
@@ -1945,19 +3279,27 @@ mod tests {
         for with_fallback in [false, true] {
             let mut arguments = inspection_args();
             if with_fallback {
-                arguments.fallback.push("node-backup=grant-backup".to_owned());
+                arguments
+                    .fallback
+                    .push("node-backup=grant-backup".to_owned());
             } else {
                 arguments.attempt_timeout_ms = Some(100);
             }
             arguments.admin_token_file = Some(PathBuf::from("/not-opened/private-token"));
             let outcome = dispatch(&arguments, Some("invalid-host-private-value")).unwrap();
             assert_eq!(outcome.exit_code, CliExitCode::Validation);
-            assert_eq!(outcome.payload["error"]["type"], "invalid-state-inspection-request");
+            assert_eq!(
+                outcome.payload["error"]["type"],
+                "invalid-state-inspection-request"
+            );
             assert_eq!(outcome.payload["inspection_outcome"], "not-started");
             assert_eq!(outcome.payload["transfer_outcome"], "not-requested");
             assert!(!outcome.payload.to_string().contains("private"));
         }
-        assert_eq!(prepare_inspection(&args()), Err(PullFailure::InvalidRequest));
+        assert_eq!(
+            prepare_inspection(&args()),
+            Err(PullFailure::InvalidRequest)
+        );
     }
 
     #[test]
@@ -1985,7 +3327,10 @@ mod tests {
             arguments.admin_token_file = Some(PathBuf::from("/not-opened/private-token"));
             let outcome = dispatch(&arguments, Some("invalid-host-private-value")).unwrap();
             assert_eq!(outcome.exit_code, CliExitCode::Validation);
-            assert_eq!(outcome.payload["error"]["type"], "invalid-state-inspection-request");
+            assert_eq!(
+                outcome.payload["error"]["type"],
+                "invalid-state-inspection-request"
+            );
             assert_eq!(outcome.payload["inspection_outcome"], "not-started");
             assert!(withhold_argument_echo(&outcome.payload));
             assert!(!outcome.payload.to_string().contains("private"));
@@ -1995,7 +3340,10 @@ mod tests {
     #[test]
     fn inspection_rejects_mismatched_receipts_counts_schemas_and_unknown_fields() {
         let request = prepare_inspection(&inspection_args()).unwrap();
-        let valid = json!(inspection_response(&request, ConnectorStateInspectionStatus::Verified));
+        let valid = json!(inspection_response(
+            &request,
+            ConnectorStateInspectionStatus::Verified
+        ));
         let mut invalid = Vec::new();
         for (pointer, replacement) in [
             ("/schema_version", json!("wrong-schema")),
@@ -2003,7 +3351,10 @@ mod tests {
             ("/request/peer_node", json!("node-other")),
             ("/request/request/grant_id", json!("other-grant")),
             ("/request/request/root_object_id", json!("22".repeat(32))),
-            ("/request/request/scope/connector_id", json!("fcp.other:request-response:v1")),
+            (
+                "/request/request/scope/connector_id",
+                json!("fcp.other:request-response:v1"),
+            ),
             ("/request/request/scope/zone_id", json!("z:private")),
             ("/request/request/scope/instance_id", json!(null)),
             ("/request/request/limits/max_objects", json!(129)),
@@ -2024,7 +3375,10 @@ mod tests {
             changed.pointer_mut(pointer).unwrap()["raw_state"] = json!("private-state");
             invalid.push(changed);
         }
-        let missing = json!(inspection_response(&request, ConnectorStateInspectionStatus::RootNotFound));
+        let missing = json!(inspection_response(
+            &request,
+            ConnectorStateInspectionStatus::RootNotFound
+        ));
         for field in ["object_count", "canonical_bytes"] {
             let mut changed = missing.clone();
             changed[field] = json!(1);
@@ -2036,7 +3390,12 @@ mod tests {
             let host = TestHost::start(Reply::Json(200, body));
             let client = HostAdminClient::new(&host.endpoint).unwrap();
             assert_eq!(
-                inspect_replica(&client, &request, "fixture-admin-secret", Duration::from_secs(2)),
+                inspect_replica(
+                    &client,
+                    &request,
+                    "fixture-admin-secret",
+                    Duration::from_secs(2)
+                ),
                 Err(PullFailure::InvalidResponse),
             );
             assert_eq!(host.finish().body, json!(request));
@@ -2049,14 +3408,32 @@ mod tests {
         let destination = TcpListener::bind("127.0.0.1:0").unwrap();
         destination.set_nonblocking(true).unwrap();
         for (reply, expected) in [
-            (Reply::Redirect(format!("http://{}/capture", destination.local_addr().unwrap())), PullFailure::Http(307)),
-            (Reply::Json(404, json!({"error": "private-state"})), PullFailure::Http(404)),
-            (Reply::Json(403, json!({"error": "fixture-admin-secret"})), PullFailure::Http(403)),
+            (
+                Reply::Redirect(format!(
+                    "http://{}/capture",
+                    destination.local_addr().unwrap()
+                )),
+                PullFailure::Http(307),
+            ),
+            (
+                Reply::Json(404, json!({"error": "private-state"})),
+                PullFailure::Http(404),
+            ),
+            (
+                Reply::Json(403, json!({"error": "fixture-admin-secret"})),
+                PullFailure::Http(403),
+            ),
             (Reply::Disconnect, PullFailure::Transport),
         ] {
             let host = TestHost::start(reply);
             let client = HostAdminClient::new(&host.endpoint).unwrap();
-            let error = inspect_replica(&client, &request, "fixture-admin-secret", Duration::from_secs(2)).unwrap_err();
+            let error = inspect_replica(
+                &client,
+                &request,
+                "fixture-admin-secret",
+                Duration::from_secs(2),
+            )
+            .unwrap_err();
             assert_eq!(error, expected);
             assert_eq!(host.finish().body, json!(request));
             let outcome = inspection_failure(error, true);
@@ -2067,25 +3444,41 @@ mod tests {
             assert!(!outcome.payload.to_string().contains("private-state"));
             assert!(!outcome.payload.to_string().contains("fixture-admin-secret"));
         }
-        assert!(matches!(destination.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+        assert!(
+            matches!(destination.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+        );
     }
 
     #[test]
     fn inspection_keeps_response_consumption_bounded_and_timeout_read_only() {
         let request = prepare_inspection(&inspection_args()).unwrap();
-        assert_eq!(MAX_PULL_RESPONSE_BYTES, fcp_host::MAX_CONNECTOR_STATE_INSPECTION_RESPONSE_BYTES as u64);
+        assert_eq!(
+            MAX_PULL_RESPONSE_BYTES,
+            fcp_host::MAX_CONNECTOR_STATE_INSPECTION_RESPONSE_BYTES as u64
+        );
         for known_length in [true, false] {
             let host = TestHost::start(Reply::Oversized(known_length));
             let client = HostAdminClient::new(&host.endpoint).unwrap();
             assert_eq!(
-                inspect_replica(&client, &request, "fixture-admin-secret", Duration::from_secs(2)),
+                inspect_replica(
+                    &client,
+                    &request,
+                    "fixture-admin-secret",
+                    Duration::from_secs(2)
+                ),
                 Err(PullFailure::ResponseTooLarge),
             );
             host.finish();
         }
         let host = TestHost::start(Reply::Stalled);
         let client = HostAdminClient::new(&host.endpoint).unwrap();
-        let error = inspect_replica(&client, &request, "fixture-admin-secret", Duration::from_millis(200)).unwrap_err();
+        let error = inspect_replica(
+            &client,
+            &request,
+            "fixture-admin-secret",
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
         assert_eq!(error, PullFailure::Timeout);
         assert_eq!(host.finish().body, json!(request));
         let outcome = inspection_failure(error, true);
@@ -2097,11 +3490,18 @@ mod tests {
     #[test]
     fn inspection_failures_do_not_publish_mutation_or_retention_success_claims() {
         for error in [
-            PullFailure::InvalidRequest, PullFailure::InvalidRecovery,
-            PullFailure::MissingHost, PullFailure::InvalidHost,
-            PullFailure::MissingCredential, PullFailure::InvalidCredential,
-            PullFailure::Transport, PullFailure::Timeout, PullFailure::Http(401),
-            PullFailure::Http(503), PullFailure::InvalidResponse, PullFailure::ResponseTooLarge,
+            PullFailure::InvalidRequest,
+            PullFailure::InvalidRecovery,
+            PullFailure::MissingHost,
+            PullFailure::InvalidHost,
+            PullFailure::MissingCredential,
+            PullFailure::InvalidCredential,
+            PullFailure::Transport,
+            PullFailure::Timeout,
+            PullFailure::Http(401),
+            PullFailure::Http(503),
+            PullFailure::InvalidResponse,
+            PullFailure::ResponseTooLarge,
         ] {
             for attempted in [false, true] {
                 let outcome = inspection_failure(error, attempted);

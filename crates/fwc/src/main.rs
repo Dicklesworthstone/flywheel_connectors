@@ -3842,6 +3842,7 @@ fn execute_passthrough_command(prepared: &PreparedCli) -> Result<Option<Executio
         Commands::Tail(args) if args.follow && !args.dry_run => {
             tail_follow::execute(prepared).map(Some)
         }
+        Commands::Connector(_) => connector_state_pull_cmd::execute_watch_if_requested(prepared),
         Commands::Map(args) if args.stream => execute_streaming_batch(prepared).map(Some),
         Commands::BatchFile(args) if args.stream => execute_streaming_batch(prepared).map(Some),
         Commands::ServeMcp(args) => execute_serve_mcp(prepared, args).map(Some),

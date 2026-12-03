@@ -299,6 +299,12 @@ HTTPS; HTTP is accepted only for literal loopback IP addresses in local setups.
 DNS names such as `localhost` do not receive that exception, and
 `X-Forwarded-*` headers do not establish confidential transport.
 
+The CLI enforces the same transport boundary before reading the recipient's
+admin token: use HTTPS, literal loopback HTTP, or a Unix socket for `--host`.
+This applies to exact-root pulls, fallback recovery, inspection, follow and
+watch. These clients ignore environment proxies and disable redirects and
+automatic HTTP retries, keeping the credential on the selected host.
+
 ### Configure the Donor and Recipient
 
 Set `FCP_HOST_CONNECTOR_STATE_TRANSFER_CONFIG_FILE` to the local JSON
@@ -447,9 +453,10 @@ If its live objects exceed `max_store_bytes`, raise that quota as well.
 ### Synchronize an Advancing State Scope
 
 Use `--follow` when the recipient should discover and retain the donor's current
-verified state without reconfiguring an immutable root for every change. This
-is a one-shot operation. Each invocation discovers one root, downloads its
-authenticated singleton-writer history, and attempts one durable import.
+verified state without reconfiguring an immutable root for every change. Without
+`--watch`, this is a one-shot operation. Each synchronization discovers one root,
+downloads its authenticated singleton-writer history, and attempts one durable
+import.
 CRDT multi-writer replication is not supported by this transfer path. It does
 not start a background polling service, activate a connector, acquire a writer
 lease, or establish a mesh cutover guarantee.
@@ -530,6 +537,63 @@ binds the precise request to one immutable root; subsequent source writes cannot
 change the root or bytes of that transfer. A successful receipt identifies the
 retained root and whether it advanced the recipient's canonical replica. It
 does not claim that this root is still the donor's newest after the transfer.
+
+### Watch an Advancing Scope
+
+Add `--watch` to `--follow` to keep a replica updated during a bounded foreground
+run. The CLI performs one synchronization at a time against the selected host,
+donor, grant and scope. It validates and flushes each successful receipt before
+waiting and starting another synchronization. Each host request independently
+pins its donor incarnation and freezes the root it discovers.
+
+```bash
+fwc --format ndjson --host https://node-b.example.invalid connector state pull \
+  --follow --watch \
+  --connector slack:chat:v1 --zone z:work --instance inst-primary \
+  --peer node-a --grant follow-slack-state \
+  --max-objects 128 --max-canonical-bytes 1048576 --max-wire-bytes 2097152 \
+  --poll-interval-ms 1000 --max-syncs 100 --timeout-ms 300000 \
+  --admin-token-file /run/secrets/node-b-admin-token
+```
+
+`--poll-interval-ms` defaults to **1,000 ms** and accepts **100–60,000 ms**.
+`--max-syncs` defaults to **100 successful synchronizations** and accepts
+**1–10,000**. Both options require `--watch`, which requires `--follow`.
+The existing `--timeout-ms` is the watch's **single overall deadline**, including
+host and credential resolution, requests and polling waits. It defaults to
+**30,000 ms** and accepts at most **300,000 ms**. The watch ends when either its
+successful synchronization limit or its original deadline is reached; a new
+request never receives a fresh total budget.
+If the deadline expires before any synchronization has completed, the command
+reports a timeout. Expiry between confirmed synchronizations ends the watch
+normally; expiry during a request leaves that attempt's outcome unconfirmed.
+
+Watch emits flushed NDJSON directly. Use the default output format or
+`--format ndjson`; buffered JSON, templates, extraction, sorting, column
+selection and other buffered rendering transforms are incompatible.
+
+| Record | Meaning |
+|---|---|
+| `start` | Selected watch settings; no replica import is implied. |
+| `replica` | One validated successful receipt, including its retained root and whether the recipient published a newer canonical replica root. |
+| `complete` | The synchronization limit or deadline was reached between confirmed attempts. |
+| `error` | The watch stopped; inspect `transfer_outcome` and the last verified root before deciding on further work. |
+
+`successful_syncs` counts confirmed synchronizations, including a root that was
+already retained. `last_verified_root` is the last donor root confirmed retained;
+it does not establish the current donor head, the recipient's canonical head,
+connector activation, or writer authority. Every synchronization still verifies
+the selected history even when the root has not changed, so choose a polling
+interval and catalog limits appropriate for the store.
+
+Any attempted HTTP error, disconnect, timeout, malformed receipt or binding
+mismatch stops the watch with `transfer_outcome: "unknown"`. It never retries
+that attempt or starts a later synchronization. A failure before dispatch uses
+`"not-started"`. An interrupted watch does not resume automatically, and an
+in-flight durable import may still finish. A broken output writer immediately
+stops further requests without appending another frame after a partial write.
+A blocked output writer must make progress before the command can return; the
+original deadline is rechecked before another network request.
 
 ### Pull the Configured Root
 
