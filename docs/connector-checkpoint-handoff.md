@@ -1,6 +1,6 @@
 # Native connector checkpoint handoff
 
-The host can restart, disable, and uninstall an opted-in native singleton writer while retaining its durable state. Enabling a previously disabled deployment restores that checkpoint into a fresh process before granting execution authority. Built-in adapters support Telegram polling and the durable webhook receiver; other connectors must implement the same checkpoint and restore contract before opting in.
+The host can restart, disable, and uninstall an opted-in native singleton writer while retaining its durable state. Enabling a previously disabled deployment restores that checkpoint into a fresh process before granting execution authority. Built-in adapters support Telegram polling, the durable webhook receiver, and SQLite-backed Cron; other connectors must implement the same checkpoint and restore contract before opting in.
 
 This is a local, same-deployment lifecycle operation. The executable, admitted manifest, credentials, state directory, zone, arguments, and other managed configuration remain exactly bound to the checkpoint. Changing those settings, upgrading a binary, moving state between hosts, activating a mesh replica, and handing off CRDT or warm-pool runtimes require separate migration support.
 
@@ -120,6 +120,17 @@ for encrypted storage settings and adapter-specific verification.
 
 ## Retry and recovery
 
+For SQLite-backed Cron, the checkpoint commits to the catalog's persistent UUID,
+revision, lease high-water mark, ordered schedule and execution records, and
+normalized provisioning policy. Records stay in the database. A restore candidate
+must open the same version-2 catalog without initialization, migration, retention
+trimming, or lease advancement. Replaced or changed state is refused. Both source
+and restored candidate retain the SQLite writer until process exit, including
+after a shutdown acknowledgement. Fresh instance-bound capabilities remain
+necessary after restore. See the [Cron configuration](../connectors/cron/README.md)
+for storage limits and the distinction between schedule records and actual
+target-operation dispatch.
+
 A failed or cancelled transition can leave the deployment denied. Inspect its desired/observed state and retained checkpoint custody before retrying the explicit lifecycle action.
 
 The lifecycle record's `native_checkpoint` field shows retained custody, including its checkpoint and process-exit progress. Successful restart completion journals the restored checkpoint id and fresh target instance id, preserving that lineage after active custody is cleared.
@@ -157,6 +168,8 @@ cargo test -p fcp-core connector_checkpoint
 cargo test -p fcp-telegram shared_
 cargo test -p fcp-telegram connector::handoff::tests
 cargo test -p fcp-webhook-receiver connector::handoff::tests
+cargo test -p fcp-cron --lib connector::handoff::tests
+cargo test -p fcp-cron --test integration native_checkpoint -- --test-threads=1
 cargo test -p fcp-host --lib native_checkpoint::tests
 cargo build -p fcp-host --bin fcp-test-connector
 cargo test -p fcp-host --bin fcp-host native_checkpoint::tests -- --test-threads=1

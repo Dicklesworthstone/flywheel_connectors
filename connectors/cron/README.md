@@ -63,7 +63,7 @@ Important runtime truths the contract preserves:
 - `cron.trigger` does not dispatch or invoke the stored `target_operation`.
 - `cron.executions.list` returns most recent execution records first.
 - `cron.executions.list` defaults to limit `50` and caps requested limits at `100`.
-- Shutdown, reconfiguration and replacement handshakes invalidate the previous instance binding. SQLite releases its writer lock on shutdown or process exit.
+- Shutdown, reconfiguration and replacement handshakes invalidate the previous instance binding. Unmanaged SQLite instances release their writer lock on shutdown; managed checkpoint deployments retain it until process exit and cannot reopen admission after stopping.
 
 ## Recovering a local catalog after restart
 
@@ -87,6 +87,20 @@ SQLite retains schedule IDs, expressions, enabled flags, payloads, creation time
 SQLite also enforces a 256 KiB serialized limit per record and a 32 MiB weighted limit for the catalog loaded on restart. Nested payloads with many JSON values consume more of that budget than a single string of the same length. A write can reach either bound before the configured record count. SQLite also caps database pages at 512 MiB.
 
 Trigger records survive deletion of the source schedule and age out under the execution retention limit. Lowering that limit trims the oldest entries. Reopening with a larger limit cannot restore entries already trimmed. A failed configuration leaves the committed catalog intact. An unreadable, empty, or incompatible existing database makes configuration fail. Preserve the file for diagnosis. The connector initializes a catalog only when it creates the database file itself.
+
+## Checkpointed restart and disable/enable
+
+SQLite-backed Cron implements the host's [native checkpoint handoff](../../docs/connector-checkpoint-handoff.md). This supports local restart, disable, enable, and uninstall under the generic host lifecycle API. Use the same executable, admitted singleton-writer manifest, work zone, state directory, and configuration throughout the handoff. The host requires Linux native execution, an executable SHA-256 pin, persistent lifecycle state, and the remaining prerequisites in that guide.
+
+Opt in at initial deployment by adding `FCP_HOST_NATIVE_CHECKPOINT_PROTOCOL=fcp.checkpoint.v1` to the managed connector environment and selecting `state_store.backend="sqlite"`. Keep an explicit absolute `FCP_CONNECTOR_STATE` directory. The host supplies the reserved deployment-digest and restore-ID variables; do not set those variables in managed configuration.
+
+The checkpoint contains a catalog UUID, revision, lease high-water mark, record counts, a SHA-256 commitment to the ordered stored records, and the normalized provisioning policy. Schedule names, payloads, operation targets, IDs, and history remain in SQLite. Checkpoint size therefore does not grow with catalog contents. Existing version-1 databases receive a transactional version-2 identity upgrade on ordinary open; a restore candidate requires an already provisioned version-2 catalog and cannot initialize or migrate one.
+
+Checkpointing closes invoke and simulation admission and retains the exclusive SQLite writer. Retrying the same custody request returns the same checkpoint; another custody identity is refused. Configure and handshake cannot reopen a quiesced instance. A managed shutdown retains its writer until the exact process exits.
+
+A replacement starts in `awaiting_restore` and cannot admit calls or advance a lease. Its configuration cannot trim retained history. Restore verifies the exact pinned checkpoint, fresh handshake instance, normalized policy, and catalog frontier before returning a paused receipt. Changed, replaced, or older catalog state is refused without restoring old records over it. The receipt does not authorize operations: new instance-bound capabilities and normal host admission are still required. A restored process can subsequently produce another checkpoint.
+
+Health retains the canonical instance identity needed by the host and reports `details.native_checkpoint` as `active`, `quiesced`, `awaiting_restore`, `restored_paused`, `stopped`, or `unmanaged`. After a failed handoff, inspect host lifecycle custody and preserve the database. Do not remove state to make a failed restore appear fresh. Changing deployments, cross-node migration, timer execution, and target-operation dispatch remain separate features.
 
 ## Drift Visible In This Checkout
 
@@ -223,6 +237,7 @@ The deterministic integration evidence is anchored on connector-local tests cove
 - lifecycle, default configuration, custom provisioning, conflicting backend settings, rejected non-UTC clock policy, handshake before configure, shutdown, self-check, doctor, and introspection behavior
 - schedule create/list/delete behavior, duplicate-name rejection, basic expression rejection, and not-found errors
 - process restart, writer exclusion, lease recovery, retention and refused mutations for SQLite
+- stable checkpoint custody, exact catalog/policy validation, fresh-instance restore, and writer retention through process exit
 - manual trigger record creation and schedule existence checks
 - execution-list filtering, default limit, maximum limit cap, and reverse chronological ordering
 - request-shape errors for unsigned envelopes and missing or unknown `operation`
@@ -276,5 +291,7 @@ The verification surface captures:
 
 - `rch exec -- env CARGO_TARGET_DIR=/tmp/fcp-cron-readme cargo check -p fcp-cron --all-targets`
 - `rch exec -- env CARGO_TARGET_DIR=/tmp/fcp-cron-readme cargo test -p fcp-cron --tests -- --nocapture`
+- `rch exec -- cargo test -p fcp-cron --lib connector::handoff::tests`
+- `rch exec -- cargo test -p fcp-cron --test integration native_checkpoint -- --test-threads=1`
 - `rch exec -- env CARGO_TARGET_DIR=/tmp/fcp-cron-readme cargo clippy -p fcp-cron --all-targets --no-deps -- -D warnings`
 - `ubs connectors/cron/README.md`

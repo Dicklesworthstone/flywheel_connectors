@@ -11,6 +11,10 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use chrono::Utc;
+use fcp_core::{
+    ConnectorCheckpoint, ConnectorCheckpointRequest, ConnectorRestoreReceipt,
+    ConnectorRestoreRequest,
+};
 use fcp_prelude::{
     AgentHint, ApprovalMode, BaseConnector, CapabilityId, ConnectorId, ConnectorMetrics,
     FcpConnector, FcpError, FcpResult, HandshakeRequest, HandshakeResponse, HealthSnapshot,
@@ -29,6 +33,8 @@ use uuid::Uuid;
 use crate::error::CronError;
 use crate::storage::{SqliteStore, StoreEdit};
 use crate::types::{CronCalendar, Execution, Schedule, validate_cron_expression};
+
+mod handoff;
 
 const MANIFEST_TOML: &str = include_str!("../manifest.toml");
 
@@ -104,7 +110,7 @@ impl StateStoreBackend {
 }
 
 /// State storage policy configured at provisioning time.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct StateStorePolicy {
     backend: StateStoreBackend,
@@ -155,7 +161,7 @@ impl ClockSource {
 }
 
 /// Clock policy configured at provisioning time.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ClockPolicy {
     source: ClockSource,
@@ -174,7 +180,7 @@ impl Default for ClockPolicy {
 }
 
 /// Typed provisioning policy for deterministic cron setup.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 struct ProvisioningPolicy {
     state_store: StateStorePolicy,
@@ -255,6 +261,7 @@ pub struct CronConnector {
     configured: bool,
     session_id: Option<String>,
     authority: Option<StandaloneSession>,
+    native_handoff: handoff::NativeHandoff,
     started_at: Instant,
     catalog: Mutex<CronCatalog>,
     request_count: AtomicU64,
@@ -293,7 +300,13 @@ fn encode(value: impl Serialize) -> FcpResult<serde_json::Value> {
 
 fn resource(operation: &str, input: &serde_json::Value) -> String {
     match (operation, input["schedule_id"].as_str()) {
-        ("cron.schedules.delete" | "cron.trigger" | "cron.executions.list" | "cron.schedules.occurrences", Some(id)) => {
+        (
+            "cron.schedules.delete"
+            | "cron.trigger"
+            | "cron.executions.list"
+            | "cron.schedules.occurrences",
+            Some(id),
+        ) => {
             format!("cron:schedule:{id}")
         }
         ("cron.executions.list", _) => "cron:executions".into(),
@@ -309,6 +322,7 @@ impl CronConnector {
             configured: false,
             session_id: None,
             authority: None,
+            native_handoff: handoff::NativeHandoff::from_environment(),
             started_at: Instant::now(),
             catalog: Mutex::default(),
             request_count: AtomicU64::new(0),
@@ -352,9 +366,9 @@ impl CronConnector {
         &mut self,
         params: serde_json::Value,
     ) -> FcpResult<serde_json::Value> {
+        self.native_handoff.require_configure(self.configured)?;
         self.invalidate();
         contracts()?;
-        let catalog = self.catalog.get_mut();
         let provisioning: ProvisioningPolicy =
             serde_json::from_value(params).map_err(|e| FcpError::InvalidRequest {
                 code: 1003,
@@ -362,7 +376,10 @@ impl CronConnector {
             })?;
         let provisioning = provisioning.normalize();
         provisioning.validate()?;
-        catalog.configure(provisioning)?;
+        self.native_handoff.require_configuration(&provisioning)?;
+        let restoring = self.native_handoff.requires_restore()?;
+        let catalog = self.catalog.get_mut();
+        catalog.configure(provisioning, restoring)?;
 
         info!(
             backend = catalog.provisioning.state_store.backend.as_str(),
@@ -391,6 +408,7 @@ impl CronConnector {
         &mut self,
         params: serde_json::Value,
     ) -> FcpResult<serde_json::Value> {
+        self.native_handoff.require_handshake()?;
         self.invalidate();
         let request =
             serde_json::from_value(params).map_err(|_| invalid("Invalid FCP handshake request"))?;
@@ -426,6 +444,7 @@ impl CronConnector {
             "handshaken": handshaken,
             "instance_id": self.base.instance_id,
             "session_id": self.session_id.as_deref(),
+            "native_checkpoint": self.native_handoff.phase(),
             "schedules": catalog.schedules.len(),
             "executions": catalog.executions.len(),
             "requests": self.request_count.load(Ordering::Relaxed),
@@ -566,15 +585,20 @@ impl CronConnector {
         _params: serde_json::Value,
     ) -> FcpResult<serde_json::Value> {
         info!("Cron connector shutting down");
+        self.native_handoff.shutdown();
         self.invalidate();
         self.configured = false;
         self.base.set_configured(false);
         let catalog = self.catalog.get_mut();
-        if catalog.provisioning.state_store.durable() {
+        if catalog.provisioning.state_store.durable()
+            && !self.native_handoff.retains_writer_custody()
+        {
             // Release the exclusive writer. Reconfiguration must reload the
             // durable snapshot even if a subsequent caller selects this file.
             *catalog = CronCatalog::default();
         }
+        // Managed handoff owns the writer until the exact process exits. A
+        // shutdown acknowledgement alone must not admit a second writer.
         Ok(json!({}))
     }
 
@@ -629,10 +653,10 @@ impl CronCatalog {
         }
     }
 
-    fn configure(&mut self, provisioning: ProvisioningPolicy) -> FcpResult<()> {
+    fn configure(&mut self, provisioning: ProvisioningPolicy, restoring: bool) -> FcpResult<()> {
         let policy = &provisioning.state_store;
         match policy.backend {
-            StateStoreBackend::Sqlite => self.configure_sqlite(policy)?,
+            StateStoreBackend::Sqlite => self.configure_sqlite(policy, restoring)?,
             StateStoreBackend::Memory => {
                 if self.provisioning.state_store.durable() {
                     return Err(FcpError::Conflict {
@@ -649,7 +673,7 @@ impl CronCatalog {
         Ok(())
     }
 
-    fn configure_sqlite(&mut self, policy: &StateStorePolicy) -> FcpResult<()> {
+    fn configure_sqlite(&mut self, policy: &StateStorePolicy, restoring: bool) -> FcpResult<()> {
         if !self.provisioning.state_store.durable()
             && (!self.schedules.is_empty() || !self.executions.is_empty())
         {
@@ -667,6 +691,28 @@ impl CronCatalog {
             .canonicalize()
             .map_err(|_| invalid("Cannot resolve FCP_CONNECTOR_STATE"))?
             .join("cron.sqlite3");
+
+        if restoring {
+            if self.store.is_some() {
+                return Err(invalid(
+                    "Restore must acquire the catalog in a fresh process",
+                ));
+            }
+            // Restoring must not initialize, migrate, trim, or advance the
+            // catalog before its host-pinned frontier has been verified.
+            let (store, snapshot) = SqliteStore::open_for_restore(&path)?;
+            policy.check_schedule_count(snapshot.schedules.len())?;
+            if snapshot.executions.len() > policy.max_executions {
+                return Err(invalid(
+                    "Restore cannot trim the retained execution history",
+                ));
+            }
+            self.schedules = snapshot.schedules;
+            self.executions = snapshot.executions;
+            self.lease_seq = snapshot.lease_seq;
+            self.store = Some(store);
+            return Ok(());
+        }
 
         if let Some(store) = self.store.as_mut() {
             if store.path() != path.as_path() {
@@ -770,7 +816,8 @@ impl CronCatalog {
                 input["expression"].as_str().unwrap_or_default(),
                 input["name"].as_str().unwrap_or_default(),
             ),
-            "cron.schedules.occurrences" => self.schedule_index(input)
+            "cron.schedules.occurrences" => self
+                .schedule_index(input)
                 .and_then(|_| OccurrenceWindow::parse(input).map(|_| ())),
             "cron.trigger" | "cron.schedules.delete" => self.schedule_index(input).map(|_| ()),
             _ => Ok(()),
@@ -783,8 +830,13 @@ impl CronCatalog {
         input: &serde_json::Value,
     ) -> Result<(&[Schedule], Option<usize>, ScheduleView), CronError> {
         let query = ScheduleListQuery::parse(input)?;
-        if query.limit.is_some_and(|n| !(1..=MAX_SCHEDULE_PAGE_ROWS).contains(&n)) {
-            return Err(CronError::InvalidSchedulePage("Schedule list limit must be 1 to 100"));
+        if query
+            .limit
+            .is_some_and(|n| !(1..=MAX_SCHEDULE_PAGE_ROWS).contains(&n))
+        {
+            return Err(CronError::InvalidSchedulePage(
+                "Schedule list limit must be 1 to 100",
+            ));
         }
         let start = match query.cursor {
             None => 0,
@@ -795,15 +847,27 @@ impl CronCatalog {
                 ))?,
         };
         let paged = query.is_paged();
-        Ok((&self.schedules[start..], paged.then_some(query.limit.unwrap_or(MAX_SCHEDULE_PAGE_ROWS)), query.view))
+        Ok((
+            &self.schedules[start..],
+            paged.then_some(query.limit.unwrap_or(MAX_SCHEDULE_PAGE_ROWS)),
+            query.view,
+        ))
     }
 
-    fn list_schedules(&self, input: &serde_json::Value, room: usize) -> Result<serde_json::Value, CronError> {
+    fn list_schedules(
+        &self,
+        input: &serde_json::Value,
+        room: usize,
+    ) -> Result<serde_json::Value, CronError> {
         let (records, limit, view) = self.schedule_page(input)?;
         let mut room = JsonRoom(room);
         let mut rows = Vec::new();
         let mut resumable = 0;
-        for (i, schedule) in records.iter().take(limit.unwrap_or(records.len())).enumerate() {
+        for (i, schedule) in records
+            .iter()
+            .take(limit.unwrap_or(records.len()))
+            .enumerate()
+        {
             let row = match view {
                 ScheduleView::Full => ScheduleRow::Full(schedule),
                 ScheduleView::Ids => ScheduleRow::Id { id: &schedule.id },
@@ -837,7 +901,10 @@ impl CronCatalog {
             let last = rows.len().checked_sub(1).ok_or(CronError::SchedulePageCapacity(
                 "Schedule page cannot fit its first row and cursor; use view=ids or a larger response allowance",
             ))?;
-            result.insert("next_cursor".into(), serde_json::Value::String(records[last].id.clone()));
+            result.insert(
+                "next_cursor".into(),
+                serde_json::Value::String(records[last].id.clone()),
+            );
         }
         result.insert("schedules".into(), serde_json::Value::Array(rows));
         Ok(serde_json::Value::Object(result))
@@ -848,7 +915,9 @@ impl CronCatalog {
         let window = OccurrenceWindow::parse(input)?;
         let times = if schedule.enabled {
             let calendar = CronCalendar::parse(&schedule.expression).ok_or_else(|| {
-                CronError::InvalidExpression { expression: schedule.expression.clone() }
+                CronError::InvalidExpression {
+                    expression: schedule.expression.clone(),
+                }
             })?;
             calendar.occurrences(window.after, window.through, window.limit)
         } else {
@@ -1077,11 +1146,14 @@ struct OccurrenceWindow {
 impl OccurrenceWindow {
     fn parse(input: &serde_json::Value) -> Result<Self, CronError> {
         let timestamp = |value: &serde_json::Value| {
-            value.as_str()
+            value
+                .as_str()
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                 .map(|t| t.with_timezone(&Utc))
                 .filter(|t| (0..=9999).contains(&chrono::Datelike::year(t)))
-                .ok_or(CronError::InvalidOccurrenceQuery("Expected an RFC 3339 timestamp"))
+                .ok_or(CronError::InvalidOccurrenceQuery(
+                    "Expected an RFC 3339 timestamp",
+                ))
         };
         let after = timestamp(&input["after"])?;
         let through = input.get("through").map(timestamp).transpose()?;
@@ -1089,13 +1161,20 @@ impl OccurrenceWindow {
             return Err(CronError::InvalidOccurrenceQuery("through precedes after"));
         }
         let limit = match input.get("limit") {
-            Some(value) => value.as_u64()
+            Some(value) => value
+                .as_u64()
                 .filter(|n| (1..=100).contains(n))
                 .and_then(|n| usize::try_from(n).ok())
-                .ok_or(CronError::InvalidOccurrenceQuery("limit must be an integer from 1 to 100"))?,
+                .ok_or(CronError::InvalidOccurrenceQuery(
+                    "limit must be an integer from 1 to 100",
+                ))?,
             None => 10,
         };
-        Ok(Self { after, through, limit })
+        Ok(Self {
+            after,
+            through,
+            limit,
+        })
     }
 }
 
@@ -1335,6 +1414,7 @@ impl FcpConnector for CronConnector {
     }
 
     async fn handshake(&mut self, req: HandshakeRequest) -> FcpResult<HandshakeResponse> {
+        self.native_handoff.require_handshake()?;
         self.invalidate();
         if !self.configured {
             return Err(FcpError::NotConfigured);
@@ -1388,6 +1468,20 @@ impl FcpConnector for CronConnector {
         Ok(())
     }
 
+    async fn checkpoint(
+        &mut self,
+        request: ConnectorCheckpointRequest,
+    ) -> FcpResult<ConnectorCheckpoint> {
+        self.checkpoint_catalog(request)
+    }
+
+    async fn restore(
+        &mut self,
+        request: ConnectorRestoreRequest,
+    ) -> FcpResult<ConnectorRestoreReceipt> {
+        self.restore_catalog(request)
+    }
+
     fn introspect(&self) -> Introspection {
         Introspection {
             operations: operations_info(),
@@ -1399,6 +1493,7 @@ impl FcpConnector for CronConnector {
     }
 
     async fn invoke(&self, req: InvokeRequest) -> FcpResult<InvokeResponse> {
+        self.native_handoff.require_execution()?;
         self.base.check_ready()?;
         self.request_count.fetch_add(1, Ordering::Relaxed);
         let result = self.invoke_admitted(&req);
@@ -1413,6 +1508,7 @@ impl FcpConnector for CronConnector {
             return Err(invalid("Invalid simulation envelope"));
         }
         let result = (|| {
+            self.native_handoff.require_execution()?;
             self.base.check_ready()?;
             contracts()?.validate_input(&req.operation, &req.input)?;
             let resources = [resource(req.operation.as_str(), &req.input)];
@@ -1469,7 +1565,9 @@ impl CronConnector {
             });
         }
         let response_limit = if operation == "cron.schedules.list"
-            && ScheduleListQuery::parse(&req.input).map_err(|error| error.to_fcp_error())?.is_paged()
+            && ScheduleListQuery::parse(&req.input)
+                .map_err(|error| error.to_fcp_error())?
+                .is_paged()
         {
             MAX_SCHEDULE_PAGE_BYTES
         } else {
@@ -1480,6 +1578,9 @@ impl CronConnector {
             .as_ref()
             .ok_or(FcpError::NotHandshaken)?
             .admit_bounded(req, &resources, response_limit)?;
+        // Even a refused operation can durably advance the verified writer
+        // lease. A restore receipt may only be repeated before this boundary.
+        self.native_handoff.mark_execution_started();
         // A verified lease handoff fences older callers even if the operation
         // is refused later or the process exits during response preparation.
         catalog.advance_lease(sequence)?;
@@ -1492,7 +1593,8 @@ impl CronConnector {
             if !room.fits(&response) {
                 return Err(CronError::SchedulePageCapacity(
                     "Signed response allowance cannot hold an empty correlated schedule list",
-                ).to_fcp_error());
+                )
+                .to_fcp_error());
             }
             room.0
         } else {
@@ -1521,7 +1623,8 @@ mod tests {
             operation: &str,
             input: &serde_json::Value,
         ) -> Result<serde_json::Value, CronError> {
-            let (output, edit) = self.prepare_result(operation, input, MAX_SCHEDULE_PAGE_BYTES as usize)?;
+            let (output, edit) =
+                self.prepare_result(operation, input, MAX_SCHEDULE_PAGE_BYTES as usize)?;
             edit.apply(self);
             Ok(output)
         }
@@ -1533,9 +1636,14 @@ mod tests {
     fn schedule_page_accounts_for_the_cursor_at_the_exact_byte_boundary() {
         let mut catalog = CronCatalog::default();
         for name in ["a", "b"] {
-            catalog.apply_operation("cron.schedules.create", &json!({
-                "name": name, "expression": "* * * * *", "target_operation": "example.run",
-            })).unwrap();
+            catalog
+                .apply_operation(
+                    "cron.schedules.create",
+                    &json!({
+                        "name": name, "expression": "* * * * *", "target_operation": "example.run",
+                    }),
+                )
+                .unwrap();
         }
         let query = json!({"view":"ids", "limit":1});
         let expected = catalog.list_schedules(&query, 1024).unwrap();
@@ -1550,9 +1658,13 @@ mod tests {
         // A short final ID row can cost less than the proposed next_cursor.
         let last_page = json!({"view":"ids", "limit":2});
         let complete = catalog.list_schedules(&last_page, 1024).unwrap();
-        let final_room = serde_json::to_vec(&complete).unwrap().len() - br#"{"schedules":[]}"#.len();
+        let final_room =
+            serde_json::to_vec(&complete).unwrap().len() - br#"{"schedules":[]}"#.len();
         assert!(final_room < bytes);
-        assert_eq!(catalog.list_schedules(&last_page, final_room).unwrap(), complete);
+        assert_eq!(
+            catalog.list_schedules(&last_page, final_room).unwrap(),
+            complete
+        );
     }
 
     #[test]
@@ -2018,7 +2130,11 @@ mod tests {
     #[test]
     fn list_schedules_empty() {
         let c = CronConnector::new();
-        let result = c.catalog.lock().list_schedules(&json!({}), MAX_SCHEDULE_PAGE_BYTES as usize).unwrap();
+        let result = c
+            .catalog
+            .lock()
+            .list_schedules(&json!({}), MAX_SCHEDULE_PAGE_BYTES as usize)
+            .unwrap();
         assert_eq!(result["schedules"].as_array().unwrap().len(), 0);
     }
 
@@ -2119,7 +2235,11 @@ mod tests {
                 }),
             )
             .unwrap();
-        let result = c.catalog.lock().list_schedules(&json!({}), MAX_SCHEDULE_PAGE_BYTES as usize).unwrap();
+        let result = c
+            .catalog
+            .lock()
+            .list_schedules(&json!({}), MAX_SCHEDULE_PAGE_BYTES as usize)
+            .unwrap();
         assert_eq!(result["schedules"].as_array().unwrap().len(), 2);
     }
 
@@ -2834,7 +2954,11 @@ mod tests {
             .lock()
             .apply_operation("cron.schedules.delete", &json!({ "schedule_id": sid }))
             .unwrap();
-        let list = c.catalog.lock().list_schedules(&json!({}), MAX_SCHEDULE_PAGE_BYTES as usize).unwrap();
+        let list = c
+            .catalog
+            .lock()
+            .list_schedules(&json!({}), MAX_SCHEDULE_PAGE_BYTES as usize)
+            .unwrap();
         assert_eq!(list["schedules"].as_array().unwrap().len(), 0);
     }
 

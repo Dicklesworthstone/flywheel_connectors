@@ -12,7 +12,12 @@
 )]
 
 use chrono::Utc;
-use fcp_core::{CapabilityConstraints, CapabilityToken, FcpResult, InvokeResponse};
+use fcp_core::{
+    CONNECTOR_HANDOFF_DEPLOYMENT_DIGEST_ENV, CONNECTOR_HANDOFF_RESTORE_ID_ENV,
+    CapabilityConstraints, CapabilityToken, ConnectorCheckpoint, ConnectorCheckpointBinding,
+    ConnectorCheckpointRequest, ConnectorId, ConnectorRestoreReceipt, ConnectorRestoreRequest,
+    FcpResult, InstanceId, InvokeResponse, ObjectId, ZoneId,
+};
 use fcp_crypto::{cose::CapabilityTokenBuilder, ed25519::Ed25519SigningKey};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -1250,14 +1255,33 @@ struct NativeCron {
     child: std::process::Child,
     input: std::process::ChildStdin,
     replies: std::sync::mpsc::Receiver<std::io::Result<String>>,
+    reader: Option<std::thread::JoinHandle<()>>,
     next_id: u32,
 }
 
 impl NativeCron {
     fn spawn(root: Option<&std::path::Path>) -> Self {
+        Self::spawn_with_handoff(root, None, None)
+    }
+
+    fn spawn_with_handoff(
+        root: Option<&std::path::Path>,
+        deployment: Option<&str>,
+        restore_id: Option<ObjectId>,
+    ) -> Self {
         use std::io::{BufRead, BufReader};
         use std::process::{Command, Stdio};
         let mut command = Command::new(env!("CARGO_BIN_EXE_fcp-cron"));
+        command
+            .env_remove(CONNECTOR_HANDOFF_DEPLOYMENT_DIGEST_ENV)
+            .env_remove(CONNECTOR_HANDOFF_RESTORE_ID_ENV)
+            .env("RUST_LOG", "off");
+        if let Some(deployment) = deployment {
+            command.env(CONNECTOR_HANDOFF_DEPLOYMENT_DIGEST_ENV, deployment);
+        }
+        if let Some(restore_id) = restore_id {
+            command.env(CONNECTOR_HANDOFF_RESTORE_ID_ENV, restore_id.to_string());
+        }
         if let Some(root) = root {
             command.env("FCP_CONNECTOR_STATE", root);
         } else {
@@ -1270,26 +1294,39 @@ impl NativeCron {
             .expect("spawn native cron");
         let input = child.stdin.take().unwrap();
         let output = BufReader::new(child.stdout.take().unwrap());
-        let (send, replies) = std::sync::mpsc::sync_channel(1);
-        let _reader = std::thread::spawn(move || {
+        let (send, replies) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
             for line in output.lines() {
                 if send.send(line).is_err() {
                     break;
                 }
             }
         });
-        Self { child, input, replies, next_id: 1 }
+        Self {
+            child,
+            input,
+            replies,
+            reader: Some(reader),
+            next_id: 1,
+        }
     }
 
     fn exchange(&mut self, method: &str, params: Value) -> Value {
         use std::io::Write;
         let id = self.next_id;
         self.next_id += 1;
-        writeln!(self.input, "{}", json!({
-            "jsonrpc": "2.0", "id": id, "method": method, "params": params,
-        })).unwrap();
+        writeln!(
+            self.input,
+            "{}",
+            json!({
+                "jsonrpc": "2.0", "id": id, "method": method, "params": params,
+            })
+        )
+        .unwrap();
         self.input.flush().unwrap();
-        let line = self.replies.recv_timeout(std::time::Duration::from_secs(15))
+        let line = self
+            .replies
+            .recv_timeout(std::time::Duration::from_secs(15))
             .unwrap_or_else(|error| panic!("{method} reply unavailable: {error}"))
             .unwrap();
         let reply: Value = serde_json::from_str(&line).unwrap();
@@ -1301,10 +1338,18 @@ impl NativeCron {
         let configured = self.exchange("configure", config);
         assert!(configured["result"].is_object(), "{configured}");
         self.exchange("handshake", handshake_request_json())["result"]["instance_id"]
-            .as_str().expect("handshaken instance").to_owned()
+            .as_str()
+            .expect("handshaken instance")
+            .to_owned()
     }
 
-    fn invoke(&mut self, instance: &str, lease: u64, op: &str, input: Value) -> Result<Value, Value> {
+    fn invoke(
+        &mut self,
+        instance: &str,
+        lease: u64,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, Value> {
         let mut request = signed(instance, op, input, CapabilityConstraints::default());
         request["lease_seq"] = json!(lease);
         let reply = self.exchange("invoke", request.clone());
@@ -1316,9 +1361,12 @@ impl NativeCron {
     }
 
     fn shutdown(&mut self) {
-        let reply = self.exchange("shutdown", json!({
-            "type": "shutdown", "drain": true, "deadline_ms": 1_000, "reason": "test complete",
-        }));
+        let reply = self.exchange(
+            "shutdown",
+            json!({
+                "type": "shutdown", "drain": true, "deadline_ms": 1_000, "reason": "test complete",
+            }),
+        );
         assert_eq!(reply["result"]["status"], "shutdown_accepted");
         assert_eq!(reply["result"]["quiescent"], true);
         // The connector must exit even while the caller's stdin remains open.
@@ -1328,9 +1376,13 @@ impl NativeCron {
                 assert!(status.success());
                 break;
             }
-            assert!(std::time::Instant::now() < deadline, "cron did not exit after drain");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cron did not exit after drain"
+            );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        self.reader.take().unwrap().join().unwrap();
     }
 }
 
@@ -1339,6 +1391,9 @@ impl Drop for NativeCron {
         // Also reap a child when a test fails or deliberately skips shutdown.
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
     }
 }
 
@@ -1357,7 +1412,8 @@ fn native_stdio_authenticates_a_create_and_returns_its_correlated_payload() {
     let instance = details["instance_id"].as_str().unwrap();
     let schedule = json!({"name":"hourly","expression":"0 * * * *","target_operation":"op.test"});
     assert!(
-        process.exchange("invoke",
+        process.exchange(
+            "invoke",
             json!({"operation_id":"cron.schedules.create","input":schedule})
         )["error"]
             .is_object()
@@ -1413,9 +1469,13 @@ fn unsettled_create(instance: &str, lease: u64) -> Value {
     let minimum = InvokeResponse::ok(typed.id.clone(), json!(0));
     let response_bytes = serde_json::to_vec(&minimum).unwrap().len();
     let request_bytes = serde_json::to_vec(&typed).unwrap().len();
-    request["input"]["payload"]["padding"] = json!("x".repeat(LIMIT - response_bytes - request_bytes));
+    request["input"]["payload"]["padding"] =
+        json!("x".repeat(LIMIT - response_bytes - request_bytes));
     let padded: fcp_core::InvokeRequest = serde_json::from_value(request.clone()).unwrap();
-    assert_eq!(serde_json::to_vec(&padded).unwrap().len() + response_bytes, LIMIT);
+    assert_eq!(
+        serde_json::to_vec(&padded).unwrap().len() + response_bytes,
+        LIMIT
+    );
     request
 }
 
@@ -1459,32 +1519,69 @@ fn native_sqlite_recovers_after_abrupt_exit_and_excludes_a_second_writer() {
     let config = sqlite_config(3, 2);
     let mut owner = NativeCron::spawn(Some(root.path()));
     let first = owner.ready(config.clone());
-    let schedule = owner.invoke(&first, 7, "cron.schedules.create", schedule_input("daily")).unwrap();
+    let schedule = owner
+        .invoke(&first, 7, "cron.schedules.create", schedule_input("daily"))
+        .unwrap();
     let target = json!({"schedule_id": schedule["schedule_id"]});
     for _ in 0..3 {
-        owner.invoke(&first, 7, "cron.trigger", target.clone()).unwrap();
+        owner
+            .invoke(&first, 7, "cron.trigger", target.clone())
+            .unwrap();
     }
-    let schedules = owner.invoke(&first, 7, "cron.schedules.list", json!({})).unwrap();
+    let schedules = owner
+        .invoke(&first, 7, "cron.schedules.list", json!({}))
+        .unwrap();
     // Only this read advances the lease. The successor must honor it too.
-    let history = owner.invoke(&first, 91, "cron.executions.list", target.clone()).unwrap();
+    let history = owner
+        .invoke(&first, 91, "cron.executions.list", target.clone())
+        .unwrap();
     assert_eq!(history["executions"].as_array().unwrap().len(), 2);
-    assert_eq!(schedules["schedules"][0]["payload"], json!({"queue":"work","batch":7}));
+    assert_eq!(
+        schedules["schedules"][0]["payload"],
+        json!({"queue":"work","batch":7})
+    );
 
     let mut successor = NativeCron::spawn(Some(root.path()));
     assert!(successor.exchange("configure", config.clone())["error"].is_object());
     drop(owner); // Kill and reap without sending the shutdown RPC.
     let second = successor.ready(config.clone());
     assert_ne!(second, first);
-    assert!(successor.invoke(&second, 90, "cron.schedules.delete", target.clone()).is_err());
-    assert_eq!(successor.invoke(&second, 91, "cron.schedules.list", json!({})).unwrap(), schedules);
-    assert_eq!(successor.invoke(&second, 91, "cron.executions.list", target.clone()).unwrap(), history);
-    successor.invoke(&second, 92, "cron.schedules.delete", target.clone()).unwrap();
+    assert!(
+        successor
+            .invoke(&second, 90, "cron.schedules.delete", target.clone())
+            .is_err()
+    );
+    assert_eq!(
+        successor
+            .invoke(&second, 91, "cron.schedules.list", json!({}))
+            .unwrap(),
+        schedules
+    );
+    assert_eq!(
+        successor
+            .invoke(&second, 91, "cron.executions.list", target.clone())
+            .unwrap(),
+        history
+    );
+    successor
+        .invoke(&second, 92, "cron.schedules.delete", target.clone())
+        .unwrap();
     successor.shutdown();
 
     let mut reopened = NativeCron::spawn(Some(root.path()));
     let third = reopened.ready(config);
-    assert_eq!(reopened.invoke(&third, 92, "cron.schedules.list", json!({})).unwrap()["schedules"], json!([]));
-    assert_eq!(reopened.invoke(&third, 92, "cron.executions.list", target).unwrap(), history);
+    assert_eq!(
+        reopened
+            .invoke(&third, 92, "cron.schedules.list", json!({}))
+            .unwrap()["schedules"],
+        json!([])
+    );
+    assert_eq!(
+        reopened
+            .invoke(&third, 92, "cron.executions.list", target)
+            .unwrap(),
+        history
+    );
 }
 
 #[test]
@@ -1493,17 +1590,29 @@ fn native_sqlite_refused_settlement_and_reconfiguration_preserve_committed_state
     let config = sqlite_config(3, 3);
     let mut owner = NativeCron::spawn(Some(root.path()));
     let first = owner.ready(config.clone());
-    let created = owner.invoke(&first, 1, "cron.schedules.create", schedule_input("one")).unwrap();
+    let created = owner
+        .invoke(&first, 1, "cron.schedules.create", schedule_input("one"))
+        .unwrap();
     let target = json!({"schedule_id": created["schedule_id"]});
     for _ in 0..3 {
-        owner.invoke(&first, 1, "cron.trigger", target.clone()).unwrap();
+        owner
+            .invoke(&first, 1, "cron.trigger", target.clone())
+            .unwrap();
     }
-    let history = owner.invoke(&first, 1, "cron.executions.list", json!({})).unwrap();
-    owner.invoke(&first, 1, "cron.schedules.create", schedule_input("two")).unwrap();
-    let schedules = owner.invoke(&first, 1, "cron.schedules.list", json!({})).unwrap();
+    let history = owner
+        .invoke(&first, 1, "cron.executions.list", json!({}))
+        .unwrap();
+    owner
+        .invoke(&first, 1, "cron.schedules.create", schedule_input("two"))
+        .unwrap();
+    let schedules = owner
+        .invoke(&first, 1, "cron.schedules.list", json!({}))
+        .unwrap();
     assert_eq!(schedules["schedules"].as_array().unwrap().len(), 2);
     assert_eq!(history["executions"].as_array().unwrap().len(), 3);
-    let first_page = owner.invoke(&first, 1, "cron.schedules.list", json!({"limit":1})).unwrap();
+    let first_page = owner
+        .invoke(&first, 1, "cron.schedules.list", json!({"limit":1}))
+        .unwrap();
     assert_eq!(first_page["next_cursor"], schedules["schedules"][0]["id"]);
     // Admission of a newer writer fences the old one even when settlement
     // refuses the response; the proposed third schedule must never appear.
@@ -1515,19 +1624,42 @@ fn native_sqlite_refused_settlement_and_reconfiguration_preserve_committed_state
 
     let mut reopened = NativeCron::spawn(Some(root.path()));
     let second = reopened.ready(config.clone());
-    assert!(reopened.invoke(&second, 28, "cron.trigger", target).is_err());
-    let resumed = reopened.invoke(&second, 29, "cron.schedules.list", json!({
-        "cursor": first_page["next_cursor"], "limit": 1,
-    })).unwrap();
+    assert!(
+        reopened
+            .invoke(&second, 28, "cron.trigger", target)
+            .is_err()
+    );
+    let resumed = reopened
+        .invoke(
+            &second,
+            29,
+            "cron.schedules.list",
+            json!({
+                "cursor": first_page["next_cursor"], "limit": 1,
+            }),
+        )
+        .unwrap();
     assert_eq!(resumed, json!({"schedules": [schedules["schedules"][1]]}));
-    assert_eq!(reopened.invoke(&second, 29, "cron.schedules.list", json!({})).unwrap(), schedules);
-    assert_eq!(reopened.invoke(&second, 29, "cron.executions.list", json!({})).unwrap(), history);
+    assert_eq!(
+        reopened
+            .invoke(&second, 29, "cron.schedules.list", json!({}))
+            .unwrap(),
+        schedules
+    );
+    assert_eq!(
+        reopened
+            .invoke(&second, 29, "cron.executions.list", json!({}))
+            .unwrap(),
+        history
+    );
     let third = reopened.ready(sqlite_config(3, 1));
     assert_ne!(third, second);
     drop(reopened);
     let mut trimmed = NativeCron::spawn(Some(root.path()));
     let fourth = trimmed.ready(config);
-    let retained = trimmed.invoke(&fourth, 29, "cron.executions.list", json!({})).unwrap();
+    let retained = trimmed
+        .invoke(&fourth, 29, "cron.executions.list", json!({}))
+        .unwrap();
     assert_eq!(retained["executions"], json!([history["executions"][0]]));
 }
 
@@ -1536,11 +1668,23 @@ fn native_sqlite_requires_a_usable_state_root_while_default_memory_remains_ephem
     let mut memory = NativeCron::spawn(None);
     assert!(memory.exchange("configure", sqlite_config(2, 2))["error"].is_object());
     let first = memory.ready(json!({}));
-    memory.invoke(&first, 7, "cron.schedules.create", schedule_input("ephemeral")).unwrap();
+    memory
+        .invoke(
+            &first,
+            7,
+            "cron.schedules.create",
+            schedule_input("ephemeral"),
+        )
+        .unwrap();
     drop(memory);
     let mut replacement = NativeCron::spawn(None);
     let second = replacement.ready(json!({}));
-    assert_eq!(replacement.invoke(&second, 1, "cron.schedules.list", json!({})).unwrap()["schedules"], json!([]));
+    assert_eq!(
+        replacement
+            .invoke(&second, 1, "cron.schedules.list", json!({}))
+            .unwrap()["schedules"],
+        json!([])
+    );
 
     let root = private_state_dir();
     let path = root.path().join("cron.sqlite3");
@@ -1557,28 +1701,430 @@ fn native_sqlite_requires_a_usable_state_root_while_default_memory_remains_ephem
     assert_eq!(std::fs::read(path).unwrap().as_slice(), original);
 }
 
+const NATIVE_DEPLOYMENT: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+fn native_checkpoint_request(instance: &str) -> ConnectorCheckpointRequest {
+    ConnectorCheckpointRequest {
+        binding: ConnectorCheckpointBinding {
+            connector_id: ConnectorId::from_static("fcp.cron"),
+            zone_id: ZoneId::work(),
+            deployment_digest: NATIVE_DEPLOYMENT.to_owned(),
+        },
+        custody_id: Uuid::new_v4(),
+        source_instance_id: instance.parse().unwrap(),
+        deadline_ms: 30_000,
+    }
+}
+
+fn native_checkpoint(
+    process: &mut NativeCron,
+    request: &ConnectorCheckpointRequest,
+) -> ConnectorCheckpoint {
+    let reply = process.exchange("checkpoint", json!(request));
+    assert!(reply.get("error").is_none(), "{reply}");
+    let checkpoint = ConnectorCheckpoint::from_value(reply["result"].clone()).unwrap();
+    checkpoint.validate_for(request).unwrap();
+    assert_eq!(checkpoint.state_schema, "fcp.cron.sqlite.v1");
+    checkpoint
+}
+
+#[test]
+fn native_checkpoint_handoff_keeps_catalog_history_and_requires_fresh_authority() {
+    let root = private_state_dir();
+    let config = sqlite_config(4, 2);
+    let mut source =
+        NativeCron::spawn_with_handoff(Some(root.path()), Some(NATIVE_DEPLOYMENT), None);
+    let source_instance = source.ready(config.clone());
+    let mut input = schedule_input("private-checkpoint-schedule");
+    input["payload"] = json!({"private": "payload-stays-in-local-sqlite"});
+    let created = source
+        .invoke(&source_instance, 7, "cron.schedules.create", input)
+        .unwrap();
+    source
+        .invoke(
+            &source_instance,
+            7,
+            "cron.schedules.create",
+            schedule_input("second-schedule"),
+        )
+        .unwrap();
+    let schedule = json!({"schedule_id": created["schedule_id"]});
+    for _ in 0..3 {
+        source
+            .invoke(&source_instance, 7, "cron.trigger", schedule.clone())
+            .unwrap();
+    }
+    let schedules = source
+        .invoke(&source_instance, 7, "cron.schedules.list", json!({}))
+        .unwrap();
+    let page = source
+        .invoke(
+            &source_instance,
+            7,
+            "cron.schedules.list",
+            json!({"limit": 1}),
+        )
+        .unwrap();
+    let history = source
+        .invoke(&source_instance, 91, "cron.executions.list", json!({}))
+        .unwrap();
+    assert_eq!(history["executions"].as_array().unwrap().len(), 2);
+    let mut old_read = signed(
+        &source_instance,
+        "cron.schedules.list",
+        json!({}),
+        CapabilityConstraints::default(),
+    );
+    old_read["lease_seq"] = json!(91);
+    assert_eq!(
+        source.exchange("invoke", old_read.clone())["result"]["status"],
+        "ok"
+    );
+
+    let request = native_checkpoint_request(&source_instance);
+    let checkpoint = native_checkpoint(&mut source, &request);
+    let wire = serde_json::to_string(&checkpoint).unwrap();
+    for private in [
+        "private-checkpoint-schedule",
+        "payload-stays-in-local-sqlite",
+    ] {
+        assert!(!wire.contains(private), "checkpoint exposed catalog data");
+    }
+    assert!(!wire.contains(root.path().to_str().unwrap()));
+    assert_eq!(
+        source.exchange("health", json!({}))["result"]["details"]["native_checkpoint"],
+        "quiesced",
+    );
+    let mut retry = request.clone();
+    retry.deadline_ms = 10_000;
+    assert_eq!(native_checkpoint(&mut source, &retry), checkpoint);
+    let mut other_custody = request.clone();
+    other_custody.custody_id = Uuid::new_v4();
+    assert!(source.exchange("checkpoint", json!(other_custody))["error"].is_object());
+    assert!(source.exchange("invoke", old_read.clone())["error"].is_object());
+    let mut simulation = old_read.clone();
+    simulation["type"] = json!("simulate");
+    assert_eq!(
+        source.exchange("simulate", simulation)["result"]["would_succeed"],
+        false
+    );
+    assert!(source.exchange("configure", config.clone())["error"].is_object());
+    assert!(source.exchange("handshake", handshake_request_json())["error"].is_object());
+    assert_eq!(native_checkpoint(&mut source, &request), checkpoint);
+
+    // Quiescence retains the source writer lock until the exact child exits.
+    let mut contender = NativeCron::spawn_with_handoff(
+        Some(root.path()),
+        Some(NATIVE_DEPLOYMENT),
+        Some(checkpoint.checkpoint_id),
+    );
+    assert!(contender.exchange("configure", config.clone())["error"].is_object());
+    assert!(source.child.try_wait().unwrap().is_none());
+    drop(contender);
+    source.shutdown();
+
+    let mut target = NativeCron::spawn_with_handoff(
+        Some(root.path()),
+        Some(NATIVE_DEPLOYMENT),
+        Some(checkpoint.checkpoint_id),
+    );
+    let target_instance = target.ready(config.clone());
+    assert_ne!(source_instance, target_instance);
+    assert_eq!(
+        target.exchange("health", json!({}))["result"]["details"]["native_checkpoint"],
+        "awaiting_restore",
+    );
+    // A refused read must not advance the durable lease before restoration.
+    assert!(
+        target
+            .invoke(&target_instance, 92, "cron.schedules.list", json!({}))
+            .is_err()
+    );
+    let mut simulation = signed(
+        &target_instance,
+        "cron.schedules.list",
+        json!({}),
+        CapabilityConstraints::default(),
+    );
+    simulation["type"] = json!("simulate");
+    assert_eq!(
+        target.exchange("simulate", simulation)["result"]["would_succeed"],
+        false
+    );
+    let restore = ConnectorRestoreRequest {
+        checkpoint: checkpoint.clone(),
+        target_instance_id: target_instance.parse().unwrap(),
+        deadline_ms: 30_000,
+    };
+    let mut wrong_target = restore.clone();
+    wrong_target.target_instance_id = InstanceId::new();
+    assert!(target.exchange("restore", json!(wrong_target))["error"].is_object());
+    let reply = target.exchange("restore", json!(restore));
+    assert!(reply.get("error").is_none(), "{reply}");
+    let receipt = ConnectorRestoreReceipt::from_value(reply["result"].clone()).unwrap();
+    receipt.validate_for(&restore).unwrap();
+    assert!(receipt.paused && receipt.writer_exclusive);
+    assert_eq!(
+        target.exchange("restore", json!(restore))["result"],
+        json!(receipt)
+    );
+    assert_eq!(
+        target.exchange("health", json!({}))["result"]["details"]["native_checkpoint"],
+        "restored_paused",
+    );
+    assert!(target.exchange("configure", config.clone())["error"].is_object());
+    assert!(target.exchange("handshake", handshake_request_json())["error"].is_object());
+    let mut contender = NativeCron::spawn(Some(root.path()));
+    assert!(contender.exchange("configure", config.clone())["error"].is_object());
+    drop(contender);
+    assert!(target.exchange("invoke", old_read)["error"].is_object());
+    assert!(
+        target
+            .invoke(&target_instance, 90, "cron.schedules.list", json!({}))
+            .is_err()
+    );
+    assert_eq!(
+        target
+            .invoke(&target_instance, 91, "cron.schedules.list", json!({}))
+            .unwrap(),
+        schedules,
+    );
+    assert_eq!(
+        target
+            .invoke(
+                &target_instance,
+                91,
+                "cron.schedules.list",
+                json!({
+                    "cursor": page["next_cursor"], "limit": 1,
+                })
+            )
+            .unwrap(),
+        json!({"schedules": [schedules["schedules"][1]]}),
+    );
+    assert_eq!(
+        target
+            .invoke(&target_instance, 91, "cron.executions.list", json!({}))
+            .unwrap(),
+        history,
+    );
+    assert!(target.exchange("restore", json!(restore))["error"].is_object());
+    target
+        .invoke(&target_instance, 92, "cron.schedules.delete", schedule)
+        .unwrap();
+    let next = native_checkpoint(&mut target, &native_checkpoint_request(&target_instance));
+    assert_ne!(next.state, checkpoint.state);
+    target.shutdown();
+
+    let mut reopened = NativeCron::spawn(Some(root.path()));
+    let instance = reopened.ready(config);
+    assert!(
+        reopened
+            .invoke(&instance, 91, "cron.schedules.list", json!({}))
+            .is_err()
+    );
+    assert_eq!(
+        reopened
+            .invoke(&instance, 92, "cron.schedules.list", json!({}))
+            .unwrap(),
+        json!({"schedules": [schedules["schedules"][1]]}),
+    );
+    assert_eq!(
+        reopened
+            .invoke(&instance, 92, "cron.executions.list", json!({}))
+            .unwrap(),
+        history,
+    );
+    reopened.shutdown();
+}
+
+#[test]
+fn native_checkpoint_restore_refuses_history_pruning_without_changing_durable_state() {
+    let root = private_state_dir();
+    let config = sqlite_config(3, 3);
+    let mut source =
+        NativeCron::spawn_with_handoff(Some(root.path()), Some(NATIVE_DEPLOYMENT), None);
+    let source_instance = source.ready(config.clone());
+    let created = source
+        .invoke(
+            &source_instance,
+            7,
+            "cron.schedules.create",
+            schedule_input("retained-history"),
+        )
+        .unwrap();
+    for _ in 0..3 {
+        source
+            .invoke(
+                &source_instance,
+                7,
+                "cron.trigger",
+                json!({
+                    "schedule_id": created["schedule_id"],
+                }),
+            )
+            .unwrap();
+    }
+    let history = source
+        .invoke(&source_instance, 7, "cron.executions.list", json!({}))
+        .unwrap();
+    assert_eq!(history["executions"].as_array().unwrap().len(), 3);
+    let checkpoint = native_checkpoint(&mut source, &native_checkpoint_request(&source_instance));
+    source.shutdown();
+    let database = root.path().join("cron.sqlite3");
+    let committed = std::fs::read(&database).unwrap();
+
+    let mut rejected = NativeCron::spawn_with_handoff(
+        Some(root.path()),
+        Some(NATIVE_DEPLOYMENT),
+        Some(checkpoint.checkpoint_id),
+    );
+    assert!(rejected.exchange("configure", sqlite_config(3, 1))["error"].is_object());
+    assert!(rejected.exchange("handshake", handshake_request_json())["error"].is_object());
+    rejected.shutdown();
+    assert_eq!(std::fs::read(&database).unwrap(), committed);
+
+    let mut target = NativeCron::spawn_with_handoff(
+        Some(root.path()),
+        Some(NATIVE_DEPLOYMENT),
+        Some(checkpoint.checkpoint_id),
+    );
+    let target_instance = target.ready(config);
+    let restore = ConnectorRestoreRequest {
+        checkpoint,
+        target_instance_id: target_instance.parse().unwrap(),
+        deadline_ms: 30_000,
+    };
+    let reply = target.exchange("restore", json!(restore));
+    ConnectorRestoreReceipt::from_value(reply["result"].clone())
+        .unwrap()
+        .validate_for(&restore)
+        .unwrap();
+    assert_eq!(
+        target
+            .invoke(&target_instance, 7, "cron.executions.list", json!({}))
+            .unwrap(),
+        history,
+    );
+    target.shutdown();
+}
+
+#[test]
+fn native_checkpoint_restore_refuses_intervening_writes_without_rolling_them_back() {
+    let root = private_state_dir();
+    let config = sqlite_config(3, 3);
+    let mut source =
+        NativeCron::spawn_with_handoff(Some(root.path()), Some(NATIVE_DEPLOYMENT), None);
+    let source_instance = source.ready(config.clone());
+    source
+        .invoke(
+            &source_instance,
+            7,
+            "cron.schedules.create",
+            schedule_input("checkpoint-source"),
+        )
+        .unwrap();
+    let checkpoint = native_checkpoint(&mut source, &native_checkpoint_request(&source_instance));
+    source.shutdown();
+
+    // A writer that intervenes after source exit changes the exact frontier.
+    // The old checkpoint must neither erase it nor authorize the candidate.
+    let mut intervening = NativeCron::spawn(Some(root.path()));
+    let instance = intervening.ready(config.clone());
+    intervening
+        .invoke(
+            &instance,
+            8,
+            "cron.schedules.create",
+            schedule_input("intervening-commit"),
+        )
+        .unwrap();
+    let schedules = intervening
+        .invoke(&instance, 8, "cron.schedules.list", json!({}))
+        .unwrap();
+    intervening.shutdown();
+    let database = root.path().join("cron.sqlite3");
+    let committed = std::fs::read(&database).unwrap();
+
+    let mut rejected = NativeCron::spawn_with_handoff(
+        Some(root.path()),
+        Some(NATIVE_DEPLOYMENT),
+        Some(checkpoint.checkpoint_id),
+    );
+    let instance = rejected.ready(config.clone());
+    let restore = ConnectorRestoreRequest {
+        checkpoint,
+        target_instance_id: instance.parse().unwrap(),
+        deadline_ms: 30_000,
+    };
+    assert!(rejected.exchange("restore", json!(restore))["error"].is_object());
+    assert!(
+        rejected
+            .invoke(&instance, 9, "cron.schedules.list", json!({}))
+            .is_err()
+    );
+    assert!(
+        rejected.exchange("checkpoint", json!(native_checkpoint_request(&instance)))["error"]
+            .is_object()
+    );
+    assert_eq!(
+        rejected.exchange("health", json!({}))["result"]["details"]["native_checkpoint"],
+        "awaiting_restore",
+    );
+    rejected.shutdown();
+    assert_eq!(std::fs::read(&database).unwrap(), committed);
+    let mut reopened = NativeCron::spawn(Some(root.path()));
+    let instance = reopened.ready(config);
+    assert_eq!(
+        reopened
+            .invoke(&instance, 8, "cron.schedules.list", json!({}))
+            .unwrap(),
+        schedules
+    );
+    reopened.shutdown();
+}
+
 #[fcp_async_core::runtime::test]
 async fn occurrence_queries_bind_the_resource_and_page_utc_times_without_triggering() {
     let mut c = setup_connector().await;
     let op = "cron.schedules.occurrences";
     for enabled in [true, false] {
-        let created = invoke(&mut c, json!({
-            "operation": "cron.schedules.create",
-            "input": {"name": format!("daily-{enabled}"), "expression": "0 9 * * MON-FRI",
-                "target_operation": "op.test", "enabled": enabled}
-        })).await.unwrap();
+        let created = invoke(
+            &mut c,
+            json!({
+                "operation": "cron.schedules.create",
+                "input": {"name": format!("daily-{enabled}"), "expression": "0 9 * * MON-FRI",
+                    "target_operation": "op.test", "enabled": enabled}
+            }),
+        )
+        .await
+        .unwrap();
         let id = created["schedule_id"].as_str().unwrap();
         let query = json!({"schedule_id": id, "after": "2026-01-01T09:00:00Z",
             "through": "2026-01-05T10:00:00+01:00", "limit": 1});
-        assert_eq!(simulate(&c, op, query.clone()).await.unwrap()["would_succeed"], true);
+        assert_eq!(
+            simulate(&c, op, query.clone()).await.unwrap()["would_succeed"],
+            true
+        );
         let scoped = |scope: String| CapabilityConstraints {
             resource_allow: vec![scope],
             ..Default::default()
         };
-        let denied = signed(c.instance_id().as_str(), op, query.clone(), scoped("cron:schedule:other".into()));
+        let denied = signed(
+            c.instance_id().as_str(),
+            op,
+            query.clone(),
+            scoped("cron:schedule:other".into()),
+        );
         assert!(c.handle_invoke(denied).await.is_err());
-        let allowed = signed(c.instance_id().as_str(), op, query.clone(), scoped(format!("cron:schedule:{id}")));
-        let page: InvokeResponse = serde_json::from_value(c.handle_invoke(allowed).await.unwrap()).unwrap();
+        let allowed = signed(
+            c.instance_id().as_str(),
+            op,
+            query.clone(),
+            scoped(format!("cron:schedule:{id}")),
+        );
+        let page: InvokeResponse =
+            serde_json::from_value(c.handle_invoke(allowed).await.unwrap()).unwrap();
         let result = page.result.unwrap();
         assert_eq!(result["schedule_id"], id);
         assert_eq!(result["enabled"], enabled);
@@ -1586,16 +2132,25 @@ async fn occurrence_queries_bind_the_resource_and_page_utc_times_without_trigger
             assert_eq!(result["occurrences"], json!(["2026-01-02T09:00:00Z"]));
             let mut next = query.clone();
             next["after"] = result["occurrences"][0].clone();
-            let next_page = invoke(&mut c, json!({"operation": op, "input": next})).await.unwrap();
+            let next_page = invoke(&mut c, json!({"operation": op, "input": next}))
+                .await
+                .unwrap();
             assert_eq!(next_page["occurrences"], json!(["2026-01-05T09:00:00Z"]));
         } else {
             assert_eq!(result["occurrences"], json!([]));
         }
-        for (key, bad) in [("limit", json!(0)), ("through", json!("2025-12-31T00:00:00Z")),
-            ("after", json!("not a timestamp"))] {
+        for (key, bad) in [
+            ("limit", json!(0)),
+            ("through", json!("2025-12-31T00:00:00Z")),
+            ("after", json!("not a timestamp")),
+        ] {
             let mut invalid = query.clone();
             invalid[key] = bad;
-            assert!(invoke(&mut c, json!({"operation": op, "input": invalid})).await.is_err());
+            assert!(
+                invoke(&mut c, json!({"operation": op, "input": invalid}))
+                    .await
+                    .is_err()
+            );
         }
     }
     assert_eq!(c.execution_count(), 0);
@@ -1608,16 +2163,28 @@ async fn schedule_pages_preserve_complete_legacy_lists_and_bound_explicit_pages(
         let mut input = schedule_input(&format!("job-{i}"));
         // Escaped bytes on the wire count even when the in-memory string is shorter.
         input["payload"] = json!({"body": "\"".repeat(110_000)});
-        invoke(&mut connector, json!({"operation": "cron.schedules.create", "input": input})).await.unwrap();
+        invoke(
+            &mut connector,
+            json!({"operation": "cron.schedules.create", "input": input}),
+        )
+        .await
+        .unwrap();
     }
     let op = "cron.schedules.list";
-    let all = invoke(&mut connector, json!({"operation": op, "input": {}})).await.unwrap();
+    let all = invoke(&mut connector, json!({"operation": op, "input": {}}))
+        .await
+        .unwrap();
     let expected = all["schedules"].as_array().unwrap();
     assert_eq!(expected.len(), 6);
     assert!(all.get("next_cursor").is_none());
     assert!(serde_json::to_vec(&all).unwrap().len() > 1024 * 1024);
 
-    let request = signed(connector.instance_id().as_str(), op, json!({"limit": 100}), CapabilityConstraints::default());
+    let request = signed(
+        connector.instance_id().as_str(),
+        op,
+        json!({"limit": 100}),
+        CapabilityConstraints::default(),
+    );
     let envelope = connector.handle_invoke(request).await.unwrap();
     assert!(serde_json::to_vec(&envelope).unwrap().len() <= 1024 * 1024);
     let first = envelope["result"]["schedules"].as_array().unwrap();
@@ -1625,13 +2192,38 @@ async fn schedule_pages_preserve_complete_legacy_lists_and_bound_explicit_pages(
     assert_eq!(first.as_slice(), &expected[..4]);
     let cursor = &envelope["result"]["next_cursor"];
     assert_eq!(cursor, &expected[3]["id"]);
-    let last = invoke(&mut connector, json!({"operation": op, "input": {"cursor": cursor}})).await.unwrap();
-    assert_eq!(last["schedules"].as_array().unwrap().as_slice(), &expected[4..]);
+    let last = invoke(
+        &mut connector,
+        json!({"operation": op, "input": {"cursor": cursor}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        last["schedules"].as_array().unwrap().as_slice(),
+        &expected[4..]
+    );
     assert!(last.get("next_cursor").is_none());
 
-    invoke(&mut connector, json!({"operation": "cron.schedules.delete", "input": {"schedule_id": cursor}})).await.unwrap();
-    assert!(invoke(&mut connector, json!({"operation": op, "input": {"cursor": cursor}})).await.is_err());
-    assert_eq!(simulate(&connector, op, json!({"cursor": cursor})).await.unwrap()["would_succeed"], false);
+    invoke(
+        &mut connector,
+        json!({"operation": "cron.schedules.delete", "input": {"schedule_id": cursor}}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        invoke(
+            &mut connector,
+            json!({"operation": op, "input": {"cursor": cursor}})
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        simulate(&connector, op, json!({"cursor": cursor}))
+            .await
+            .unwrap()["would_succeed"],
+        false
+    );
 }
 
 #[fcp_async_core::runtime::test]
@@ -1641,19 +2233,36 @@ async fn schedule_page_uses_the_signed_byte_allowance_and_keeps_catalog_scope() 
     for i in 0..6 {
         let mut input = schedule_input(&format!("small-{i}"));
         input["payload"] = json!({"body": "x".repeat(3000)});
-        let created = invoke(&mut connector, json!({"operation": "cron.schedules.create", "input": input})).await.unwrap();
+        let created = invoke(
+            &mut connector,
+            json!({"operation": "cron.schedules.create", "input": input}),
+        )
+        .await
+        .unwrap();
         ids.push(created["schedule_id"].clone());
     }
     let op = "cron.schedules.list";
     let grant = 10_000;
-    let unpaged = signed(connector.instance_id().as_str(), op, json!({}), CapabilityConstraints {
-        max_bytes: Some(grant), ..Default::default()
-    });
+    let unpaged = signed(
+        connector.instance_id().as_str(),
+        op,
+        json!({}),
+        CapabilityConstraints {
+            max_bytes: Some(grant),
+            ..Default::default()
+        },
+    );
     let refusal = connector.handle_invoke(unpaged).await.unwrap_err();
     assert!(refusal.to_string().contains("specify a limit"));
-    let request = signed(connector.instance_id().as_str(), op, json!({"limit": 100}), CapabilityConstraints {
-        max_bytes: Some(grant), ..Default::default()
-    });
+    let request = signed(
+        connector.instance_id().as_str(),
+        op,
+        json!({"limit": 100}),
+        CapabilityConstraints {
+            max_bytes: Some(grant),
+            ..Default::default()
+        },
+    );
     let typed: fcp_core::InvokeRequest = serde_json::from_value(request.clone()).unwrap();
     let request_bytes = serde_json::to_vec(&typed).unwrap().len();
     let response = connector.handle_invoke(request).await.unwrap();
@@ -1664,23 +2273,51 @@ async fn schedule_page_uses_the_signed_byte_allowance_and_keeps_catalog_scope() 
     assert_eq!(response["result"]["next_cursor"], ids[count - 1]);
     assert_eq!(response["resource_uris"], json!(["cron:schedules"]));
 
-    let ids_page = invoke(&mut connector, json!({"operation": op, "input": {
-        "limit": 2, "view": "ids", "cursor": ids[2],
-    }})).await.unwrap();
-    assert_eq!(ids_page, json!({
-        "schedules": [{"id": ids[3]}, {"id": ids[4]}], "next_cursor": ids[4],
-    }));
-    let last = invoke(&mut connector, json!({"operation": op, "input": {
-        "view": "ids", "cursor": ids[5],
-    }})).await.unwrap();
+    let ids_page = invoke(
+        &mut connector,
+        json!({"operation": op, "input": {
+            "limit": 2, "view": "ids", "cursor": ids[2],
+        }}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        ids_page,
+        json!({
+            "schedules": [{"id": ids[3]}, {"id": ids[4]}], "next_cursor": ids[4],
+        })
+    );
+    let last = invoke(
+        &mut connector,
+        json!({"operation": op, "input": {
+            "view": "ids", "cursor": ids[5],
+        }}),
+    )
+    .await
+    .unwrap();
     assert_eq!(last, json!({"schedules":[]}));
 
-    let denied = signed(connector.instance_id().as_str(), op, json!({"cursor": ids[0]}), CapabilityConstraints {
-        resource_allow: vec![format!("cron:schedule:{}", ids[0].as_str().unwrap())], ..Default::default()
-    });
+    let denied = signed(
+        connector.instance_id().as_str(),
+        op,
+        json!({"cursor": ids[0]}),
+        CapabilityConstraints {
+            resource_allow: vec![format!("cron:schedule:{}", ids[0].as_str().unwrap())],
+            ..Default::default()
+        },
+    );
     assert!(connector.handle_invoke(denied).await.is_err());
-    for invalid in [json!({"limit":0}), json!({"limit":101}), json!({"view":"unknown"}), json!({"cursor":""})] {
-        assert!(invoke(&mut connector, json!({"operation":op,"input":invalid})).await.is_err());
+    for invalid in [
+        json!({"limit":0}),
+        json!({"limit":101}),
+        json!({"view":"unknown"}),
+        json!({"cursor":""}),
+    ] {
+        assert!(
+            invoke(&mut connector, json!({"operation":op,"input":invalid}))
+                .await
+                .is_err()
+        );
     }
 }
 
@@ -1689,10 +2326,22 @@ async fn ids_view_can_enumerate_a_row_larger_than_a_page() {
     let mut connector = setup_connector().await;
     let mut input = schedule_input("oversize");
     input["payload"] = json!({"body":"x".repeat(1024 * 1024)});
-    let created = invoke(&mut connector, json!({"operation":"cron.schedules.create","input":input})).await.unwrap();
+    let created = invoke(
+        &mut connector,
+        json!({"operation":"cron.schedules.create","input":input}),
+    )
+    .await
+    .unwrap();
     let op = "cron.schedules.list";
-    let error = invoke(&mut connector, json!({"operation":op,"input":{"limit":1}})).await.unwrap_err();
+    let error = invoke(&mut connector, json!({"operation":op,"input":{"limit":1}}))
+        .await
+        .unwrap_err();
     assert!(error.to_string().contains("view=ids"));
-    let ids = invoke(&mut connector, json!({"operation":op,"input":{"view":"ids"}})).await.unwrap();
+    let ids = invoke(
+        &mut connector,
+        json!({"operation":op,"input":{"view":"ids"}}),
+    )
+    .await
+    .unwrap();
     assert_eq!(ids, json!({"schedules":[{"id":created["schedule_id"]}]}));
 }

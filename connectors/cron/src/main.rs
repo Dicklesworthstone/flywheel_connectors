@@ -77,9 +77,11 @@ async fn dispatch_message(
         "introspect" => encode(&connector.introspect()),
         "invoke" => connector.handle_invoke(params).await,
         "simulate" => connector.handle_simulate(params).await,
+        "checkpoint" => connector.handle_checkpoint(params).await,
+        "restore" => connector.handle_restore(params).await,
         "shutdown" => {
-            let request: ShutdownRequest = serde_json::from_value(params)
-                .map_err(|_| FcpError::InvalidRequest {
+            let request: ShutdownRequest =
+                serde_json::from_value(params).map_err(|_| FcpError::InvalidRequest {
                     code: 1003,
                     message: "Invalid FCP shutdown request".into(),
                 })?;
