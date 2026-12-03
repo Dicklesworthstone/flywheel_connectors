@@ -15,6 +15,56 @@ fn write_legacy(path: &Path, journal: &NativeEventJournal) {
 }
 
 #[test]
+fn prepared_poll_rejects_same_size_payload_replacement_before_delivery_commit() {
+    let directory = tempfile::tempdir().unwrap();
+    let journal = NativeEventJournal::open(directory.path().join("prepared.json")).unwrap();
+    register(&journal, 1);
+    ingest(&journal, event(1)).unwrap();
+    let prepared = journal
+        .prepare_poll("stream-1", &binding(), &instance_id(), 1)
+        .unwrap();
+    journal
+        .with_sqlite(|backend| {
+            backend.transaction(|transaction| {
+                let (payload, delivered): (Vec<u8>, bool) = transaction.query_row(
+                    "SELECT event_json, delivered FROM events WHERE stream_id = 'stream-1' AND cursor = 'update:1'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                assert!(!delivered, "preparation must not persist delivery credit");
+                let mut replacement: EventEnvelope = serde_json::from_slice(&payload).unwrap();
+                replacement.data.payload["text"] = json!("modified message");
+                let changed = serde_json::to_vec(&replacement).unwrap();
+                assert_eq!(changed.len(), payload.len());
+                transaction.execute(
+                    "UPDATE events SET event_json = ?1, digest = ?2 WHERE stream_id = 'stream-1' AND cursor = 'update:1'",
+                    params![changed, event_digest(&replacement)?],
+                )?;
+                Ok(())
+            })
+        })
+        .unwrap();
+    assert!(journal.commit_poll(prepared).is_err());
+    assert!(
+        journal
+            .acknowledge("stream-1", &binding(), &instance_id(), &ack(1))
+            .is_err(),
+        "a valid replacement with the same length is still outside the paid batch"
+    );
+    let replacement = journal
+        .prepare_poll("stream-1", &binding(), &instance_id(), 1)
+        .unwrap();
+    assert_eq!(
+        replacement.batch().events[0].data.payload["text"],
+        "modified message"
+    );
+    journal.commit_poll(replacement).unwrap();
+    journal
+        .acknowledge("stream-1", &binding(), &instance_id(), &ack(1))
+        .unwrap();
+}
+
+#[test]
 fn exact_disk_receipts_continue_beyond_legacy_horizon_and_preserve_full_u64() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("events.json");

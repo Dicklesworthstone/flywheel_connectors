@@ -437,7 +437,7 @@ impl SqliteJournal {
         })
     }
 
-    pub(super) fn poll(
+    pub(super) fn prepare_poll(
         &mut self,
         stream_id: &str,
         binding: &NativeEventBinding,
@@ -448,7 +448,6 @@ impl SqliteJournal {
             let stream = required_stream(transaction, stream_id)?;
             authorize(&stream, binding, Some(expected_instance))?;
             let mut events = Vec::new();
-            let mut ordinals = Vec::new();
             let mut total_bytes = 0usize;
             {
                 let mut statement = transaction.prepare(
@@ -460,14 +459,37 @@ impl SqliteJournal {
                     if total_bytes + bytes as usize > 4 * NATIVE_EVENT_MAX_BYTES { break; }
                     let event = pending_from_row(row, &stream)?;
                     total_bytes += bytes as usize;
-                    ordinals.push(row.get::<_, i64>(0)?);
                     events.push(event);
                 }
             }
+            Ok(NativeEventBatch { stream, events })
+        })
+    }
+
+    pub(super) fn commit_poll(&mut self, batch: &NativeEventBatch) -> SqlResult<()> {
+        self.transaction(|transaction| {
+            let stream = required_stream(transaction, &batch.stream.stream_id)?;
+            check_prepared_stream(&batch.stream, &stream)?;
+            let mut ordinals = Vec::with_capacity(batch.events.len());
+            {
+                let mut statement = transaction.prepare(
+                    "SELECT ordinal, cursor, delivery_seq, digest, event_json, payload_bytes FROM events WHERE stream_id = ?1 AND cursor = ?2 AND event_json IS NOT NULL")?;
+                for expected in &batch.events {
+                    let mut rows = statement.query(params![stream.stream_id, expected.cursor])?;
+                    let row = rows.next()?.ok_or_else(|| {
+                        denied("prepared event is no longer pending")
+                    })?;
+                    let current = pending_from_row(row, &stream)?;
+                    check_prepared_event(expected, &current)?;
+                    ordinals.push(row.get::<_, i64>(0)?);
+                }
+            }
+            // Validate the whole selection first. A concurrent ACK/removal can
+            // never expose part of a prepared batch or mark a replacement.
             for ordinal in ordinals {
                 transaction.execute("UPDATE events SET delivered = 1 WHERE ordinal = ?1", [ordinal])?;
             }
-            Ok(NativeEventBatch { stream, events })
+            Ok(())
         })
     }
 

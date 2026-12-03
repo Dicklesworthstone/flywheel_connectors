@@ -11,6 +11,7 @@ const ORIGIN: &str = "event-origin";
 const DROP_OPEN_REPLY: u64 = 1;
 const DROP_ACK_REPLY: u64 = 2;
 const WRONG_SIGNED_EXECUTOR: u64 = 4;
+const DROP_POLL_REPLY: u64 = 8;
 
 struct MeshFixture {
     origin: Arc<AppState>,
@@ -78,6 +79,7 @@ async fn mesh_fixture(fixture: &Fixture) -> MeshFixture {
                         let fault = match &envelope.0.body {
                             MeshForwardBody::StreamOpen { .. } => DROP_OPEN_REPLY,
                             MeshForwardBody::StreamAck { .. } => DROP_ACK_REPLY,
+                            MeshForwardBody::StreamPoll { .. } => DROP_POLL_REPLY,
                             _ => 0,
                         };
                         let request = envelope.0.clone();
@@ -285,6 +287,74 @@ async fn selected_stream_executor_alone_spends_the_shared_control_budget() {
     let (status, body) = send(app, "/rpc/streams/close", pinned(&token)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(fixture.journal.describe(STREAM).unwrap().closed);
+    mesh.stop().await;
+}
+
+#[fcp_async_core::runtime::test(flavor = "multi_thread")]
+async fn selected_executor_pays_full_poll_reply_and_lost_delivery_is_not_refunded() {
+    let fixture = fixture().await;
+    let expected = expected_poll_response(&fixture, Some(EXECUTOR));
+    let bytes = poll_delivery_bytes(&expected);
+    let mesh = mesh_fixture(&fixture).await;
+    let app = relay_app(&mesh);
+    let mut short = issuance("agent:alice");
+    short.max_bytes = Some(bytes - 1);
+    let (short_token, _) = issue(&fixture, short).await;
+    let (status, body) = send(app.clone(), "/rpc/streams/poll", pinned(&short_token)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("byte budget"), "{body}");
+    assert!(!body.contains("private-native-event-sentinel"));
+    assert!(
+        fixture
+            .journal
+            .acknowledge(STREAM, &owner_binding(), &instance(), &acknowledgement())
+            .is_err(),
+        "a relayed quota refusal cannot make events acknowledgeable"
+    );
+
+    let mut exact = issuance("agent:alice");
+    exact.max_bytes = Some(bytes);
+    let (token, _) = issue(&fixture, exact).await;
+    let authority: StreamAuthority = serde_json::from_value(auth(&token)).unwrap();
+    let admitted = fixture
+        .host
+        .native_events
+        .authorize(
+            &fixture.host,
+            &authority,
+            true,
+            None,
+            json!({"method":"poll","stream_id":STREAM,"limit":1}),
+        )
+        .await
+        .unwrap();
+    mesh.faults.store(DROP_POLL_REPLY, Ordering::SeqCst);
+    let (status, body) = send(app.clone(), "/rpc/streams/poll", pinned(&token)).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(mesh.injected_faults.load(Ordering::SeqCst), DROP_POLL_REPLY);
+    assert!(!body.contains("private-native-event-sentinel"));
+    let (status, body) = send(app.clone(), "/rpc/streams/poll", pinned(&token)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("byte budget"), "{body}");
+    let key = fixture.key.verifying_key();
+    assert!(
+        mesh.executor
+            .lifecycle
+            .check_capability_usage(&admitted.metered_request, &key, "agent:alice")
+            .await
+            .is_err(),
+        "the lost response spent the exact executor-local byte allowance"
+    );
+    mesh.origin
+        .lifecycle
+        .check_capability_usage(&admitted.metered_request, &key, "agent:alice")
+        .await
+        .expect("the relay must not charge another independent account");
+    let retained = fixture.journal.describe(STREAM).unwrap();
+    assert_eq!(retained.pending_events, 1);
+    assert_eq!(retained.acknowledged_events, 0);
+    let (status, body) = send(app, "/rpc/streams/close", pinned(&token)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     mesh.stop().await;
 }
 

@@ -501,10 +501,11 @@ impl EventService {
         admission.authority.refresh()?.require_current()
     }
 
-    /// One executor-local call and canonical control-input byte debit precedes
-    /// custody or upstream work. This shares the token's invocation account;
-    /// relay origins never reach this method. Failed or uncertain work cannot
-    /// refund authority. Event payload and provider bytes are not metered here.
+    /// Open and ACK reserve one executor-local call plus canonical control-input
+    /// bytes before custody or upstream work. Poll additionally reserves its
+    /// complete frozen response through `reserve_capability_delivery`. Both use
+    /// the invocation account; relay origins never debit it. Failed or uncertain
+    /// work cannot refund authority. Provider traffic is not measured here.
     async fn reserve_usage(&self, host: &AppState, admission: &Admission) -> HostResult<()> {
         self.require_current_admission(host, admission)?;
         let key = host
@@ -871,17 +872,50 @@ impl EventService {
                 json!({"method": "poll", "stream_id": request.stream_id, "limit": request.limit}),
             )
             .await?;
-        self.authorize_retained(host, &request.auth, &admitted, &request.stream_id)?;
-        self.reserve_usage(host, &admitted).await?;
         let instance =
             self.authorize_retained(host, &request.auth, &admitted, &request.stream_id)?;
-        let batch = self.journal()?.poll(
+        let journal = self.journal()?;
+        // Selection is read-only. A refused debit must not make these events
+        // acknowledgeable or release any provider credit.
+        let prepared = journal.prepare_poll(
             &request.stream_id,
             &admitted.binding,
             &instance,
             request.limit,
         )?;
-        serde_json::to_value(batch).map_err(|_| unavailable("event batch could not be encoded"))
+        let mut response = serde_json::to_value(prepared.batch())
+            .map_err(|_| unavailable("event batch could not be encoded"))?;
+        // This is the final consumer response, including executor identity for
+        // both direct and relayed delivery. No later layer may decorate it.
+        response["executor_node"] = host
+            .mesh
+            .as_ref()
+            .map_or(Value::Null, |router| json!(router.local_node()));
+        self.require_current_admission(host, &admitted)?;
+        let key = host
+            .capability_verifying_key
+            .as_ref()
+            .ok_or_else(|| denied("host event verification key is unavailable"))?;
+        host.lifecycle
+            .reserve_capability_delivery(
+                &admitted.metered_request,
+                key,
+                &admitted.binding.principal,
+                &response,
+            )
+            .await?;
+        // The quota store may wait. Recheck current authority and custody after
+        // that wait, then commit only this exact paid snapshot. A concurrent
+        // ACK, close or rebind cannot substitute a different response page.
+        if self.authorize_retained(host, &request.auth, &admitted, &request.stream_id)? != instance
+        {
+            return Err(denied(
+                "event instance changed during delivery admission; retry",
+            ));
+        }
+        journal.commit_poll(prepared)?;
+        self.require_current_admission(host, &admitted)?;
+        Ok(response)
     }
 
     async fn acknowledge(

@@ -482,6 +482,176 @@ fn metered_control_bytes(control: Value) -> u64 {
     .unwrap()
 }
 
+fn expected_poll_response(fixture: &Fixture, executor_node: Option<&str>) -> Value {
+    let prepared = fixture
+        .journal
+        .prepare_poll(STREAM, &owner_binding(), &instance(), 1)
+        .unwrap();
+    let mut response = serde_json::to_value(prepared.batch()).unwrap();
+    response["executor_node"] = executor_node.map_or(Value::Null, |node| json!(node));
+    response
+}
+
+fn poll_delivery_bytes(response: &Value) -> u64 {
+    metered_control_bytes(json!({"method":"poll","stream_id":STREAM,"limit":1}))
+        + u64::try_from(serde_json::to_vec(response).unwrap().len()).unwrap()
+}
+
+#[fcp_async_core::runtime::test(flavor = "multi_thread")]
+async fn stream_poll_full_response_budget_is_exact_and_refusal_cannot_enable_ack() {
+    for missing_byte in [true, false] {
+        let fixture = fixture().await;
+        let expected = expected_poll_response(&fixture, None);
+        let bytes = poll_delivery_bytes(&expected);
+        let mut grant = issuance("agent:alice");
+        grant.max_calls = Some(1);
+        grant.max_bytes = Some(bytes - if missing_byte { 1 } else { 0 });
+        let (token, _) = issue(&fixture, grant).await;
+        let authority: StreamAuthority = serde_json::from_value(auth(&token)).unwrap();
+        let admitted = fixture
+            .host
+            .native_events
+            .authorize(
+                &fixture.host,
+                &authority,
+                true,
+                None,
+                json!({"method":"poll","stream_id":STREAM,"limit":1}),
+            )
+            .await
+            .unwrap();
+        let (status, body) = send(
+            app(&fixture),
+            "/rpc/streams/poll",
+            json!({"auth":auth(&token),"stream_id":STREAM,"limit":1}),
+        )
+        .await;
+        if missing_byte {
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert!(body.contains("byte budget"), "{body}");
+            assert!(!body.contains("private-native-event-sentinel"));
+            assert!(
+                fixture
+                    .journal
+                    .acknowledge(STREAM, &owner_binding(), &instance(), &acknowledgement())
+                    .is_err(),
+                "a refused response must not mark its events delivered"
+            );
+            fixture
+                .host
+                .lifecycle
+                .check_capability_usage(
+                    &admitted.metered_request,
+                    &fixture.key.verifying_key(),
+                    "agent:alice",
+                )
+                .await
+                .expect("a rejected combined debit cannot spend its call or input bytes");
+        } else {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), expected);
+            assert_eq!(body.len(), serde_json::to_vec(&expected).unwrap().len());
+            fixture
+                .journal
+                .acknowledge(STREAM, &owner_binding(), &instance(), &acknowledgement())
+                .expect("only the paid frozen response makes its events acknowledgeable");
+        }
+        assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[fcp_async_core::runtime::test(flavor = "multi_thread")]
+async fn repeated_stream_polls_pay_full_delivery_bytes_from_the_invocation_account() {
+    let fixture = fixture().await;
+    let expected = expected_poll_response(&fixture, None);
+    let bytes = poll_delivery_bytes(&expected);
+    let input_bytes = metered_control_bytes(json!({"method":"poll","stream_id":STREAM,"limit":1}));
+    let mut grant = issuance("agent:alice");
+    grant.max_bytes = Some(input_bytes + 2 * bytes);
+    let (token, _) = issue(&fixture, grant).await;
+    let authority: StreamAuthority = serde_json::from_value(auth(&token)).unwrap();
+    let admitted = fixture
+        .host
+        .native_events
+        .authorize(
+            &fixture.host,
+            &authority,
+            true,
+            None,
+            json!({"method":"poll","stream_id":STREAM,"limit":1}),
+        )
+        .await
+        .unwrap();
+    fixture
+        .host
+        .lifecycle
+        .reserve_capability_usage(
+            &admitted.metered_request,
+            &fixture.key.verifying_key(),
+            "agent:alice",
+        )
+        .await
+        .expect("an existing invocation reservation shares this signed account");
+    let app = app(&fixture);
+    let request = json!({"auth":auth(&token),"stream_id":STREAM,"limit":1});
+    for _ in 0..2 {
+        let (status, body) = send(app.clone(), "/rpc/streams/poll", request.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), expected);
+    }
+    let (status, body) = send(app.clone(), "/rpc/streams/poll", request.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("byte budget"), "{body}");
+    assert!(!body.contains("private-native-event-sentinel"));
+    let retained = fixture.journal.describe(STREAM).unwrap();
+    assert_eq!(retained.pending_events, 1);
+    assert_eq!(retained.acknowledged_events, 0);
+    let (status, body) = send(
+        app,
+        "/rpc/streams/close",
+        json!({"auth":auth(&token),"stream_id":STREAM}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(fixture.journal.describe(STREAM).unwrap().closed);
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+}
+
+#[fcp_async_core::runtime::test(flavor = "multi_thread")]
+async fn concurrent_stream_polls_cannot_share_the_last_delivery_bytes() {
+    let fixture = fixture().await;
+    let expected = expected_poll_response(&fixture, None);
+    let mut grant = issuance("agent:alice");
+    grant.max_bytes = Some(poll_delivery_bytes(&expected));
+    let (token, _) = issue(&fixture, grant).await;
+    let app = app(&fixture);
+    let responses = futures_util::future::join_all((0..8).map(|_| {
+        send(
+            app.clone(),
+            "/rpc/streams/poll",
+            json!({"auth":auth(&token),"stream_id":STREAM,"limit":1}),
+        )
+    }))
+    .await;
+    assert_eq!(
+        responses
+            .iter()
+            .filter(|(status, _)| *status == StatusCode::OK)
+            .count(),
+        1
+    );
+    for (status, body) in responses {
+        if status == StatusCode::OK {
+            assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), expected);
+        } else {
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert!(!body.contains("private-native-event-sentinel"));
+        }
+    }
+    assert_eq!(fixture.journal.describe(STREAM).unwrap().pending_events, 1);
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+}
+
 #[fcp_async_core::runtime::test(flavor = "multi_thread")]
 async fn retained_stream_owner_window_and_instance_refusals_do_not_spend_authority() {
     let mut fixture = fixture().await;
@@ -551,7 +721,7 @@ async fn retained_stream_owner_window_and_instance_refusals_do_not_spend_authori
 #[fcp_async_core::runtime::test(flavor = "multi_thread")]
 async fn stream_control_byte_budget_is_cumulative_and_ack_denial_preserves_custody() {
     let fixture = fixture().await;
-    let poll_bytes = metered_control_bytes(json!({"method":"poll","stream_id":STREAM,"limit":1}));
+    let poll_bytes = poll_delivery_bytes(&expected_poll_response(&fixture, None));
     let ack_bytes =
         metered_control_bytes(json!({"method":"ack","stream_id":STREAM,"ack":acknowledgement()}));
     let mut grant = issuance("agent:alice");
@@ -615,9 +785,27 @@ async fn stream_byte_constraints_include_poll_controls_and_ack_cursor_payloads()
     .await;
     assert_eq!(
         status,
-        StatusCode::OK,
-        "rejected payloads must not debit: {body}"
+        StatusCode::FORBIDDEN,
+        "a control-only allowance cannot deliver the response: {body}"
     );
+    assert!(body.contains("byte budget"), "{body}");
+    assert!(
+        fixture
+            .journal
+            .acknowledge(STREAM, &owner_binding(), &instance(), &acknowledgement())
+            .is_err()
+    );
+
+    let mut grant = issuance("agent:alice");
+    grant.max_bytes = Some(poll_delivery_bytes(&expected_poll_response(&fixture, None)));
+    let (token, _) = issue(&fixture, grant).await;
+    let (status, body) = send(
+        app.clone(),
+        "/rpc/streams/poll",
+        json!({"auth":auth(&token),"stream_id":STREAM,"limit":1}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 
     let mut grant = issuance("agent:alice");
     grant.max_bytes = Some(metered_control_bytes(

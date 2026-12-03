@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use fcp_core::{ConnectorId, EventAck, EventEnvelope, InstanceId, ZoneId};
 use serde::{Deserialize, Serialize};
@@ -96,6 +96,26 @@ pub struct NativeEventBatch {
     pub events: Vec<EventEnvelope>,
 }
 
+/// A frozen, bounded batch awaiting host authorization for delivery.
+///
+/// Preparation grants no acknowledgement credit. The host can inspect and
+/// meter the exact response before consuming this value with
+/// [`NativeEventJournal::commit_poll`]. It cannot replace its payload or move
+/// the preparation to another journal, including a reopened journal.
+pub struct NativeEventPreparedPoll {
+    owner: Arc<()>,
+    batch: NativeEventBatch,
+}
+
+impl NativeEventPreparedPoll {
+    /// The exact batch that a successful commit returns, without any newly
+    /// arrived events or refreshed metadata changing its authorized byte cost.
+    #[must_use]
+    pub const fn batch(&self) -> &NativeEventBatch {
+        &self.batch
+    }
+}
+
 /// Result of admitting an event from an attached native connector process.
 #[derive(Debug, Clone)]
 pub enum NativeEventAdmission {
@@ -173,6 +193,7 @@ pub struct NativeEventJournal {
     state: Mutex<JournalState>,
     path: Option<PathBuf>,
     _writer_lock: Option<File>,
+    preparation_owner: Arc<()>,
 }
 
 impl NativeEventJournal {
@@ -187,6 +208,7 @@ impl NativeEventJournal {
             }),
             path: None,
             _writer_lock: None,
+            preparation_owner: Arc::new(()),
         }
     }
 
@@ -233,6 +255,7 @@ impl NativeEventJournal {
             }),
             path: Some(path),
             _writer_lock: Some(writer_lock),
+            preparation_owner: Arc::new(()),
         })
     }
 
@@ -412,13 +435,108 @@ impl NativeEventJournal {
         })
     }
 
-    /// Return a bounded batch without releasing connector credit.
+    /// Prepare a bounded batch without granting acknowledgement credit.
     ///
-    /// Delivery is recorded before the batch is returned. If the HTTP response
-    /// is lost, polling again returns the same original sequence/cursor pairs.
+    /// This reads one exact snapshot and leaves delivery flags untouched. The
+    /// host must authorize and meter that snapshot before committing it. An
+    /// abandoned preparation cannot make an undelivered event acknowledgeable.
     ///
     /// # Errors
     /// Rejects a changed consumer/scope, invalid limits, or persistence failure.
+    pub fn prepare_poll(
+        &self,
+        stream_id: &str,
+        binding: &NativeEventBinding,
+        expected_instance: &InstanceId,
+        limit: usize,
+    ) -> HostResult<NativeEventPreparedPoll> {
+        if limit == 0 || limit > NATIVE_EVENT_MAX_WINDOW as usize {
+            return Err(invalid("event poll limit must be between 1 and 64"));
+        }
+        let batch = if self.path.is_some() {
+            self.with_sqlite(|sqlite| {
+                sqlite.prepare_poll(stream_id, binding, expected_instance, limit)
+            })?
+        } else {
+            let state = self.lock()?;
+            let record = stream_record(&state.snapshot, stream_id)?;
+            check_binding(record, binding)?;
+            check_instance(record, expected_instance)?;
+            let mut events = Vec::new();
+            let mut bytes = 0usize;
+            for pending in record.pending.iter().take(limit) {
+                // Bound one consumer response independently of the global
+                // journal. At least one valid maximum-size event always fits.
+                if bytes.saturating_add(pending.bytes) > 4 * NATIVE_EVENT_MAX_BYTES {
+                    break;
+                }
+                bytes += pending.bytes;
+                events.push(pending.event.clone());
+            }
+            NativeEventBatch {
+                stream: stream_view(stream_id, record, self.path.is_some()),
+                events,
+            }
+        };
+        Ok(NativeEventPreparedPoll {
+            owner: Arc::clone(&self.preparation_owner),
+            batch,
+        })
+    }
+
+    /// Durably mark only the exact prepared events as delivered.
+    ///
+    /// The original stream view and payloads are returned unchanged. Appending
+    /// another event cannot substitute it into a response already authorized by
+    /// the host. Every selected event and its retained scope are checked before
+    /// any delivery flag changes. A lost response still causes redelivery.
+    ///
+    /// # Errors
+    /// Rejects a foreign preparation, changed stream/instance/closed state,
+    /// removed or changed selected payloads, or unavailable persistence. The
+    /// host must retain any quota debit made before a failed commit.
+    pub fn commit_poll(&self, prepared: NativeEventPreparedPoll) -> HostResult<NativeEventBatch> {
+        if !Arc::ptr_eq(&prepared.owner, &self.preparation_owner) {
+            return Err(denied("event poll preparation belongs to another journal"));
+        }
+        let batch = prepared.batch;
+        if self.path.is_some() {
+            self.with_sqlite(|sqlite| sqlite.commit_poll(&batch))?;
+            return Ok(batch);
+        }
+        self.mutate(|snapshot| {
+            let record = stream_record_mut(snapshot, &batch.stream.stream_id)?;
+            check_prepared_stream(
+                &batch.stream,
+                &stream_view(&batch.stream.stream_id, record, false),
+            )?;
+            let mut positions = Vec::with_capacity(batch.events.len());
+            for expected in &batch.events {
+                let position = record
+                    .pending
+                    .iter()
+                    .position(|pending| pending.event.cursor == expected.cursor)
+                    .ok_or_else(|| denied("prepared event is no longer pending"))?;
+                check_prepared_event(expected, &record.pending[position].event)?;
+                positions.push(position);
+            }
+            for position in positions {
+                record.pending[position].delivered = true;
+            }
+            Ok(())
+        })?;
+        Ok(batch)
+    }
+
+    /// Return a bounded batch without releasing connector credit.
+    ///
+    /// Delivery is recorded before the batch is returned. Hosts that need a
+    /// quota or policy decision between reading and delivering must instead use
+    /// [`Self::prepare_poll`] followed by [`Self::commit_poll`].
+    ///
+    /// # Errors
+    /// Rejects invalid scope/limits, an intervening custody change, or a
+    /// persistence failure.
     pub fn poll(
         &self,
         stream_id: &str,
@@ -426,34 +544,7 @@ impl NativeEventJournal {
         expected_instance: &InstanceId,
         limit: usize,
     ) -> HostResult<NativeEventBatch> {
-        if limit == 0 || limit > NATIVE_EVENT_MAX_WINDOW as usize {
-            return Err(invalid("event poll limit must be between 1 and 64"));
-        }
-        if self.path.is_some() {
-            return self
-                .with_sqlite(|sqlite| sqlite.poll(stream_id, binding, expected_instance, limit));
-        }
-        self.mutate(|snapshot| {
-            let record = stream_record_mut(snapshot, stream_id)?;
-            check_binding(record, binding)?;
-            check_instance(record, expected_instance)?;
-            let mut events = Vec::new();
-            let mut bytes = 0usize;
-            for pending in record.pending.iter_mut().take(limit) {
-                // Bound one consumer response independently of the global
-                // journal. At least one valid maximum-size event always fits.
-                if bytes.saturating_add(pending.bytes) > 4 * NATIVE_EVENT_MAX_BYTES {
-                    break;
-                }
-                bytes += pending.bytes;
-                pending.delivered = true;
-                events.push(pending.event.clone());
-            }
-            Ok(NativeEventBatch {
-                stream: stream_view(stream_id, record, self.path.is_some()),
-                events,
-            })
-        })
+        self.commit_poll(self.prepare_poll(stream_id, binding, expected_instance, limit)?)
     }
 
     /// Commit consumer acknowledgement and return observed current native identities.
@@ -654,6 +745,38 @@ fn check_binding(record: &StreamRecord, binding: &NativeEventBinding) -> HostRes
         return Err(denied(
             "event stream belongs to a different consumer or scope",
         ));
+    }
+    Ok(())
+}
+
+fn check_prepared_stream(
+    expected: &NativeEventStream,
+    current: &NativeEventStream,
+) -> HostResult<()> {
+    // Counts may change while quota admission is awaited. They stay frozen in
+    // the returned view; selected payloads are separately checked in full.
+    if expected.stream_id != current.stream_id
+        || expected.binding != current.binding
+        || expected.instance_id != current.instance_id
+        || expected.window_size != current.window_size
+        || expected.closed != current.closed
+        || expected.durable != current.durable
+    {
+        return Err(denied("event stream changed after poll preparation"));
+    }
+    Ok(())
+}
+
+fn check_prepared_event(expected: &EventEnvelope, current: &EventEnvelope) -> HostResult<()> {
+    // Cursor digests intentionally omit transport sequence, timestamp and
+    // instance metadata for provider replay. Delivery authorization binds the
+    // complete original envelope, including those fields.
+    let expected =
+        serde_json::to_vec(expected).map_err(|_| invalid("prepared event cannot be serialized"))?;
+    let current =
+        serde_json::to_vec(current).map_err(|_| invalid("retained event cannot be serialized"))?;
+    if expected != current {
+        return Err(denied("prepared event content changed before delivery"));
     }
     Ok(())
 }
@@ -1238,6 +1361,226 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let journal = NativeEventJournal::open(directory.path().join("capacity.json")).unwrap();
         assert_registration_preview_checks_capacity(&journal);
+    }
+
+    fn assert_prepared_poll_freezes_delivery(journal: &NativeEventJournal) {
+        register(journal, 3);
+        ingest(journal, event(1)).unwrap();
+        let prepared = journal
+            .prepare_poll("stream-1", &binding(), &instance_id(), 2)
+            .unwrap();
+        let authorized = serde_json::to_vec(prepared.batch()).unwrap();
+        assert_eq!(prepared.batch().events.len(), 1);
+        assert_eq!(prepared.batch().stream.pending_events, 1);
+        assert!(
+            journal
+                .acknowledge("stream-1", &binding(), &instance_id(), &ack(1))
+                .is_err(),
+            "preparing a withheld response must not grant acknowledgement credit"
+        );
+
+        // New arrivals cannot change a response whose bytes were authorized.
+        ingest(journal, event(2)).unwrap();
+        let delivered = journal.commit_poll(prepared).unwrap();
+        assert_eq!(serde_json::to_vec(&delivered).unwrap(), authorized);
+        assert_eq!(journal.describe("stream-1").unwrap().pending_events, 2);
+        assert!(
+            journal
+                .acknowledge("stream-1", &binding(), &instance_id(), &ack(2))
+                .is_err(),
+            "an appended event was not part of the committed selection"
+        );
+        journal
+            .acknowledge("stream-1", &binding(), &instance_id(), &ack(1))
+            .unwrap();
+
+        let abandoned = journal
+            .prepare_poll("stream-1", &binding(), &instance_id(), 1)
+            .unwrap();
+        assert_eq!(abandoned.batch().events[0].cursor, "update:2");
+        drop(abandoned);
+        assert!(
+            journal
+                .acknowledge("stream-1", &binding(), &instance_id(), &ack(2))
+                .is_err(),
+            "dropping an uncommitted preparation must preserve custody"
+        );
+    }
+
+    #[test]
+    fn memory_prepared_poll_freezes_output_without_granting_delivery_credit() {
+        assert_prepared_poll_freezes_delivery(&NativeEventJournal::memory());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn durable_prepared_poll_freezes_output_without_granting_delivery_credit() {
+        let directory = tempfile::tempdir().unwrap();
+        let journal = NativeEventJournal::open(directory.path().join("prepare.json")).unwrap();
+        assert_prepared_poll_freezes_delivery(&journal);
+    }
+
+    fn assert_prepared_poll_rejects_changed_custody(journal: &NativeEventJournal) {
+        register(journal, 2);
+        ingest(journal, event(1)).unwrap();
+        ingest(journal, event(2)).unwrap();
+        let both = journal
+            .prepare_poll("stream-1", &binding(), &instance_id(), 2)
+            .unwrap();
+        journal
+            .poll("stream-1", &binding(), &instance_id(), 1)
+            .unwrap();
+        journal
+            .acknowledge("stream-1", &binding(), &instance_id(), &ack(1))
+            .unwrap();
+        assert!(journal.commit_poll(both).is_err());
+        assert!(
+            journal
+                .acknowledge("stream-1", &binding(), &instance_id(), &ack(2))
+                .is_err(),
+            "a stale selected cursor must reject the whole batch atomically"
+        );
+
+        let old_instance = journal
+            .prepare_poll("stream-1", &binding(), &instance_id(), 1)
+            .unwrap();
+        let replacement = InstanceId::new();
+        journal
+            .register("stream-1", binding(), 2, replacement.clone())
+            .unwrap();
+        assert!(journal.commit_poll(old_instance).is_err());
+        assert!(
+            journal
+                .acknowledge("stream-1", &binding(), &replacement, &ack(2))
+                .is_err()
+        );
+
+        let before_close = journal
+            .prepare_poll("stream-1", &binding(), &replacement, 1)
+            .unwrap();
+        journal.close("stream-1", &binding(), &replacement).unwrap();
+        assert!(journal.commit_poll(before_close).is_err());
+        assert!(
+            journal
+                .acknowledge("stream-1", &binding(), &replacement, &ack(2))
+                .is_err()
+        );
+        // Closing preserves the existing ability to explicitly drain pending
+        // custody under fresh authorization for the closed snapshot.
+        let closed = journal
+            .prepare_poll("stream-1", &binding(), &replacement, 1)
+            .unwrap();
+        assert!(closed.batch().stream.closed);
+        journal.commit_poll(closed).unwrap();
+        journal
+            .acknowledge("stream-1", &binding(), &replacement, &ack(2))
+            .unwrap();
+    }
+
+    #[test]
+    fn memory_prepared_poll_rejects_ack_instance_and_close_races() {
+        assert_prepared_poll_rejects_changed_custody(&NativeEventJournal::memory());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn durable_prepared_poll_rejects_ack_instance_and_close_races() {
+        let directory = tempfile::tempdir().unwrap();
+        let journal = NativeEventJournal::open(directory.path().join("stale.json")).unwrap();
+        assert_prepared_poll_rejects_changed_custody(&journal);
+    }
+
+    #[test]
+    fn prepared_poll_belongs_to_one_journal_instance() {
+        let source = NativeEventJournal::memory();
+        let other = NativeEventJournal::memory();
+        let payload = event(1);
+        for journal in [&source, &other] {
+            register(journal, 1);
+            ingest(journal, payload.clone()).unwrap();
+        }
+        let prepared = source
+            .prepare_poll("stream-1", &binding(), &instance_id(), 1)
+            .unwrap();
+        assert!(other.commit_poll(prepared).is_err());
+        for journal in [&source, &other] {
+            assert!(
+                journal
+                    .acknowledge("stream-1", &binding(), &instance_id(), &ack(1))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn prepared_poll_binds_complete_content_and_respects_storage_fences() {
+        for change_payload in [false, true] {
+            let journal = NativeEventJournal::memory();
+            register(&journal, 1);
+            ingest(&journal, event(1)).unwrap();
+            let prepared = journal
+                .prepare_poll("stream-1", &binding(), &instance_id(), 1)
+                .unwrap();
+            journal
+                .mutate(|snapshot| {
+                    let pending = &mut stream_record_mut(snapshot, "stream-1")?.pending[0];
+                    if change_payload {
+                        pending.event.data.payload["text"] = json!("modified message");
+                    } else {
+                        // Provider replay identity omits this field; paid
+                        // delivery must still bind its complete envelope.
+                        pending.event.timestamp += chrono::Duration::seconds(1);
+                    }
+                    pending.bytes = validate_event(&pending.event)?;
+                    pending.digest = event_digest(&pending.event)?;
+                    Ok(())
+                })
+                .unwrap();
+            assert!(journal.commit_poll(prepared).is_err());
+            assert!(
+                journal
+                    .acknowledge("stream-1", &binding(), &instance_id(), &ack(1))
+                    .is_err()
+            );
+            let prepared = journal
+                .prepare_poll("stream-1", &binding(), &instance_id(), 1)
+                .unwrap();
+            journal.state.lock().unwrap().persistence_failed = true;
+            assert!(journal.commit_poll(prepared).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepared_poll_requires_repreparation_after_reopen_and_persists_committed_credit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("reopen.json");
+        let journal = NativeEventJournal::open(path.clone()).unwrap();
+        register(&journal, 1);
+        ingest(&journal, event(1)).unwrap();
+        let stale = journal
+            .prepare_poll("stream-1", &binding(), &instance_id(), 1)
+            .unwrap();
+        drop(journal);
+
+        let journal = NativeEventJournal::open(path.clone()).unwrap();
+        assert!(journal.commit_poll(stale).is_err());
+        assert!(
+            journal
+                .acknowledge("stream-1", &binding(), &instance_id(), &ack(1))
+                .is_err()
+        );
+        let fresh = journal
+            .prepare_poll("stream-1", &binding(), &instance_id(), 1)
+            .unwrap();
+        journal.commit_poll(fresh).unwrap();
+        drop(journal);
+
+        let journal = NativeEventJournal::open(path).unwrap();
+        journal
+            .acknowledge("stream-1", &binding(), &instance_id(), &ack(1))
+            .unwrap();
+        assert_eq!(journal.describe("stream-1").unwrap().pending_events, 0);
     }
 
     #[test]

@@ -8,9 +8,11 @@
 //! also debits its complete compact-JSON envelope against the same signed byte
 //! ceiling. Response settlement is once per exact attempt, including optional
 //! sampling enrichment and executor-local routing metadata, and does not refund
-//! an admission. Provider traffic, event payloads, remote origin routing metadata
-//! and repeated operator recovery reads are not metered here. Accounts are not
-//! mesh-wide quotas.
+//! an admission. Event polls reserve a call, their canonical control input and
+//! their complete frozen compact-JSON response together before delivery custody
+//! is committed. Every repeated poll spends again, including redeliveries.
+//! Provider traffic, remote origin routing metadata and repeated operator
+//! recovery reads are not metered here. Accounts are not mesh-wide quotas.
 //! Persistence follows the containing store: explicit in-memory stores retain
 //! counters only for that store's lifetime. A persisted observed-time high-water
 //! allows expired accounts to be reclaimed without allowing a backward clock
@@ -105,7 +107,7 @@ fn response_denied() -> HostError {
 
 /// Count and bind the actual serialized envelope without allocating a copy of
 /// its payload. Stop immediately when even the entire grant cannot cover it.
-fn response_measurement(response: &InvokeResponse, limit: u64) -> Option<(u64, String)> {
+fn response_measurement(response: &impl Serialize, limit: u64) -> Option<(u64, String)> {
     struct Meter {
         bytes: u64,
         limit: u64,
@@ -281,7 +283,6 @@ impl CapabilityUsageScope {
 }
 
 impl CapabilityUsageLedger {
-
     /// A refusal is a successful state transition so it survives restart. An
     /// expired/pruned grant is never recreated, and conflicting repeat calls
     /// cannot replace either an allowed response or a recorded denial.
@@ -377,6 +378,15 @@ impl CapabilityUsageLedger {
         scope: &CapabilityUsageScope,
         now: DateTime<Utc>,
     ) -> Result<(), LifecycleError> {
+        self.check_delivery(scope, 0, now)
+    }
+
+    fn check_delivery(
+        &self,
+        scope: &CapabilityUsageScope,
+        delivery_bytes: u64,
+        now: DateTime<Utc>,
+    ) -> Result<(), LifecycleError> {
         let effective_now = now.timestamp().max(self.observed_at_unix_secs);
         scope.check_time(effective_now)?;
         let account = scope
@@ -408,16 +418,22 @@ impl CapabilityUsageLedger {
             .map_or(0, |account| account.input_bytes)
             .checked_add(scope.input_bytes)
             .ok_or_else(|| policy_denied("signed capability input byte budget exhausted"))?;
+        let response_bytes = account
+            .map_or(0, |account| account.response_bytes)
+            .checked_add(delivery_bytes)
+            .ok_or_else(|| policy_denied("signed capability byte budget exhausted"))?;
         let total_bytes = input_bytes
-            .checked_add(account.map_or(0, |account| account.response_bytes))
+            .checked_add(response_bytes)
             .ok_or_else(|| policy_denied("signed capability byte budget exhausted"))?;
         if scope
             .max_input_bytes
             .is_some_and(|limit| total_bytes > limit)
         {
-            return Err(policy_denied(
-                "signed capability input byte budget exhausted",
-            ));
+            return Err(policy_denied(if delivery_bytes == 0 {
+                "signed capability input byte budget exhausted"
+            } else {
+                "signed capability event delivery byte budget exhausted"
+            }));
         }
         if account.is_none()
             && (scope.max_calls.is_some() || scope.max_input_bytes.is_some())
@@ -440,7 +456,18 @@ impl CapabilityUsageLedger {
         scope: &CapabilityUsageScope,
         now: DateTime<Utc>,
     ) -> Result<(), LifecycleError> {
-        self.check(scope, now)?;
+        self.reserve_delivery(scope, 0, now)
+    }
+
+    /// Reserve control and delivery in one transaction. A failed byte check
+    /// must not spend a call or the input allowance before the batch is paid.
+    fn reserve_delivery(
+        &mut self,
+        scope: &CapabilityUsageScope,
+        delivery_bytes: u64,
+        now: DateTime<Utc>,
+    ) -> Result<(), LifecycleError> {
+        self.check_delivery(scope, delivery_bytes, now)?;
         // This high-water, pruning, quota debit and invocation ticket commit
         // together. After reclaiming an account, every subsequent admission
         // rejects its expired signed authority even if wall time moves back.
@@ -467,16 +494,16 @@ impl CapabilityUsageLedger {
                 max_input_bytes: scope.max_input_bytes,
                 expires_at_unix_secs: scope.expires_at,
             });
-        // check() proved both additions fit and the resulting totals are
+        // check_delivery() proved all additions fit and the resulting totals are
         // within the signed limits. History pruning never touches accounts.
         account.calls += 1;
         account.input_bytes += scope.input_bytes;
+        account.response_bytes += delivery_bytes;
         Ok(())
     }
 }
 
 impl HostAdminStateStore {
-
     /// Debit the complete final response before returning or retaining it.
     ///
     /// The exact attempt carries its signed grant binding from admission; no
@@ -647,6 +674,59 @@ impl HostAdminStateStore {
             })
     }
 
+    /// Reserve one stream poll and the exact server-prepared response together.
+    ///
+    /// The caller must authorize the live operation and retained stream before
+    /// preparing a frozen batch without marking its events delivered. Pass the
+    /// final server-owned response, including executor metadata, rather than a
+    /// caller-supplied byte count. This independently verifies signed scope and
+    /// atomically charges one call, deterministic-CBOR control input, and compact
+    /// JSON output against the same account used by invocations and controls.
+    ///
+    /// After this await, the caller must recheck live authority and commit the
+    /// exact prepared batch before returning these bytes. A stale preparation,
+    /// persistence failure, cancellation, or lost reply never refunds a debit.
+    /// Repeated polls are separate deliveries and spend again even for the same
+    /// events; this method creates no invocation ticket or delivery-dedupe state.
+    /// A relay origin must not charge on behalf of its selected executor.
+    ///
+    /// Unlimited grants retain the read-only ledger check, and grants limited
+    /// only by calls do not need response serialization. Payloads and bearer
+    /// tokens never enter the usage snapshot.
+    ///
+    /// # Errors
+    /// Rejects invalid or expired signed scope, exhausted combined allowances,
+    /// conflicting token identities, accounting capacity, or failed persistence.
+    /// A quota refusal spends neither the call nor either byte component.
+    pub async fn reserve_capability_delivery(
+        &self,
+        request: &InvokeRequest,
+        verifying_key: &Ed25519VerifyingKey,
+        principal: &str,
+        response: &serde_json::Value,
+    ) -> HostResult<()> {
+        let scope = CapabilityUsageScope::from_request(request, verifying_key, principal)?;
+        let delivery_bytes = match scope.max_input_bytes {
+            Some(limit) => response_measurement(response, limit)
+                .map(|(bytes, _)| bytes)
+                .ok_or_else(|| denied("signed capability event delivery byte budget exhausted"))?,
+            None => 0,
+        };
+        if scope.max_calls.is_none() && scope.max_input_bytes.is_none() {
+            return self.check_capability_usage_scope(&scope).await;
+        }
+        self.apply_mutation(|snapshot| {
+            snapshot
+                .capability_usage
+                .reserve_delivery(&scope, delivery_bytes, Utc::now())
+        })
+        .await
+        .map_err(|error| match error {
+            LifecycleError::InvalidPolicy { reason } => denied(&reason),
+            other => HostError::Unavailable(other.to_string()),
+        })
+    }
+
     /// Persist a local invocation ticket and its signed usage debit atomically.
     ///
     /// The caller must first perform full live authorization. This method
@@ -809,6 +889,196 @@ mod tests {
         request
     }
 
+    fn event_delivery() -> serde_json::Value {
+        serde_json::json!({
+            "stream": {"stream_id": "usage-stream", "closed": false},
+            "events": [{
+                "cursor": "usage-secret-event-cursor",
+                "data": {"text": "usage-secret-event-payload \"quoted\" \u{1f680}"}
+            }],
+            "executor_node": "node:test"
+        })
+    }
+
+    #[test]
+    fn event_delivery_reservation_is_atomic_at_the_complete_response_boundary() {
+        let delivery = event_delivery();
+        let bytes = u64::try_from(serde_json::to_vec(&delivery).unwrap().len()).unwrap();
+        assert_eq!(response_measurement(&delivery, bytes).unwrap().0, bytes);
+        assert!(response_measurement(&delivery, bytes - 1).is_none());
+        let input_bytes = scope(&request(None, None)).input_bytes;
+        let request = request(Some(2), Some(input_bytes + bytes));
+        let scope = scope(&request);
+        let mut ledger = CapabilityUsageLedger::default();
+        let before = serde_json::to_value(&ledger).unwrap();
+        assert!(
+            ledger
+                .reserve_delivery(&scope, bytes + 1, Utc::now())
+                .is_err()
+        );
+        assert_eq!(serde_json::to_value(&ledger).unwrap(), before);
+        ledger.reserve_delivery(&scope, bytes, Utc::now()).unwrap();
+        let account = ledger.accounts.values().next().unwrap();
+        assert_eq!(account.calls, 1);
+        assert_eq!(account.input_bytes, input_bytes);
+        assert_eq!(account.response_bytes, bytes);
+        ledger.validate().unwrap();
+        let paid = serde_json::to_value(&ledger).unwrap();
+        assert!(ledger.reserve(&scope, Utc::now()).is_err());
+        assert_eq!(serde_json::to_value(&ledger).unwrap(), paid);
+    }
+
+    #[test]
+    fn event_redelivery_and_invocation_responses_share_the_same_byte_allowance() {
+        let delivery = event_delivery();
+        let delivery_bytes = response_measurement(&delivery, u64::MAX).unwrap().0;
+        let input_bytes = scope(&request(None, None)).input_bytes;
+        let reply = response(&request(None, None), "invocation output");
+        let measurement = response_measurement(&reply, u64::MAX).unwrap();
+        let request = request(
+            None,
+            Some(3 * input_bytes + 2 * delivery_bytes + measurement.0),
+        );
+        let scope = scope(&request);
+        let mut ledger = CapabilityUsageLedger::default();
+        ledger.reserve(&scope, Utc::now()).unwrap();
+        let mut response_budget = scope.response_budget().unwrap();
+        assert!(ledger.settle_response(&mut response_budget, Some(&measurement), Utc::now()));
+        for _ in 0..2 {
+            ledger
+                .reserve_delivery(&scope, delivery_bytes, Utc::now())
+                .unwrap();
+        }
+        let account = ledger.accounts.values().next().unwrap();
+        assert_eq!(account.calls, 3);
+        assert_eq!(account.input_bytes, 3 * input_bytes);
+        assert_eq!(account.response_bytes, measurement.0 + 2 * delivery_bytes);
+        ledger.validate().unwrap();
+        assert!(
+            ledger
+                .reserve_delivery(&scope, delivery_bytes, Utc::now())
+                .is_err()
+        );
+        // Once-only invocation settlement remains idempotent, while each poll
+        // above paid for its own delivery of the same event again.
+        assert!(ledger.settle_response(&mut response_budget, Some(&measurement), Utc::now()));
+        assert_eq!(ledger.accounts.values().next().unwrap().calls, 3);
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn event_delivery_usage_survives_restart_without_retaining_payloads_or_tickets() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("event-delivery-usage.json");
+        let store = HostAdminStateStore::with_state_path(path.clone()).unwrap();
+        let key = signing_key().verifying_key();
+        let delivery = event_delivery();
+        let bytes = response_measurement(&delivery, u64::MAX).unwrap().0;
+        let input_bytes = scope(&request(None, None)).input_bytes;
+        let request = request(None, Some(input_bytes + bytes));
+        store
+            .reserve_capability_delivery(&request, &key, "user:test", &delivery)
+            .await
+            .unwrap();
+        let persisted = std::fs::read_to_string(&path).unwrap();
+        assert!(!persisted.contains("usage-secret-event"));
+        assert!(!persisted.contains("usage-secret-input"));
+        assert!(!persisted.contains("usage-private-token-id"));
+        assert!(store.state.read().await.invocations.is_empty());
+        drop(store);
+        let reopened = HostAdminStateStore::with_state_path(path).unwrap();
+        assert!(
+            reopened
+                .reserve_capability_delivery(&request, &key, "user:test", &delivery)
+                .await
+                .is_err()
+        );
+        assert!(
+            reopened
+                .reserve_capability_usage(&request, &key, "user:test")
+                .await
+                .is_err()
+        );
+        assert!(
+            reopened
+                .admit_capability_invocation(admission(&request), &request, &key)
+                .await
+                .is_err()
+        );
+        let state = reopened.state.read().await;
+        let account = state.capability_usage.accounts.values().next().unwrap();
+        assert_eq!(account.calls, 1);
+        assert_eq!(
+            account.input_bytes + account.response_bytes,
+            input_bytes + bytes
+        );
+        assert!(state.invocations.is_empty());
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn concurrent_event_deliveries_cannot_split_the_last_byte_allowance() {
+        let store = HostAdminStateStore::new();
+        let key = signing_key().verifying_key();
+        let delivery = event_delivery();
+        let bytes = response_measurement(&delivery, u64::MAX).unwrap().0;
+        let input_bytes = scope(&request(None, None)).input_bytes;
+        let request = request(Some(32), Some(2 * (input_bytes + bytes)));
+        let attempts = (0..32).map(|index| {
+            let store = &store;
+            let key = &key;
+            let delivery = &delivery;
+            let mut request = request.clone();
+            request.id = RequestId::new(format!("event-delivery-concurrent-{index}"));
+            async move {
+                store
+                    .reserve_capability_delivery(&request, key, "user:test", delivery)
+                    .await
+            }
+        });
+        let results = futures_util::future::join_all(attempts).await;
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 2);
+        let state = store.state.read().await;
+        let account = state.capability_usage.accounts.values().next().unwrap();
+        assert_eq!(account.calls, 2);
+        assert_eq!(account.input_bytes, 2 * input_bytes);
+        assert_eq!(account.response_bytes, 2 * bytes);
+        assert!(state.invocations.is_empty());
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn event_delivery_rejects_untrusted_scope_and_preserves_the_unlimited_read_path() {
+        let store = HostAdminStateStore::new();
+        let key = signing_key().verifying_key();
+        let delivery = event_delivery();
+        let request = request(None, None);
+        let before = store.export_snapshot_json().await.unwrap();
+        assert!(
+            store
+                .reserve_capability_delivery(&request, &key, "user:other", &delivery)
+                .await
+                .is_err()
+        );
+        let other_key = Ed25519SigningKey::from_bytes(&[62; 32])
+            .unwrap()
+            .verifying_key();
+        assert!(
+            store
+                .reserve_capability_delivery(&request, &other_key, "user:test", &delivery)
+                .await
+                .is_err()
+        );
+        store
+            .reserve_capability_delivery(&request, &key, "user:test", &delivery)
+            .await
+            .unwrap();
+        assert_eq!(store.export_snapshot_json().await.unwrap(), before);
+        store.persistence_failed.store(true, Ordering::Release);
+        assert!(
+            store
+                .reserve_capability_delivery(&request, &key, "user:test", &delivery)
+                .await
+                .is_err()
+        );
+    }
 
     fn response(request: &InvokeRequest, text: &str) -> InvokeResponse {
         InvokeResponse::ok(request.id.clone(), serde_json::json!({ "text": text }))

@@ -246,7 +246,15 @@ pub(super) async fn dispatch(
         }
         let mut value = match request {
             Request::Open(request) => service.open(host, request, execution_fence).await,
-            Request::Poll(request) => service.poll(host, request, execution_fence).await,
+            // Poll already froze and paid for its complete response, including
+            // this executor's identity. Return those exact bytes' value without
+            // adding unmetered fields after delivery admission.
+            Request::Poll(request) => {
+                return service
+                    .poll(host, request, execution_fence)
+                    .await
+                    .map_err(map_host_error);
+            }
             Request::Ack(request) => service.acknowledge(host, request, execution_fence).await,
             Request::Close(request) => service.close(host, request).await,
         }

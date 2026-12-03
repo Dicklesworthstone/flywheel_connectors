@@ -127,9 +127,13 @@ withheld while the original connector outcome remains recorded: a delivery
 refusal does not prove that an external effect failed. Each exact attempt settles
 once; restart and repeated recovery reads cannot charge it again, and retained
 results must match the settled envelope. Historical records without this binding
-do not claim response accounting. Provider traffic, event payloads, routing
-annotations added by a remote entry host, and recovery downloads are outside this
-executor-local quota; it is not a mesh-wide or physical-bandwidth limit.
+do not claim response accounting. Native event polls also charge their complete
+compact-JSON batch, including event payloads and executor metadata, together with
+the call and control input before marking those exact events delivered. Repeated
+polls pay again, including empty batches and redeliveries. Provider traffic,
+non-poll stream-control responses, routing annotations added by a remote entry
+host, and recovery downloads are outside this executor-local quota; it is not a
+mesh-wide or physical-bandwidth limit.
 
 For continuously renewed revocation, configure an independently pinned owner-signed
 feed for each served zone with `FCP_HOST_REVOCATION_CONFIG_FILE`. The host checks
@@ -1195,6 +1199,15 @@ means a mutation may already have committed. An ACK response with
 `acknowledged: true` and `upstream_notified: false` has retained the consumer
 decision durably; retry that exact ACK or resume the same stream. Closing keeps
 pending deliveries available to their authorized owner.
+
+Each successful poll reserves its call, canonical control input, and complete
+compact-JSON response against the signed capability's remaining allowance. The
+host freezes the batch before charging and marks only those exact events
+delivered afterward. A quota refusal spends none of that poll's allowance and
+does not make new events acknowledgeable. Repeating a poll consumes allowance
+again, even when it returns the same pending events or an empty batch. A lost
+reply or a custody change after reservation can consume allowance without
+delivering data; the pending events remain available under sufficient authority.
 
 Telegram starts polling only after an authorized subscription and waits for the
 consumer ACK before advancing its durable provider cursor. Its `receive_mode`
@@ -4024,6 +4037,15 @@ are rejected before reservation. Live authority is checked again after quota
 admission and before custody changes or dispatch. An authenticated **close**
 remains available after quota exhaustion so a consumer can stop its producer.
 
+Native event polls prepare a bounded, read-only batch and atomically reserve the
+call, input, and full compact-JSON response, including stream metadata and
+`executor_node`. The host rechecks current authority and the exact retained
+events before committing delivery. A refused or stale preparation cannot grant
+new acknowledgement credit. Each poll is a separate delivery: empty batches and
+redeliveries consume their actual serialized response size again. An over-budget
+batch is withheld without partially returning events or spending that poll's
+call/input allowance; request a smaller `--limit` or use sufficient authority.
+
 Usage reservations are conservative and never refunded after cancellation,
 failed delivery, or an uncertain result. Quota and event custody use separate
 durable stores, so a reservation can be spent without a later stream effect.
@@ -4032,9 +4054,12 @@ an explicitly in-memory lifecycle store retains usage only for its lifetime.
 Unlimited controls only read the ledger and do not rewrite the admin snapshot.
 
 These counters are **executor-local**, not a mesh-wide spending limit. The byte
-debit covers admitted invocation and stream-control input; it does not account
-for response bodies, delivered event payloads, or provider traffic. Separate
-bounded custody and transport limits still apply to those surfaces.
+debit covers admitted invocation and stream-control input, final invocation
+responses, and complete native event poll responses. Invocation responses settle
+once against their exact attempt; polls pay for each delivery. Provider traffic,
+non-poll control responses, remote-origin routing annotations, and operator
+recovery downloads are outside this accounting. Separate bounded custody and
+transport limits still apply to those surfaces.
 
 ### Configured Zone Invocation Budgets
 
