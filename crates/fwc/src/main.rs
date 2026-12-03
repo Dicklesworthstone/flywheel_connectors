@@ -6416,6 +6416,13 @@ impl HostAdminClient {
     // Explicitly opt auth-administration clients into owner credentials. Ordinary
     // discovery/invoke clients never acquire this bearer as ambient authority.
     fn for_provider_auth(endpoint: &str, token_file: Option<&Path>) -> Result<Self> {
+        // Provider secrets can also travel in request bodies without an owner
+        // bearer. Validate the protected transport before opening a token file.
+        let client = Self::new_with_transport(endpoint, None, true).map_err(|_| {
+            anyhow::anyhow!(
+                "provider authentication requires HTTPS, literal loopback HTTP, or a Unix socket with a valid host read deadline"
+            )
+        })?;
         let token =
             if token_file.is_some() || std::env::var_os("FCP_HOST_ADMIN_BEARER_TOKEN").is_some() {
                 Some(mesh_inventory_credential(token_file).map_err(|_| {
@@ -6424,7 +6431,10 @@ impl HostAdminClient {
             } else {
                 None
             };
-        Self::new_with_admin_credential(endpoint, token.as_ref().map(|value| value.as_str()))
+        match token {
+            Some(token) => Self::new_with_admin_credential(endpoint, Some(token.as_str())),
+            None => Ok(client),
+        }
     }
 
     fn for_connector_config(endpoint: &str, token_file: Option<&Path>) -> Result<Self> {
@@ -6464,7 +6474,7 @@ impl HostAdminClient {
     }
 
     fn new_with_admin_credential(endpoint: &str, token: Option<&str>) -> Result<Self> {
-        Self::new_with_transport(endpoint, token, false)
+        Self::new_with_transport(endpoint, token, token.is_some())
     }
 
     fn new_with_transport(
@@ -6514,8 +6524,8 @@ impl HostAdminClient {
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .default_headers(headers);
-        // Invocation inspection carries owner authority. A host selected by the
-        // caller must never inherit a proxy from the process environment.
+        // Protected calls carry owner authority or provider secrets. A host
+        // selected by the caller must never inherit an environment proxy.
         let builder = if protected_inspection {
             builder.no_proxy()
         } else {
@@ -13449,7 +13459,11 @@ fn mesh_availability_host_dispatch(
     explain: bool,
     hints_only: bool,
 ) -> Result<DispatchOutcome> {
-    let client = HostAdminClient::new(&host.endpoint)?;
+    let client = if args.zone.is_some() {
+        HostAdminClient::for_invocation_inspection(&host.endpoint)?
+    } else {
+        HostAdminClient::new(&host.endpoint)?
+    };
     let zone_inventory = if let Some(zone) = args.zone.as_deref() {
         if let Some(outcome) = enforce_required_truth_source_with_subcommand(
             "mesh",
@@ -13786,6 +13800,7 @@ fn mesh_live_inventory_dispatch(
     ) {
         return Ok(outcome);
     }
+    let client = HostAdminClient::for_invocation_inspection(&host.endpoint)?;
     let token = match mesh_inventory_credential(admin_token_file) {
         Ok(token) => token,
         Err(kind) => {
@@ -13808,7 +13823,6 @@ fn mesh_live_inventory_dispatch(
             });
         }
     };
-    let client = HostAdminClient::new(&host.endpoint)?;
     let mut inventory = match client.mesh_inventory(&token) {
         Ok(inventory) => inventory,
         Err(error) => {
@@ -40333,6 +40347,8 @@ fn is_sensitive_flag(flag: &str) -> bool {
             | "--password"
             | "--client-id"
             | "--client-secret"
+            | "--code"
+            | "--state"
             | "--access-token"
             | "--refresh-token"
             | "--session-token"
@@ -41802,6 +41818,361 @@ max_state_replication_staleness_secs = 120
             super::normalize_host_endpoint("https://host.example").unwrap(),
             "https://host.example"
         );
+    }
+
+    #[test]
+    fn owner_and_provider_auth_transports_reject_plaintext_before_credentials() {
+        let directory = tempfile::tempdir().expect("credential fixture directory");
+        let missing_token = directory.path().join("not-opened-private-token");
+        for endpoint in [
+            "http://localhost:8787",
+            "http://admin.example.test:8787",
+            "http://100.64.0.2:8787",
+            "http://[2001:db8::1]:8787",
+            "http://127.0.0.1.example.test:8787",
+        ] {
+            assert!(
+                super::HostAdminClient::new_with_admin_credential(
+                    endpoint,
+                    Some("fixture-owner-bearer"),
+                )
+                .is_err()
+            );
+            for token_file in [None, Some(missing_token.as_path())] {
+                let error = super::HostAdminClient::for_provider_auth(endpoint, token_file)
+                    .err()
+                    .expect("provider transport must be checked before credential access");
+                let message = format!("{error:#}");
+                assert_eq!(
+                    message,
+                    "provider authentication requires HTTPS, literal loopback HTTP, or a Unix socket with a valid host read deadline"
+                );
+                assert!(!message.contains("private-token"));
+                assert!(!message.contains(endpoint));
+            }
+        }
+    }
+
+    #[test]
+    fn oauth_completion_transport_errors_redact_code_and_state_in_rendered_fallback() {
+        for equals_form in [false, true] {
+            let mut raw = [
+                "fwc",
+                "--json",
+                "--host",
+                "http://localhost:8787",
+                "auth",
+                "login-complete",
+                "fixture-provider",
+                "--profile",
+                "default",
+                "--login-id",
+                "pending-fixture",
+            ]
+            .map(str::to_owned)
+            .to_vec();
+            for (flag, value) in [
+                ("--code", "OAUTH_CODE_DO_NOT_ECHO"),
+                ("--state", "OAUTH_STATE_DO_NOT_ECHO"),
+            ] {
+                if equals_form {
+                    raw.push(format!("{flag}={value}"));
+                } else {
+                    raw.extend([flag.to_owned(), value.to_owned()]);
+                }
+            }
+            let error = super::execute(&raw)
+                .err()
+                .expect("plaintext provider endpoint must be refused before a request");
+            assert!(
+                error
+                    .to_string()
+                    .contains("provider authentication requires HTTPS")
+            );
+            let rendered = super::render_dispatch(
+                super::internal_error_dispatch(&raw, &error),
+                super::OutputFormat::Json,
+                false,
+                &super::RenderOptions::default(),
+            )
+            .expect("outer failure envelope should render");
+            for secret in ["OAUTH_CODE_DO_NOT_ECHO", "OAUTH_STATE_DO_NOT_ECHO"] {
+                assert!(!rendered.text.contains(secret));
+            }
+            let payload: Value = serde_json::from_str(&rendered.text).unwrap();
+            assert_eq!(payload["error"]["type"], "internal-error");
+            for view in ["received", "normalized"] {
+                let arguments = payload["input"][view].as_array().unwrap();
+                for flag in ["--code", "--state"] {
+                    if equals_form {
+                        assert!(arguments.contains(&json!(format!("{flag}=<redacted>"))));
+                    } else {
+                        let position = arguments
+                            .iter()
+                            .position(|value| value == flag)
+                            .unwrap();
+                        assert_eq!(arguments[position + 1], "<redacted>");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn owner_and_provider_auth_transports_accept_confidential_endpoints() {
+        let directory = tempfile::tempdir().expect("credential fixture directory");
+        let token_file = directory.path().join("admin-token");
+        fs::write(&token_file, "fixture-owner-bearer\n").unwrap();
+        for endpoint in [
+            "https://admin.example.test",
+            "http://127.0.0.1:8787",
+            "http://[::1]:8787",
+            "tcp://127.0.0.1:8787",
+        ] {
+            super::HostAdminClient::new_with_admin_credential(
+                endpoint,
+                Some("fixture-owner-bearer"),
+            )
+            .expect("explicit owner credential requires confidential transport");
+            super::HostAdminClient::for_provider_auth(endpoint, Some(&token_file))
+                .expect("provider credentials accept confidential transport");
+        }
+        super::HostAdminClient::new_with_admin_credential(
+            "http://ordinary-host.example.test",
+            None,
+        )
+        .expect("credential-free discovery keeps its existing transport policy");
+    }
+
+    #[test]
+    fn mesh_inventory_transports_reject_plaintext_before_credentials() {
+        let directory = tempfile::tempdir().expect("credential fixture directory");
+        let missing_token = directory.path().join("not-opened-private-token");
+        let args = super::MeshAvailabilityArgs {
+            connector: "github".to_owned(),
+            zone: Some("z:work".to_owned()),
+            require_source: None,
+            admin_token_file: Some(missing_token.clone()),
+        };
+        for endpoint in [
+            "http://localhost:8787",
+            "http://admin.example.test:8787",
+            "http://100.64.0.2:8787",
+        ] {
+            let host = super::ResolvedHostConfig {
+                endpoint: endpoint.to_owned(),
+                default_zone: None,
+            };
+            for result in [
+                super::mesh_live_inventory_dispatch(
+                    "status",
+                    &host,
+                    None,
+                    None,
+                    None,
+                    Some(&missing_token),
+                ),
+                super::mesh_availability_host_dispatch(&args, &host, "availability", false, false),
+            ] {
+                let error = result
+                    .err()
+                    .expect("inventory transport must be checked before credential access");
+                let message = format!("{error:#}");
+                assert!(
+                    message.contains("requires HTTPS, literal loopback HTTP, or a Unix socket")
+                );
+                assert!(!message.contains("private-token"));
+                assert!(!message.contains(endpoint));
+            }
+        }
+    }
+
+    #[test]
+    fn owner_transport_ignores_proxies_without_granting_ambient_authority() {
+        const CHILD_MARKER: &str = "FWC_TEST_OWNER_TRANSPORT_ISOLATION";
+        let Some(mode) = std::env::var_os(CHILD_MARKER) else {
+            for mode in ["protected", "ordinary"] {
+                let mut command = std::process::Command::new(
+                    std::env::current_exe().expect("test executable should be available"),
+                );
+                command
+                    .arg("--exact")
+                    .arg(
+                        "tests::owner_transport_ignores_proxies_without_granting_ambient_authority",
+                    )
+                    .arg("--nocapture")
+                    .env(CHILD_MARKER, mode)
+                    .env(super::HOST_READ_TIMEOUT_ENV, "2000");
+                for name in [
+                    "HTTP_PROXY",
+                    "http_proxy",
+                    "HTTPS_PROXY",
+                    "https_proxy",
+                    "ALL_PROXY",
+                    "all_proxy",
+                ] {
+                    if mode == "protected" {
+                        command.env(name, "http://127.0.0.1:1");
+                    } else {
+                        command.env_remove(name);
+                    }
+                }
+                command.env("NO_PROXY", "").env("no_proxy", "");
+                if mode == "protected" {
+                    command.env_remove("FCP_HOST_ADMIN_BEARER_TOKEN");
+                } else {
+                    command.env(
+                        "FCP_HOST_ADMIN_BEARER_TOKEN",
+                        "ambient-owner-must-not-attach",
+                    );
+                }
+                let mut child = command
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .expect("isolated owner transport test should start");
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while child.try_wait().expect("child status").is_none() {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!("isolated owner transport test exceeded 20 seconds");
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                let output = child.wait_with_output().expect("child test output");
+                assert!(
+                    output.status.success(),
+                    "isolated {mode} transport test failed:\n{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                );
+            }
+            return;
+        };
+
+        let ordinary = mode == "ordinary";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let expected = if ordinary { 1 } else { 5 };
+            let mut requests = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while requests.len() < expected {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "selected host was not reached");
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(error) => panic!("host accept failed: {error}"),
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                let mut content_length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = value.trim().parse::<usize>().unwrap();
+                    }
+                    request.push_str(&line);
+                }
+                let mut body = vec![0; content_length];
+                reader.read_exact(&mut body).unwrap();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
+                stream.flush().unwrap();
+                requests.push((request.to_ascii_lowercase(), body));
+            }
+            requests
+        });
+        if ordinary {
+            super::HostAdminClient::new(&endpoint)
+                .unwrap()
+                .get_json::<Value>("/rpc/connectors")
+                .expect("ordinary discovery should reach the selected host");
+        } else {
+            let directory = tempfile::tempdir().unwrap();
+            let token_file = directory.path().join("admin-token");
+            fs::write(&token_file, "fixture-owner-bearer\n").unwrap();
+            super::HostAdminClient::new_with_admin_credential(
+                &endpoint,
+                Some("fixture-owner-bearer"),
+            )
+            .unwrap()
+            .auth_profiles("explicit")
+            .expect("explicit owner transport must bypass proxies");
+            super::HostAdminClient::for_provider_auth(&endpoint, Some(&token_file))
+                .unwrap()
+                .auth_profiles("file")
+                .expect("provider owner transport must bypass proxies");
+            super::HostAdminClient::for_provider_auth(&endpoint, None)
+                .unwrap()
+                .post_auth_json::<_, Value>(
+                    "/rpc/admin/auth/profiles/no-owner",
+                    &json!({"api_key": "provider-body-secret"}),
+                )
+                .expect("provider body transport must bypass proxies without an owner bearer");
+            let host = super::ResolvedHostConfig {
+                endpoint,
+                default_zone: None,
+            };
+            let args = super::MeshAvailabilityArgs {
+                connector: "github".to_owned(),
+                zone: Some("z:work".to_owned()),
+                require_source: None,
+                admin_token_file: Some(token_file.clone()),
+            };
+            for outcome in [
+                super::mesh_live_inventory_dispatch(
+                    "status",
+                    &host,
+                    None,
+                    None,
+                    None,
+                    Some(&token_file),
+                ),
+                super::mesh_availability_host_dispatch(&args, &host, "availability", false, false),
+            ] {
+                // The minimal fixture deliberately fails the inventory schema;
+                // its captured request proves the selected transport and headers.
+                assert_eq!(outcome.unwrap().exit_code, CliExitCode::Transport);
+            }
+        }
+        let requests = server.join().expect("selected host fixture should finish");
+        for (index, (headers, _)) in requests.iter().enumerate() {
+            if ordinary || index == 2 {
+                assert!(!headers.contains("authorization:"));
+                assert!(!headers.contains("x-fcp-zone:"));
+            } else {
+                assert!(headers.contains("authorization: bearer fixture-owner-bearer\r\n"));
+                assert!(headers.contains("x-fcp-zone: z:owner\r\n"));
+            }
+            assert!(!headers.contains("ambient-owner-must-not-attach"));
+        }
+        if !ordinary {
+            assert!(
+                requests[2]
+                    .0
+                    .starts_with("post /rpc/admin/auth/profiles/no-owner ")
+            );
+            assert_eq!(
+                serde_json::from_slice::<Value>(&requests[2].1).unwrap(),
+                json!({"api_key": "provider-body-secret"})
+            );
+            assert!(requests[3].0.starts_with("get /rpc/mesh/inventory "));
+            assert!(requests[4].0.starts_with("get /rpc/mesh/inventory "));
+        }
     }
 
     #[test]
@@ -45648,6 +46019,12 @@ deny_ptrace = true
             "--admin-token-file=admin-path-secret",
             "--admin-token-file",
             "another-admin-path-secret",
+            "--code",
+            "oauth-code-secret",
+            "--code=another-oauth-code-secret",
+            "--state",
+            "oauth-state-secret",
+            "--state=another-oauth-state-secret",
         ]
         .map(str::to_owned);
 
@@ -45663,6 +46040,10 @@ deny_ptrace = true
         assert_eq!(redacted[17], "--capability-token-file=<redacted>");
         assert_eq!(redacted[18], "--admin-token-file=<redacted>");
         assert_eq!(redacted[20], "<redacted>");
+        assert_eq!(redacted[22], "<redacted>");
+        assert_eq!(redacted[23], "--code=<redacted>");
+        assert_eq!(redacted[25], "<redacted>");
+        assert_eq!(redacted[26], "--state=<redacted>");
     }
 
     #[test]

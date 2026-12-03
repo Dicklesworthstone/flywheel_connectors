@@ -512,6 +512,12 @@ FCPS handles high-throughput symbol delivery. FCPC provides reliable, ordered, b
 
 In the target architecture every device is a MeshNode. Today the proven operator path is host-first; the mesh layer below is built and tested but not yet the operational default.
 
+Live `fwc mesh status`, `fwc mesh nodes`, and zone-scoped availability queries
+use the selected host's owner credential. Their `--host` must use HTTPS, literal
+loopback HTTP, or a Unix socket. Transport is checked before reading that
+credential; environment proxies, redirects, and automatic HTTP retries are
+disabled. DNS names such as `localhost` do not receive the loopback exception.
+
 ### MeshNode Components
 
 ```
@@ -1242,6 +1248,12 @@ A shared crate consolidating per-provider auth in one place:
 | Setup-token | Short-lived bearer credentials with enforced expiry |
 
 `AuthProfile` flows through the credential-pool lease layer. `fcp-host` and `fwc` expose profile-admin and OAuth login surfaces.
+
+Provider-auth administration requires HTTPS, literal loopback HTTP, or a Unix
+socket for the selected `--host`, including when the host admin bearer is
+omitted: login and profile request bodies can still contain provider secrets.
+These clients ignore environment proxies and disable redirects and automatic
+HTTP retries. Ordinary discovery does not acquire the host admin bearer.
 
 ### Credential Pooling (`fcp-host`)
 
