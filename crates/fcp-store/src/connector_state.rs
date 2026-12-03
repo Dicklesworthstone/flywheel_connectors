@@ -914,6 +914,210 @@ impl FcpStoreConnectorStateStore {
         result
     }
 
+    /// Discover one complete, authenticated singleton root with bounded work.
+    ///
+    /// Unlike [`Self::read_root`], this always inspects a fresh bounded catalog
+    /// and never trusts or updates the canonical-root cache. Every object in the
+    /// donor zone, including older roots and unrelated objects, counts against
+    /// `limits`; discovery can therefore require a larger budget than export of
+    /// its selected root. The backing store must support bounded enumeration.
+    /// All matching roots must belong to the selected signed lineage, and its
+    /// complete payload closure must validate before any root ID is returned.
+    ///
+    /// The returned immutable root is an observation of this catalog, not a
+    /// claim that no later root can be published. No state is written, adopted,
+    /// activated, or authorized for execution. Authority is rechecked around
+    /// each store await and each validation step; callers must separately bound
+    /// stalled reads as described by [`Self::export_replica_checked`].
+    ///
+    /// # Errors
+    /// Rejects unsupported or oversized catalogs, malformed or unauthenticated
+    /// state, incomplete payloads, competing histories and lost authority.
+    pub async fn read_current_root_checked<F>(
+        &self,
+        limits: ConnectorStateReplicaLimits,
+        authorize: F,
+    ) -> Result<Option<ObjectId>>
+    where
+        F: Fn() -> Result<()> + Send + Sync,
+    {
+        authorize()?;
+        let mut budget = ReplicaBudget::new(limits);
+        budget.check_next_object()?;
+        if limits.max_bytes == 0 {
+            return Err(ConnectorStateStoreError::ReplicaByteLimitExceeded { limit: 0 });
+        }
+        let listed = self
+            .object_store
+            .list_zone_bounded(&self.zone_id, limits.max_objects)
+            .await;
+        authorize()?;
+        let object_ids = listed?;
+        if object_ids.len() > limits.max_objects {
+            return Err(ConnectorStateStoreError::ReplicaObjectLimitExceeded {
+                limit: limits.max_objects,
+            });
+        }
+        let mut objects = HashMap::with_capacity(object_ids.len());
+        for object_id in object_ids {
+            authorize()?;
+            budget.check_next_object()?;
+            let loaded = self.object_store.get(&object_id).await;
+            authorize()?;
+            let stored = loaded?;
+            budget.charge(&stored)?;
+            if stored.object_id != object_id
+                || stored.header.zone_id != self.zone_id
+                || objects.insert(object_id, stored).is_some()
+            {
+                return Err(ConnectorStateStoreError::InvalidReplica {
+                    reason: "bounded zone catalog contains a duplicate or mismatched object"
+                        .to_owned(),
+                });
+            }
+            authorize()?;
+        }
+        let selected = self.current_root_from_catalog_checked(&objects, &authorize);
+        authorize()?;
+        selected
+    }
+
+    fn current_root_from_catalog_checked<F>(
+        &self,
+        objects: &HashMap<ObjectId, StoredObject>,
+        authorize: &F,
+    ) -> Result<Option<ObjectId>>
+    where
+        F: Fn() -> Result<()> + Send + Sync,
+    {
+        let mut roots = Vec::new();
+        let mut best: Option<(ObjectId, ConnectorStateRoot, Option<u64>)> = None;
+        for (&object_id, stored) in objects {
+            authorize()?;
+            if stored.header.schema != Self::root_schema_id() {
+                continue;
+            }
+            let root: ConnectorStateRoot =
+                self.decode_stored(stored, &Self::root_schema_id(), "connector state root")?;
+            if !self.root_belongs_to_store(&root) {
+                continue;
+            }
+            self.validate_replica_scope(stored)?;
+            self.validate_stored_root(object_id, stored, &root)?;
+            self.validate_replica_model(&root)?;
+            Self::validate_replica_root_refs(&root)?;
+            let head_seq = if let Some(head_id) = root.head {
+                let head = objects
+                    .get(&head_id)
+                    .ok_or(ConnectorStateStoreError::MissingHead(head_id))?;
+                self.validate_replica_scope(head)?;
+                let state: ConnectorStateObject = self.decode_stored(
+                    head,
+                    &Self::state_object_schema_id(),
+                    "connector state object",
+                )?;
+                self.validate_stored_state_object(head_id, head, &state)?;
+                Some(state.seq)
+            } else {
+                None
+            };
+            authorize()?;
+            roots.push((object_id, root.head));
+            let replace = best.as_ref().is_none_or(|(best_id, best_root, best_seq)| {
+                head_seq
+                    .cmp(best_seq)
+                    .then(root.header.created_at.cmp(&best_root.header.created_at))
+                    .then(object_id.cmp(best_id))
+                    .is_gt()
+            });
+            if replace {
+                best = Some((object_id, root, head_seq));
+            }
+        }
+        let Some((root_id, root, _)) = best else {
+            return Ok(None);
+        };
+        let lineage = self.validate_catalog_history_checked(&root, objects, authorize)?;
+        if let Some(head_a) = root.head
+            && let Some((root_b, head_b)) = roots
+                .into_iter()
+                .filter_map(|(id, head)| {
+                    head.filter(|head| !lineage.contains(head))
+                        .map(|head| (id, head))
+                })
+                .min_by_key(|(id, _)| *id)
+        {
+            return Err(ConnectorStateStoreError::ForkDetected {
+                root_a: root_id,
+                root_b,
+                head_a: Box::new(head_a),
+                head_b: Box::new(head_b),
+            });
+        }
+        Ok(Some(root_id))
+    }
+
+    fn validate_catalog_history_checked<F>(
+        &self,
+        root: &ConnectorStateRoot,
+        objects: &HashMap<ObjectId, StoredObject>,
+        authorize: &F,
+    ) -> Result<HashSet<ObjectId>>
+    where
+        F: Fn() -> Result<()> + Send + Sync,
+    {
+        let mut lineage = HashSet::new();
+        let mut payload_roots = Vec::new();
+        let mut leases = HashSet::new();
+        let mut next = root.head;
+        let mut newer: Option<ConnectorStateObject> = None;
+        while let Some(object_id) = next {
+            authorize()?;
+            if !lineage.insert(object_id) {
+                return Err(ConnectorStateStoreError::ChainCycle(object_id));
+            }
+            let stored = objects
+                .get(&object_id)
+                .ok_or(ConnectorStateStoreError::MissingHead(object_id))?;
+            self.validate_replica_scope(stored)?;
+            let state: ConnectorStateObject = self.decode_stored(
+                stored,
+                &Self::state_object_schema_id(),
+                "connector state object",
+            )?;
+            self.validate_stored_state_object(object_id, stored, &state)?;
+            if let Some(newer) = &newer {
+                Self::validate_replay_transition(&root.model, &state, newer)?;
+            }
+            if state.prev.is_none() && state.seq != 0 {
+                return Err(ConnectorStateStoreError::SequenceMismatch {
+                    expected: 0,
+                    got: state.seq,
+                });
+            }
+            Self::collect_replica_payload_refs(&state, &mut payload_roots, &mut leases);
+            next = state.prev;
+            newer = Some(state);
+            authorize()?;
+        }
+        let mut payloads = ReplicaPayloadWalk::new(payload_roots, lineage, leases);
+        loop {
+            authorize()?;
+            let Some(object_id) = payloads.next()? else {
+                break;
+            };
+            let stored = objects.get(&object_id).ok_or_else(|| {
+                ConnectorStateStoreError::InvalidReplica {
+                    reason: "current root has a missing referenced payload".to_owned(),
+                }
+            })?;
+            self.validate_replica_payload(object_id, stored)?;
+            payloads.descend(object_id, stored.header.refs.clone());
+            authorize()?;
+        }
+        Ok(payloads.ancestry)
+    }
+
     /// Observe a root object announcement from an external propagation layer.
     ///
     /// `FcpStoreConnectorStateStore` intentionally has no direct dependency on
@@ -8220,6 +8424,199 @@ mod tests {
     }
 
     #[test]
+    fn bounded_current_root_refreshes_cached_heads_and_refuses_forks() {
+        let objects = store();
+        let source = test_store(objects)
+            .with_snapshot_every_entries(0)
+            .with_snapshot_every_secs(0);
+        let (head0, _) = append_ok(&source, state(0, None, lease_id(1)));
+        let cached = run_async(source.read_root()).unwrap().unwrap().0;
+        let (_, advanced) =
+            store_replicated_state_and_root(&source, state(1, Some(head0), lease_id(2)));
+        assert_ne!(advanced, cached);
+        assert_eq!(source.cached_root().unwrap().0, cached);
+        assert_eq!(
+            run_async(source.read_current_root_checked(replica_limits(), || Ok(()))).unwrap(),
+            Some(advanced)
+        );
+        assert_eq!(source.cached_root().unwrap().0, cached);
+
+        store_replicated_state_and_root(&source, state(1, Some(head0), lease_id(3)));
+        assert!(matches!(
+            run_async(source.read_current_root_checked(replica_limits(), || Ok(()))),
+            Err(ConnectorStateStoreError::ForkDetected { .. })
+        ));
+    }
+
+    #[test]
+    fn bounded_current_root_charges_complete_catalog_before_disclosure() {
+        let payload = replica_payload(b"opaque-checkpoint", Vec::new());
+        let bundle = replica_with_payloads(vec![payload.clone()], vec![payload.object_id]);
+        let (objects, source) = replica_source_from_objects(&bundle);
+        let exact = ConnectorStateReplicaLimits {
+            max_objects: bundle.objects.len(),
+            max_bytes: replica_bytes(&bundle),
+        };
+        assert!(
+            run_async(source.read_current_root_checked(
+                ConnectorStateReplicaLimits {
+                    max_objects: exact.max_objects - 1,
+                    ..exact
+                },
+                || Ok(())
+            ))
+            .is_err()
+        );
+        assert_eq!(objects.gets.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            run_async(source.read_current_root_checked(exact, || Ok(()))).unwrap(),
+            Some(bundle.root_object_id)
+        );
+        assert_eq!(objects.gets.load(Ordering::SeqCst), exact.max_objects);
+        assert!(matches!(
+            run_async(source.read_current_root_checked(
+                ConnectorStateReplicaLimits {
+                    max_bytes: exact.max_bytes - 1,
+                    ..exact
+                },
+                || Ok(())
+            )),
+            Err(ConnectorStateStoreError::ReplicaByteLimitExceeded { .. })
+        ));
+        // An unrelated object is still catalog work and cannot be hidden from
+        // the discovery budget simply because export would omit its body.
+        run_async(
+            objects
+                .inner
+                .put(replica_payload(b"unreferenced", Vec::new())),
+        )
+        .unwrap();
+        assert!(run_async(source.read_current_root_checked(exact, || Ok(()))).is_err());
+        assert_eq!(objects.mutations.load(Ordering::SeqCst), 0);
+        assert!(source.cached_root().is_none());
+    }
+
+    #[test]
+    fn bounded_current_root_validates_payloads_and_writer_pins() {
+        let payload = replica_payload(b"opaque-checkpoint", Vec::new());
+        let bundle = replica_with_payloads(vec![payload.clone()], vec![payload.object_id]);
+        for missing in [false, true] {
+            let mut damaged = bundle.clone();
+            if missing {
+                damaged
+                    .objects
+                    .retain(|object| object.object_id != payload.object_id);
+            } else {
+                damaged
+                    .objects
+                    .iter_mut()
+                    .find(|object| object.object_id == payload.object_id)
+                    .unwrap()
+                    .body
+                    .push(0);
+            }
+            let (_, source) = replica_source_from_objects(&damaged);
+            assert!(
+                run_async(source.read_current_root_checked(replica_limits(), || Ok(()))).is_err()
+            );
+        }
+        let (objects, _) = replica_source_from_objects(&bundle);
+        let source = test_store(objects).with_trusted_writer_keys([Ed25519SigningKey::from_bytes(
+            &[91; 32],
+        )
+        .unwrap()
+        .verifying_key()
+        .to_bytes()]);
+        assert!(matches!(
+            run_async(source.read_current_root_checked(replica_limits(), || Ok(()))),
+            Err(ConnectorStateStoreError::UntrustedWriterKey { .. })
+        ));
+    }
+
+    #[test]
+    fn bounded_current_root_checks_authority_before_reads_after_errors_and_at_return() {
+        let bundle = replica_with_states(&[state(0, None, lease_id(1))]);
+        let (objects, source) = replica_source_from_objects(&bundle);
+        assert!(
+            run_async(source.read_current_root_checked(replica_limits(), denied_replica_read))
+                .is_err()
+        );
+        assert_eq!(objects.gets.load(Ordering::SeqCst), 0);
+        objects.fail_on_get.store(1, Ordering::SeqCst);
+        let error = run_async(source.read_current_root_checked(replica_limits(), || {
+            if objects.gets.load(Ordering::SeqCst) > 0 {
+                denied_replica_read()
+            } else {
+                Ok(())
+            }
+        }))
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            ConnectorStateStoreError::InvalidReplica { .. }
+        ));
+        objects.fail_on_get.store(0, Ordering::SeqCst);
+        let checks = AtomicUsize::new(0);
+        run_async(source.read_current_root_checked(replica_limits(), || {
+            checks.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }))
+        .unwrap();
+        let final_check = checks.load(Ordering::SeqCst);
+        checks.store(0, Ordering::SeqCst);
+        assert!(
+            run_async(source.read_current_root_checked(replica_limits(), || {
+                if checks.fetch_add(1, Ordering::SeqCst) + 1 == final_check {
+                    denied_replica_read()
+                } else {
+                    Ok(())
+                }
+            }))
+            .is_err()
+        );
+        assert_eq!(objects.mutations.load(Ordering::SeqCst), 0);
+        assert!(source.cached_root().is_none());
+    }
+
+    #[test]
+    fn bounded_current_root_requires_supported_complete_enumeration() {
+        let unsupported = Arc::new(FailNthPutObjectStore::new(store(), usize::MAX));
+        let source = test_store(unsupported);
+        assert!(matches!(
+            run_async(source.read_current_root_checked(replica_limits(), || Ok(()))),
+            Err(ConnectorStateStoreError::ObjectStore(ObjectStoreError::Io(
+                _
+            )))
+        ));
+        let empty = test_store(store());
+        assert_eq!(
+            run_async(empty.read_current_root_checked(replica_limits(), || Ok(()))).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn bounded_current_root_survives_durable_reopen_and_enforces_catalog_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = DurableObjectStoreConfig::new(directory.path());
+        config.mac_key = Some([41; 32]);
+        let bundle = replica_with_states(&[state(0, None, lease_id(1))]);
+        {
+            let objects = DurableObjectStore::open(config.clone()).unwrap();
+            for object in &bundle.objects {
+                run_async(objects.put(object.clone())).unwrap();
+            }
+        }
+        let objects = Arc::new(DurableObjectStore::open(config).unwrap());
+        assert!(run_async(objects.list_zone_bounded(&zone_id(), 1)).is_err());
+        let source = test_store(objects);
+        assert_eq!(
+            run_async(source.read_current_root_checked(replica_limits(), || Ok(()))).unwrap(),
+            Some(bundle.root_object_id)
+        );
+    }
+
+    #[test]
     fn replica_payload_closure_survives_durable_reopen() {
         let directory = tempfile::tempdir().unwrap();
         for checkpoint_after_ops in [0, 1] {
@@ -9317,6 +9714,14 @@ mod tests {
 
         async fn list_zone(&self, zone_id: &ZoneId) -> Vec<ObjectId> {
             self.inner.list_zone(zone_id).await
+        }
+
+        async fn list_zone_bounded(
+            &self,
+            zone_id: &ZoneId,
+            max_objects: usize,
+        ) -> std::result::Result<Vec<ObjectId>, ObjectStoreError> {
+            self.inner.list_zone_bounded(zone_id, max_objects).await
         }
 
         async fn storage_used(&self) -> u64 {

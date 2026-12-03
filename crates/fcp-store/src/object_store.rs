@@ -397,6 +397,26 @@ pub trait ObjectStore: Send + Sync {
     /// List all object IDs in a zone.
     async fn list_zone(&self, zone_id: &ZoneId) -> Vec<ObjectId>;
 
+    /// Snapshot a zone's complete object-ID index within a caller's bound.
+    ///
+    /// Implementations must reject an oversized index before cloning or scanning
+    /// it. Returning a truncated list is forbidden: callers use the complete
+    /// catalog to detect competing committed histories. The default refuses the
+    /// operation instead of falling back to the unbounded [`Self::list_zone`].
+    ///
+    /// # Errors
+    /// Returns an error when bounded enumeration is unsupported or the complete
+    /// zone contains more than `max_objects` entries.
+    async fn list_zone_bounded(
+        &self,
+        _zone_id: &ZoneId,
+        _max_objects: usize,
+    ) -> Result<Vec<ObjectId>, ObjectStoreError> {
+        Err(ObjectStoreError::Io(
+            "object store does not support bounded zone enumeration".to_owned(),
+        ))
+    }
+
     /// Get total storage used in bytes.
     async fn storage_used(&self) -> u64;
 
@@ -709,6 +729,23 @@ impl ObjectStore for MemoryObjectStore {
             .get(zone_id)
             .cloned()
             .unwrap_or_default()
+    }
+
+    async fn list_zone_bounded(
+        &self,
+        zone_id: &ZoneId,
+        max_objects: usize,
+    ) -> Result<Vec<ObjectId>, ObjectStoreError> {
+        let index = self.zone_index.read();
+        let Some(objects) = index.get(zone_id) else {
+            return Ok(Vec::new());
+        };
+        if objects.len() > max_objects {
+            return Err(ObjectStoreError::InvalidObject {
+                reason: "zone object catalog exceeds its enumeration limit".to_owned(),
+            });
+        }
+        Ok(objects.clone())
     }
 
     async fn storage_used(&self) -> u64 {

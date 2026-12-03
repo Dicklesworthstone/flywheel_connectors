@@ -1327,6 +1327,23 @@ impl ObjectStore for DurableObjectStore {
             .unwrap_or_default()
     }
 
+    async fn list_zone_bounded(
+        &self,
+        zone_id: &ZoneId,
+        max_objects: usize,
+    ) -> Result<Vec<ObjectId>, ObjectStoreError> {
+        let state = self.state.lock().await;
+        let Some(objects) = state.zone_index.get(zone_id) else {
+            return Ok(Vec::new());
+        };
+        if objects.len() > max_objects {
+            return Err(ObjectStoreError::InvalidObject {
+                reason: "zone object catalog exceeds its enumeration limit".to_owned(),
+            });
+        }
+        Ok(objects.clone())
+    }
+
     async fn storage_used(&self) -> u64 {
         self.state.lock().await.used_bytes
     }
