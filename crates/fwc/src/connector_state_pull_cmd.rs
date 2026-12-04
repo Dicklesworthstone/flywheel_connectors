@@ -5,6 +5,8 @@
 //! ambiguous response, and validates the complete ordered attempt receipt.
 //! `--inspect` instead checks an already-retained exact root without asking the
 //! host to contact a donor or to perform another import.
+//! `--inspect --follow` discovers and verifies the recipient's retained head
+//! under a local follow grant, even if an earlier response lost its root ID.
 //! `--follow` discovers and imports one current root under separately configured
 //! follow grants. It is one bounded synchronization, never a polling loop.
 //! `--follow --watch` repeats only after a verified receipt has been flushed,
@@ -22,7 +24,9 @@ use clap::Args;
 use fcp_core::{ConnectorId, InstanceId, ObjectId, TailscaleNodeId, ZoneId};
 use fcp_host::{
     CONNECTOR_STATE_RECOVERY_SCHEMA_VERSION, CONNECTOR_STATE_TRANSFER_SCHEMA_VERSION,
-    ConnectorStateDiscoveryRequest, ConnectorStateExportRequest, ConnectorStateInspectionRequest,
+    ConnectorStateDiscoveryRequest, ConnectorStateExportRequest,
+    ConnectorStateFollowInspectionRequest, ConnectorStateFollowInspectionResponse,
+    ConnectorStateFollowInspectionStatus, ConnectorStateInspectionRequest,
     ConnectorStateInspectionResponse, ConnectorStateInspectionStatus, ConnectorStatePullRequest,
     ConnectorStatePullResponse, ConnectorStateRecoveryOutcome, ConnectorStateRecoveryRequest,
     ConnectorStateRecoveryResponse, ConnectorStateSyncRequest, ConnectorStateTransferLimits,
@@ -51,19 +55,20 @@ const DEFAULT_WATCH_MAX_SYNCS: u64 = 100;
 
 #[derive(Args, Debug, Serialize)]
 pub(crate) struct ConnectorStatePullArgs {
-    /// Inspect this exact root in the host's retained replica without importing.
+    /// Inspect retained state without importing; add --follow to discover its head.
     ///
     /// The donor ID selects the local grant; the donor is not contacted. This
     /// read does not establish whether a previous timed-out import has settled
     /// and never authorizes retrying it. Cannot be combined with recovery.
-    #[arg(long, conflicts_with_all = ["follow", "fallback", "attempt_timeout_ms"])]
+    #[arg(long, conflicts_with_all = ["fallback", "attempt_timeout_ms"])]
     inspect: bool,
 
     /// Discover and import one current donor root under explicit follow grants.
     ///
     /// This performs one bounded synchronization. Both peers must independently
     /// configure a follow grant; an exact-root grant never grants this authority.
-    #[arg(long, conflicts_with_all = ["root", "inspect", "fallback", "attempt_timeout_ms"])]
+    /// With --inspect, only the local retained head is read; the donor is not contacted.
+    #[arg(long, conflicts_with_all = ["root", "fallback", "attempt_timeout_ms"])]
     follow: bool,
 
     /// Repeat successful follow synchronizations, emitting flushed NDJSON.
@@ -170,7 +175,7 @@ impl PullFailure {
         match self {
             Self::InvalidRequest => (
                 "invalid-state-pull-request",
-                "State pull requires exact canonical connector, zone and peer IDs, a nonempty bounded grant ID and positive limits. Supply either an exact root or --follow; follow cannot be combined with inspection, fallback donors or an attempt timeout.",
+                "State pull requires exact canonical connector, zone and peer IDs, a nonempty bounded grant ID and positive limits. Supply either an exact root or --follow; follow cannot be combined with fallback donors or an attempt timeout. Add --inspect for a read-only observation.",
                 CliExitCode::Validation,
             ),
             Self::InvalidRecovery => (
@@ -693,6 +698,9 @@ pub(crate) fn dispatch(
         return Ok(failure(PullFailure::InvalidWatch, false));
     }
     if args.inspect {
+        if args.follow {
+            return Ok(dispatch_follow_inspection(args, explicit_host));
+        }
         return Ok(dispatch_inspection(args, explicit_host));
     }
     if args.follow {
@@ -787,6 +795,123 @@ fn follow_failure(error: PullFailure, attempted: bool) -> DispatchOutcome {
     let mut outcome = failure(error, attempted);
     outcome.payload["mode"] = json!("follow");
     outcome.payload["one_shot"] = json!(true);
+    outcome
+}
+
+fn dispatch_follow_inspection(
+    args: &ConnectorStatePullArgs,
+    explicit_host: Option<&str>,
+) -> DispatchOutcome {
+    let request = match prepare_follow_inspection(args) {
+        Ok(request) => request,
+        Err(error) => return follow_inspection_failure(error, false),
+    };
+    let host = match resolve_host_config(explicit_host) {
+        Ok(Some(host)) => host,
+        Ok(None) => return follow_inspection_failure(PullFailure::MissingHost, false),
+        Err(_) => return follow_inspection_failure(PullFailure::InvalidHost, false),
+    };
+    let client = match HostAdminClient::for_invocation_inspection(&host.endpoint) {
+        Ok(client) => client,
+        Err(_) => return follow_inspection_failure(PullFailure::InvalidHost, false),
+    };
+    let token = match read_admin_token(args.admin_token_file.as_deref()) {
+        Ok(token) => token,
+        Err(error) => return follow_inspection_failure(error, false),
+    };
+    match inspect_follow_replica(
+        &client,
+        &request,
+        &token,
+        Duration::from_millis(args.timeout_ms),
+    ) {
+        Ok(response) => follow_inspection_success(&host.endpoint, response),
+        Err(error) => follow_inspection_failure(error, true),
+    }
+}
+
+fn prepare_follow_inspection(
+    args: &ConnectorStatePullArgs,
+) -> std::result::Result<ConnectorStateFollowInspectionRequest, PullFailure> {
+    if !args.inspect
+        || !args.follow
+        || args.root.is_some()
+        || args.watch
+        || args.poll_interval_ms.is_some()
+        || args.max_syncs.is_some()
+        || !args.fallback.is_empty()
+        || args.attempt_timeout_ms.is_some()
+    {
+        return Err(PullFailure::InvalidRequest);
+    }
+    let request = ConnectorStateFollowInspectionRequest {
+        inspect_follow: prepare_authority(args)?,
+    };
+    request.to_json().map_err(|_| PullFailure::InvalidRequest)?;
+    Ok(request)
+}
+
+fn inspect_follow_replica(
+    client: &HostAdminClient,
+    request: &ConnectorStateFollowInspectionRequest,
+    token: &str,
+    timeout: Duration,
+) -> std::result::Result<ConnectorStateFollowInspectionResponse, PullFailure> {
+    request.to_json().map_err(|_| PullFailure::InvalidRequest)?;
+    let body = post_pull(
+        client,
+        &request.inspect_follow.request.scope.connector_id,
+        request,
+        token,
+        timeout,
+    )?;
+    let response: ConnectorStateFollowInspectionResponse =
+        serde_json::from_slice(&body).map_err(|_| PullFailure::InvalidResponse)?;
+    response
+        .validate_for(&request.inspect_follow)
+        .map_err(|_| PullFailure::InvalidResponse)?;
+    Ok(response)
+}
+
+fn follow_inspection_success(
+    endpoint: &str,
+    response: ConnectorStateFollowInspectionResponse,
+) -> DispatchOutcome {
+    let (observed, message) = match response.status {
+        ConnectorStateFollowInspectionStatus::Verified => (
+            "verified",
+            "The host discovered and verified its locally retained head and complete ancestry. No donor was contacted and no state was imported or activated.",
+        ),
+        ConnectorStateFollowInspectionStatus::NoRetainedRoot => (
+            "no-retained-root",
+            "No retained root was observed in the authorized scope. A previously admitted import may still publish one; absence is not permission to retry that import.",
+        ),
+    };
+    let mut payload = json!({
+        "status": "ok", "command": "connector", "subcommand": "state pull",
+        "mode": "inspect-follow", "read_only": true,
+        "source": "host-admin-api", "host_endpoint_hash": sha256_prefixed(endpoint.as_bytes()),
+        "inspection_completed": true, "inspection_outcome": observed,
+        "transfer_outcome": "not-requested", "prior_import_settled": Value::Null,
+        "replica_only": true, "connector_activated": false, "lease_acquired": false,
+        "automatic_retry_allowed": false, "message": message, "inspection": response,
+        "caveats": [
+            "This observation identifies a local retained head, not the donor's current head or the live connector's active state.",
+            "It does not establish storage durability, mesh-wide replica availability, or whether an earlier import has settled.",
+            "A concurrently admitted import may advance retained state after this observation.",
+        ],
+    });
+    CommandEnvelope::new(CommandAvailability::LiveRuntime, "connector").inject_into(&mut payload);
+    inject_truth_source_metadata(&mut payload, KnowledgeState::HostBacked);
+    DispatchOutcome {
+        payload,
+        exit_code: CliExitCode::Success,
+    }
+}
+
+fn follow_inspection_failure(error: PullFailure, attempted: bool) -> DispatchOutcome {
+    let mut outcome = inspection_failure(error, attempted);
+    outcome.payload["mode"] = json!("inspect-follow");
     outcome
 }
 
@@ -907,7 +1032,7 @@ fn inspection_failure(error: PullFailure, attempted: bool) -> DispatchOutcome {
         | PullFailure::InvalidWatch
         | PullFailure::IncompatibleWatchFormat => (
             "invalid-state-inspection-request",
-            "Inspection requires exact connector, zone, donor, grant and root bindings with bounded limits, and cannot be combined with fallback donors or an attempt timeout.",
+            "Inspection requires exact connector, zone, donor and grant bindings with bounded limits. Supply an exact root or --follow for retained-head discovery; neither mode accepts fallback donors, watch or an attempt timeout.",
         ),
         PullFailure::MissingHost => (
             "missing-state-inspection-host",
@@ -935,7 +1060,7 @@ fn inspection_failure(error: PullFailure, attempted: bool) -> DispatchOutcome {
         ),
         PullFailure::Http(401 | 403) => (
             "state-inspection-denied",
-            "The host denied inspection. Check its admin credential and the exact-root local import grant.",
+            "The host denied inspection. Check its admin credential and the local import grant for the selected exact-root or follow mode.",
         ),
         PullFailure::Http(_) => (
             "state-inspection-rejected",
@@ -2174,7 +2299,13 @@ mod tests {
 
     #[test]
     fn all_state_modes_reject_unprotected_hosts_before_credentials_or_network() {
-        for mut arguments in [args(), follow_args(), inspection_args(), recovery_args()] {
+        for mut arguments in [
+            args(),
+            follow_args(),
+            inspection_args(),
+            follow_inspection_args(),
+            recovery_args(),
+        ] {
             arguments.admin_token_file = Some(PathBuf::from("/not-opened/private-token"));
             for endpoint in [
                 "http://100.64.0.2",
@@ -2273,7 +2404,6 @@ mod tests {
                 "--root",
                 "1111111111111111111111111111111111111111111111111111111111111111",
             ],
-            vec!["--inspect"],
             vec!["--fallback", "node-backup=grant-backup"],
             vec!["--attempt-timeout-ms", "100"],
         ] {
@@ -3516,6 +3646,228 @@ mod tests {
                     assert!(outcome.payload.get(field).is_none());
                 }
             }
+        }
+    }
+
+    fn follow_inspection_args() -> ConnectorStatePullArgs {
+        ConnectorStatePullArgs {
+            inspect: true,
+            ..follow_args()
+        }
+    }
+
+    fn follow_inspection_response(
+        request: &ConnectorStateFollowInspectionRequest,
+        retained: bool,
+    ) -> ConnectorStateFollowInspectionResponse {
+        ConnectorStateFollowInspectionResponse {
+            schema_version: fcp_host::CONNECTOR_STATE_FOLLOW_INSPECTION_SCHEMA_VERSION.to_owned(),
+            request: request.inspect_follow.clone(),
+            status: if retained {
+                ConnectorStateFollowInspectionStatus::Verified
+            } else {
+                ConnectorStateFollowInspectionStatus::NoRetainedRoot
+            },
+            root_object_id: retained.then(|| ObjectId::from_bytes([0x33; 32])),
+            object_count: if retained { 2 } else { 0 },
+            canonical_bytes: if retained { 800 } else { 0 },
+            replica_only: true,
+        }
+    }
+
+    #[test]
+    fn cli_follow_inspection_discovers_retention_without_requesting_a_sync() {
+        let request = prepare_follow_inspection(&follow_inspection_args()).unwrap();
+        for retained in [false, true] {
+            let receipt = follow_inspection_response(&request, retained);
+            let host = TestHost::start_many(vec![
+                Reply::Json(200, json!(receipt)),
+                Reply::Json(200, json!(receipt)),
+            ]);
+            let directory = tempfile::tempdir().unwrap();
+            let token_path = directory.path().join("private-follow-inspection-token");
+            std::fs::write(&token_path, "fixture-admin-secret\n").unwrap();
+            let mut arguments = follow_cli();
+            arguments.extend([
+                "--inspect".to_owned(),
+                "--host".to_owned(),
+                host.endpoint.clone(),
+                "--admin-token-file".to_owned(),
+                token_path.to_string_lossy().into_owned(),
+            ]);
+            let outcome = crate::execute(&arguments).unwrap();
+            let captured = host.finish_many();
+            assert_eq!(
+                captured.len(),
+                1,
+                "inspection never starts a synchronization"
+            );
+            assert_eq!(captured[0].body, json!(request));
+            assert_eq!(captured[0].body.as_object().unwrap().len(), 1);
+            assert!(captured[0].body.get("sync").is_none());
+            assert!(
+                captured[0].body["inspect_follow"]["request"]
+                    .get("root_object_id")
+                    .is_none()
+            );
+            assert_eq!(
+                captured[0].headers["authorization"],
+                "Bearer fixture-admin-secret"
+            );
+            assert_eq!(captured[0].headers["x-fcp-zone"], "z:owner");
+            assert_eq!(outcome.exit_code, CliExitCode::Success.into());
+            let payload: Value = serde_json::from_str(&outcome.text).unwrap();
+            assert_eq!(payload["mode"], "inspect-follow");
+            assert_eq!(payload["read_only"], true);
+            assert_eq!(payload["inspection"], json!(receipt));
+            assert_eq!(
+                payload["inspection_outcome"],
+                if retained {
+                    "verified"
+                } else {
+                    "no-retained-root"
+                }
+            );
+            assert_eq!(payload["transfer_outcome"], "not-requested");
+            assert_eq!(payload["prior_import_settled"], Value::Null);
+            assert_eq!(payload["automatic_retry_allowed"], false);
+            assert_eq!(payload["connector_activated"], false);
+            assert_eq!(payload["_truth_source"], "host");
+            assert!(!outcome.text.contains("fixture-admin-secret"));
+            assert!(!outcome.text.contains("private-follow-inspection-token"));
+        }
+    }
+
+    #[test]
+    fn follow_inspection_rejects_mutating_options_before_host_access() {
+        for extra in [
+            vec![
+                "--root",
+                "1111111111111111111111111111111111111111111111111111111111111111",
+            ],
+            vec!["--watch"],
+            vec!["--fallback", "node-backup=grant-backup"],
+            vec!["--attempt-timeout-ms", "100"],
+        ] {
+            let mut arguments = vec!["state-pull".to_owned()];
+            arguments.extend(follow_cli().into_iter().skip(5));
+            arguments.push("--inspect".to_owned());
+            arguments.extend(extra.into_iter().map(str::to_owned));
+            let command = <ConnectorStatePullArgs as clap::Args>::augment_args(clap::Command::new(
+                "state-pull",
+            ));
+            assert!(command.try_get_matches_from(arguments).is_err());
+        }
+        for case in 0..8 {
+            let mut arguments = follow_inspection_args();
+            match case {
+                0 => arguments.root = args().root,
+                1 => arguments.watch = true,
+                2 => arguments.poll_interval_ms = Some(100),
+                3 => arguments.max_syncs = Some(1),
+                4 => arguments
+                    .fallback
+                    .push("node-backup=grant-backup".to_owned()),
+                5 => arguments.attempt_timeout_ms = Some(100),
+                6 => arguments.grant.clear(),
+                _ => arguments.max_objects = 0,
+            }
+            assert_eq!(
+                prepare_follow_inspection(&arguments),
+                Err(PullFailure::InvalidRequest)
+            );
+            let outcome =
+                dispatch_follow_inspection(&arguments, Some("invalid-host-private-value"));
+            assert_eq!(outcome.exit_code, CliExitCode::Validation);
+            assert_eq!(outcome.payload["inspection_outcome"], "not-started");
+            assert_eq!(outcome.payload["transfer_outcome"], "not-requested");
+            assert!(!outcome.payload.to_string().contains("private"));
+        }
+        assert!(prepare_follow_inspection(&follow_args()).is_err());
+        assert!(prepare_follow_inspection(&inspection_args()).is_err());
+        assert!(prepare_follow(&follow_inspection_args()).is_err());
+        assert!(prepare_request(&follow_inspection_args()).is_err());
+    }
+
+    #[test]
+    fn follow_inspection_rejects_foreign_or_inconsistent_receipts_without_fallback() {
+        let request = prepare_follow_inspection(&follow_inspection_args()).unwrap();
+        let valid = json!(follow_inspection_response(&request, true));
+        let mut invalid = Vec::new();
+        for (pointer, value) in [
+            ("/schema_version", json!("wrong-schema")),
+            ("/request/peer_node", json!("node-other")),
+            ("/request/request/grant_id", json!("other-grant")),
+            ("/request/request/scope/zone_id", json!("z:private")),
+            ("/request/request/limits/max_objects", json!(129)),
+            ("/root_object_id", Value::Null),
+            ("/status", json!("no_retained_root")),
+            ("/object_count", json!(0)),
+            ("/canonical_bytes", json!(65_537)),
+            ("/replica_only", json!(false)),
+        ] {
+            let mut body = valid.clone();
+            *body.pointer_mut(pointer).unwrap() = value;
+            invalid.push(body);
+        }
+        let mut extra = valid.clone();
+        extra["state_cbor"] = json!("private-payload");
+        invalid.push(extra);
+        invalid.push(json!(response(&prepare_request(&args()).unwrap(), true)));
+        for body in invalid {
+            let host = TestHost::start_many(vec![
+                Reply::Json(200, body),
+                Reply::Json(200, valid.clone()),
+            ]);
+            let client = HostAdminClient::for_invocation_inspection(&host.endpoint).unwrap();
+            let error = inspect_follow_replica(
+                &client,
+                &request,
+                "fixture-admin-secret",
+                Duration::from_secs(2),
+            )
+            .unwrap_err();
+            assert_eq!(error, PullFailure::InvalidResponse);
+            let outcome = follow_inspection_failure(error, true);
+            assert_eq!(outcome.payload["mode"], "inspect-follow");
+            assert_eq!(outcome.payload["inspection_outcome"], "unknown");
+            assert_eq!(outcome.payload["transfer_outcome"], "not-requested");
+            assert!(outcome.payload.get("inspection").is_none());
+            assert_eq!(host.finish_many().len(), 1);
+        }
+    }
+
+    #[test]
+    fn follow_inspection_transport_failures_remain_bounded_read_only_observations() {
+        let request = prepare_follow_inspection(&follow_inspection_args()).unwrap();
+        for (reply, expected) in [
+            (Reply::Json(404, json!({})), PullFailure::Http(404)),
+            (Reply::Json(403, json!({})), PullFailure::Http(403)),
+            (
+                Reply::Redirect("http://127.0.0.1:1".to_owned()),
+                PullFailure::Http(307),
+            ),
+            (Reply::Oversized(true), PullFailure::ResponseTooLarge),
+            (Reply::Oversized(false), PullFailure::ResponseTooLarge),
+            (Reply::Stalled, PullFailure::Timeout),
+        ] {
+            let host = TestHost::start(reply);
+            let client = HostAdminClient::for_invocation_inspection(&host.endpoint).unwrap();
+            let error = inspect_follow_replica(
+                &client,
+                &request,
+                "fixture-admin-secret",
+                Duration::from_millis(100),
+            )
+            .unwrap_err();
+            assert_eq!(error, expected);
+            let outcome = follow_inspection_failure(error, true);
+            assert_eq!(outcome.payload["read_only"], true);
+            assert_eq!(outcome.payload["inspection_completed"], false);
+            assert_eq!(outcome.payload["prior_import_settled"], Value::Null);
+            assert_eq!(outcome.payload["transfer_outcome"], "not-requested");
+            assert_eq!(outcome.payload["automatic_retry_allowed"], false);
+            assert_eq!(host.finish().body, json!(request));
         }
     }
 }

@@ -511,7 +511,7 @@ fwc --json --host https://node-b.example.invalid connector state pull \
   --admin-token-file /run/secrets/node-b-admin-token
 ```
 
-`--follow` cannot be combined with `--root`, `--inspect`, `--fallback`, or
+`--follow` cannot be combined with `--root`, `--fallback`, or
 `--attempt-timeout-ms`. The recipient uses one pinned donor incarnation and one
 60-second host budget across discovery, every page and import. A peer removal,
 key or endpoint change, expired grant, conflicting history, or exhausted budget
@@ -537,6 +537,49 @@ binds the precise request to one immutable root; subsequent source writes cannot
 change the root or bytes of that transfer. A successful receipt identifies the
 retained root and whether it advanced the recipient's canonical replica. It
 does not claim that this root is still the donor's newest after the transfer.
+
+### Inspect Retained State After an Uncertain Synchronization
+
+If a follow response is lost, the recipient may have retained a root whose ID
+never reached the operator. Use `--inspect --follow` to discover and verify the
+recipient's retained head without starting another synchronization:
+
+```bash
+fwc --json --host https://node-b.example.invalid connector state pull \
+  --inspect --follow \
+  --connector slack:chat:v1 --zone z:work --instance inst-primary \
+  --peer node-a --grant follow-slack-state \
+  --max-objects 128 --max-canonical-bytes 1048576 --max-wire-bytes 2097152 \
+  --admin-token-file /run/secrets/node-b-admin-token
+```
+
+This command needs the recipient's unexpired **import-follow** grant. The donor
+ID selects that local authority; the donor is neither resolved nor contacted,
+so the read works while the donor is unavailable. An exact-root grant cannot
+authorize this discovery. `--root`, `--watch`, fallback donors, and per-attempt
+recovery timeouts are incompatible with this mode.
+
+The host takes a fresh bounded catalog observation, verifies the selected
+root's full history, and returns `inspection.root_object_id` and validated
+object/byte counts. Both the catalog and selected-history passes must fit the
+requested limits independently; the counts describe the selected history,
+not all catalog entries. Expiry, conflicting roots, corrupt or missing ancestry,
+and exhausted limits cause an error. The read uses the same shared admission
+limits and one 60-second host deadline as other state-transfer operations.
+
+The CLI reports `mode: "inspect-follow"`, `read_only: true`, and either
+`inspection_outcome: "verified"` or `"no-retained-root"`. A verified root is an
+observed local replica head, not a claim about the donor's latest state, live
+connector activation, storage durability, or mesh-wide replication. An earlier
+admitted import can still advance the replica after this observation. Neither
+result settles that import or authorizes an automatic retry.
+
+The protected pull route accepts this command as
+`{"inspect_follow": {"peer_node": "node-a", "request": {...}}}`. Its inner
+request has the same grant, scope and limit fields as a follow synchronization,
+with no root ID. The response binds those exact fields; it contains metadata
+only, never state objects or payloads. Existing `--inspect --root <id>` remains
+available when the immutable root ID is already known.
 
 ### Watch an Advancing Scope
 
