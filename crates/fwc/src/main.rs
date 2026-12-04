@@ -1941,6 +1941,10 @@ struct DoctorArgs {
     #[arg(long = "audit-events", value_name = "PATH")]
     audit_events: Option<PathBuf>,
 
+    /// Independently trusted audit artifact signer as `<kid>=<ed25519-public-key-hex>`.
+    #[arg(long = "audit-issuer-key", value_name = "KID=PUBKEY_HEX", action = clap::ArgAction::Append, requires = "audit_head")]
+    audit_issuer_keys: Vec<String>,
+
     /// Minimum quorum signer count expected by `fwc doctor audit`.
     #[arg(long = "audit-min-quorum-signers", default_value_t = 2)]
     audit_min_quorum_signers: u64,
@@ -17479,6 +17483,7 @@ fn doctor_audit_report(
         admin_token_file: None,
         head: args.audit_head.clone(),
         events: args.audit_events.clone(),
+        issuer_keys: args.audit_issuer_keys.clone(),
         zone: args.zone.clone(),
         max_age_seconds: args.audit_max_age_seconds,
         now_unix_secs: Some(now_unix_secs),
@@ -17617,7 +17622,38 @@ fn audit_doctor_chain_status_command(
         .map_or("<events.json>".to_owned(), |path| {
             path.display().to_string()
         });
-    format!("fwc audit chain status --head {head} --events {events} --json")
+    let mut argv = vec![
+        "fwc".to_owned(),
+        "audit".to_owned(),
+        "chain".to_owned(),
+        "status".to_owned(),
+        "--head".to_owned(),
+        head,
+        "--events".to_owned(),
+        events,
+    ];
+    if args.audit_issuer_keys.is_empty() {
+        argv.extend([
+            "--issuer-key".to_owned(),
+            "<trusted-kid>=<trusted-public-key-hex>".to_owned(),
+        ]);
+    } else {
+        for binding in &args.audit_issuer_keys {
+            argv.extend(["--issuer-key".to_owned(), binding.clone()]);
+        }
+    }
+    if let Some(zone) = &args.zone {
+        argv.extend(["--zone".to_owned(), zone.clone()]);
+    }
+    argv.extend([
+        "--max-age-seconds".to_owned(),
+        args.audit_max_age_seconds.to_string(),
+    ]);
+    if let Some(now) = args.audit_now_unix_secs {
+        argv.extend(["--now-unix-secs".to_owned(), now.to_string()]);
+    }
+    argv.push("--json".to_owned());
+    intent::shell_join(&argv)
 }
 
 fn audit_doctor_deferred_checks(truth_source: KnowledgeState) -> Vec<AuditDoctorDeferredCheck> {
@@ -50458,40 +50494,68 @@ deny_ptrace = true
         let tempdir = tempfile::tempdir().expect("tempdir");
         let head_path = tempdir.path().join("head.json");
         let events_path = tempdir.path().join("events.json");
-        write_audit_json(
-            &head_path,
-            &json!({
-                "zone_id": "z:work",
-                "head_entry": "entry-work-head",
-                "head_seq": 42,
-                "coverage": 0.95,
-                "epoch_id": "epoch-7",
-                "signature_count": 2,
-                "signatures": [
-                    {"issuer_kid": "kid-a", "signature": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
-                    {"issuer_kid": "kid-b", "signature": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
-                ]
-            }),
-        );
-        write_audit_json(
-            &events_path,
-            &json!([
-                {
-                    "id": "entry-work-head",
-                    "event_type": "audit.checkpoint",
-                    "severity": "info",
-                    "actor": "node-a",
-                    "zone_id": "z:work",
-                    "seq": 42,
-                    "occurred_at": 1_700_000_000_u64,
-                    "hlc": {
-                        "physical_ms": 1_700_000_000_123_u64,
-                        "logical": 0,
-                        "node_id": "node-a"
-                    }
-                }
-            ]),
-        );
+        let keys = [
+            fcp_crypto::Ed25519SigningKey::from_bytes(&[0x42; 32]).expect("first signing key"),
+            fcp_crypto::Ed25519SigningKey::from_bytes(&[0x43; 32]).expect("second signing key"),
+        ];
+        let bindings = keys
+            .iter()
+            .map(|key| {
+                format!(
+                    "{}={}",
+                    key.key_id().to_hex(),
+                    hex::encode(key.verifying_key().to_bytes())
+                )
+            })
+            .collect::<Vec<_>>();
+        let entry = fcp_audit::AuditEntryBuilder::new()
+            .event_type("audit.checkpoint")
+            .actor("node-a")
+            .zone_id("z:work")
+            .seq(42)
+            .occurred_at(1_700_000_000)
+            .hlc(fcp_audit::HybridLogicalTimestamp {
+                physical_ms: 1_700_000_000_123,
+                logical: 0,
+                node_id: "node-a".to_owned(),
+            })
+            .build_with_computed_id()
+            .expect("canonical audit entry");
+        let mut head = fcp_audit::ChainHead {
+            zone_id: entry.zone_id.clone(),
+            head_entry: entry.id.clone(),
+            head_seq: entry.seq,
+            coverage: 0.95,
+            epoch_id: "epoch-7".to_owned(),
+            signature_count: 2,
+            signatures: Vec::new(),
+        };
+        let transcript = head.signing_bytes();
+        head.signatures = keys
+            .iter()
+            .map(|key| fcp_audit::HeadSignature {
+                issuer_kid: key.key_id().to_hex(),
+                signature: key.sign(&transcript).to_bytes().to_vec(),
+            })
+            .collect();
+        write_audit_json(&head_path, &json!(head));
+        write_audit_json(&events_path, &json!([entry]));
+
+        let (untrusted_exit, untrusted) = execute_json(&[
+            "fwc",
+            "--json",
+            "doctor",
+            "audit",
+            "--audit-head",
+            head_path.to_str().expect("head path UTF-8"),
+            "--audit-events",
+            events_path.to_str().expect("events path UTF-8"),
+            "--audit-now-unix-secs",
+            "1700000030",
+        ]);
+        assert_eq!(untrusted_exit, CliExitCode::Validation.into());
+        assert_eq!(untrusted["healthy"], false);
+        assert_eq!(untrusted["report"]["chain_status"]["quorum_signers"], 0);
 
         let (exit_code, payload) = execute_json(&[
             "fwc",
@@ -50502,6 +50566,10 @@ deny_ptrace = true
             head_path.to_str().expect("head path UTF-8"),
             "--audit-events",
             events_path.to_str().expect("events path UTF-8"),
+            "--audit-issuer-key",
+            &bindings[0],
+            "--audit-issuer-key",
+            &bindings[1],
             "--audit-now-unix-secs",
             "1700000030",
             "--audit-max-age-seconds",
@@ -50532,9 +50600,11 @@ deny_ptrace = true
         assert_eq!(
             payload["report"]["commands"][0],
             format!(
-                "fwc audit chain status --head {} --events {} --json",
+                "fwc audit chain status --head {} --events {} --issuer-key {} --issuer-key {} --max-age-seconds 60 --now-unix-secs 1700000030 --json",
                 head_path.display(),
-                events_path.display()
+                events_path.display(),
+                bindings[0],
+                bindings[1]
             )
         );
     }

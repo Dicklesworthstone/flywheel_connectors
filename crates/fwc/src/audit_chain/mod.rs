@@ -116,7 +116,12 @@ pub struct ChainStatusArgs {
     #[arg(long)]
     pub events: Option<PathBuf>,
 
-    /// Zone to query when resolving live host-backed audit-chain status.
+    /// Independently trusted signer binding as `<kid>=<ed25519-public-key-hex>`.
+    /// Repeat for every expected artifact signer; absent keys leave the head unverified.
+    #[arg(long = "issuer-key", value_name = "KID=PUBKEY_HEX", action = ArgAction::Append, requires = "head")]
+    pub issuer_keys: Vec<String>,
+
+    /// Zone to query live or require from the supplied audit head artifact.
     #[arg(long)]
     pub zone: Option<String>,
 
@@ -952,9 +957,15 @@ fn run_chain_status(args: &ChainStatusArgs, explicit_host: Option<&str>) -> Resu
             if args.head.is_none()
                 && let Some(host) = &host
             {
-                match AuditHostClient::new(host, args.admin_token_file.as_deref(), false).and_then(|client| {
-                    client.chain_status(args.zone.as_deref(), args.max_age_seconds, now_unix_secs)
-                }) {
+                match AuditHostClient::new(host, args.admin_token_file.as_deref(), false).and_then(
+                    |client| {
+                        client.chain_status(
+                            args.zone.as_deref(),
+                            args.max_age_seconds,
+                            now_unix_secs,
+                        )
+                    },
+                ) {
                     Ok(response) => {
                         QueryResult::Complete((response.into_report(), KnowledgeState::HostBacked))
                     }
@@ -1046,9 +1057,9 @@ fn build_chain_status_report_with_source(
     if args.head.is_none()
         && let Some(host) = host
     {
-        match AuditHostClient::new(host, args.admin_token_file.as_deref(), false).and_then(|client| {
-            client.chain_status(args.zone.as_deref(), args.max_age_seconds, now_unix_secs)
-        }) {
+        match AuditHostClient::new(host, args.admin_token_file.as_deref(), false).and_then(
+            |client| client.chain_status(args.zone.as_deref(), args.max_age_seconds, now_unix_secs),
+        ) {
             Ok(response) => return Ok((response.into_report(), KnowledgeState::HostBacked)),
             Err(error) => {
                 let mut report = missing_chain_status_report(args);
@@ -1076,27 +1087,19 @@ fn build_artifact_chain_status_report(
 
     let head_input = read_input(head_path)?;
     let head = parse_signed_head(&head_input)?;
+    let registry = parse_issuer_key_bindings(&args.issuer_keys)?;
     let events = if let Some(ref events_path) = args.events {
         let events_input = read_input(events_path)?;
         parse_signed_entries(&events_input)?
     } else {
         Vec::new()
     };
-    let tip_entry = chain_status_tip_entry(&head, &events);
-    let quorum_freshness_secs =
-        tip_entry.map(|entry| now_unix_secs.saturating_sub(entry.occurred_at));
-    let freshness = classify_chain_status_freshness(
-        head.has_quorum(),
-        quorum_freshness_secs,
-        args.max_age_seconds,
-    );
-    let hlc_physical_drift_ms = tip_entry.map(|entry| {
-        now_unix_secs
-            .saturating_mul(1_000)
-            .abs_diff(entry.hlc.physical_ms)
-    });
     let mut warnings = Vec::new();
-
+    let valid_coverage = head.coverage.is_finite() && (0.0..=1.0).contains(&head.coverage);
+    let mut verified_quorum = head.has_quorum()
+        && valid_coverage
+        && !head.head_entry.is_empty()
+        && !head.epoch_id.is_empty();
     if !head.signature_count_consistent() {
         warnings.push(format!(
             "producer signature_count={} but {} attached signatures were present",
@@ -1107,25 +1110,69 @@ fn build_artifact_chain_status_report(
     if head.signatures.is_empty() {
         warnings.push("signed head artifact carries no attached quorum signatures".to_string());
     }
-    if args.events.is_none() {
-        warnings.push(
-            "no --events artifact supplied; quorum freshness and HLC drift cannot be bounded"
-                .to_string(),
-        );
-    } else if tip_entry.is_none() {
-        warnings.push(
-            "events artifact did not contain the signed head entry; freshness is unbounded"
-                .to_string(),
-        );
+    if !valid_coverage || head.head_entry.is_empty() || head.epoch_id.is_empty() {
+        warnings.push("audit head artifact has an invalid coverage, entry ID, or epoch".to_owned());
     }
+    if head.zone_id.parse::<ZoneId>().is_err()
+        || args
+            .zone
+            .as_deref()
+            .is_some_and(|zone| zone != head.zone_id)
+    {
+        verified_quorum = false;
+        warnings.push("audit head artifact does not match the requested valid zone".to_owned());
+    }
+    if registry.is_empty() {
+        verified_quorum = false;
+        warnings.push(
+            "audit head signatures are unverified: supply independently trusted --issuer-key bindings"
+                .to_owned(),
+        );
+    } else if let Err(error) = head.verify_signatures(&|kid| registry.get(&kid.to_hex()).cloned()) {
+        verified_quorum = false;
+        warnings.push(format!("audit head signature verification failed: {error}"));
+    }
+
+    // A signed head authenticates the exact content ID, not another event at
+    // the same sequence. Recompute that ID before using its timestamps: the
+    // artifact's producer-supplied `id` alone cannot bind freshness or HLC.
+    let mut tip_entry = chain_status_tip_entry(&head, &events);
     if let Some(entry) = tip_entry {
-        if entry.occurred_at > now_unix_secs {
+        if entry.computed_id()? != head.head_entry {
+            tip_entry = None;
+            warnings.push("audit head entry content does not match its signed ID".to_owned());
+        } else if entry.occurred_at > now_unix_secs {
+            tip_entry = None;
             warnings.push(format!(
                 "head entry timestamp {} is in the future relative to now {}",
                 entry.occurred_at, now_unix_secs
             ));
         }
     }
+    if args.events.is_none() {
+        warnings.push(
+            "no --events artifact supplied; quorum freshness and HLC drift cannot be bounded"
+                .to_string(),
+        );
+    } else if tip_entry.is_none() {
+        verified_quorum = false;
+        warnings.push(
+            "events artifact did not contain a valid exact signed head entry; freshness is unbounded"
+                .to_string(),
+        );
+    }
+    let authenticated_tip = tip_entry.filter(|_| verified_quorum);
+    let quorum_freshness_secs = authenticated_tip.map(|entry| now_unix_secs - entry.occurred_at);
+    let freshness = classify_chain_status_freshness(
+        verified_quorum,
+        quorum_freshness_secs,
+        args.max_age_seconds,
+    );
+    let hlc_physical_drift_ms = authenticated_tip.map(|entry| {
+        now_unix_secs
+            .saturating_mul(1_000)
+            .abs_diff(entry.hlc.physical_ms)
+    });
 
     Ok(AuditChainStatusReport {
         schema_version: AUDIT_CHAIN_STATUS_SCHEMA_VERSION,
@@ -1145,19 +1192,24 @@ fn build_artifact_chain_status_report(
         zone_id: Some(head.zone_id.clone()),
         head_seq: Some(head.head_seq),
         head_entry: Some(head.head_entry.clone()),
-        last_quorum_height: head.has_quorum().then_some(head.head_seq),
-        quorum_signed_checkpoints: if head.has_quorum() { 1 } else { 0 },
-        quorum_signers: u64::try_from(head.signatures.len()).unwrap_or(u64::MAX),
+        last_quorum_height: verified_quorum.then_some(head.head_seq),
+        quorum_signed_checkpoints: u64::from(verified_quorum),
+        quorum_signers: if verified_quorum {
+            u64::try_from(head.signatures.len()).unwrap_or(u64::MAX)
+        } else {
+            0
+        },
         quorum_signer_ids: head
             .signatures
             .iter()
+            .filter(|_| verified_quorum)
             .map(|signature| signature.issuer_kid.clone())
             .collect(),
         producer_signature_count: Some(head.signature_count),
         signature_count_consistent: Some(head.signature_count_consistent()),
-        coverage: Some(head.coverage),
+        coverage: valid_coverage.then_some(head.coverage),
         quorum_freshness_secs,
-        quorum_rotation_epoch: Some(head.epoch_id.clone()),
+        quorum_rotation_epoch: verified_quorum.then(|| head.epoch_id.clone()),
         next_rotation_eta_secs: None,
         hlc_physical_drift_ms,
         max_age_seconds: args.max_age_seconds,
@@ -1210,16 +1262,9 @@ fn chain_status_tip_entry<'a>(
     head: &fcp_audit::ChainHead,
     events: &'a [fcp_audit::AuditEntry],
 ) -> Option<&'a fcp_audit::AuditEntry> {
-    events
-        .iter()
-        .find(|entry| entry.id == head.head_entry)
-        .or_else(|| {
-            events.iter().find(|entry| {
-                let same_zone = entry.zone_id == head.zone_id;
-                let same_seq = entry.seq == head.head_seq;
-                same_zone && same_seq
-            })
-        })
+    events.iter().find(|entry| {
+        entry.id == head.head_entry && entry.zone_id == head.zone_id && entry.seq == head.head_seq
+    })
 }
 
 const fn classify_chain_status_freshness(

@@ -205,6 +205,26 @@ fwc supply-chain verify github
 
 `fwc audit tail` reads committed invoke events from the selected host. The default reads the last 20 entries in the zone. With `--follow`, the limit sets the initial lookback and the command keeps polling for new events. Use `--since 0` to start at genesis, or `--follow --limit 0` to watch new entries as they arrive. `--json` writes one event per line. Connector, operation ID, correlation, trace, actor and event-type filters apply before the output limit. The host checks the previous event ID on each continuation. A changed chain stops the read. Both `fwc audit tail` and `fwc audit chain status` accept `--admin-token-file` or `FCP_HOST_ADMIN_BEARER_TOKEN`. `fwc doctor audit` can use the same environment variable to query a protected host.
 
+For offline audit-head artifacts, supply independently trusted Ed25519 signer
+bindings. Signature counts in the artifact do not establish trust:
+
+```bash
+fwc audit chain status --head audit-head.json --events audit-events.json \
+  --zone z:work \
+  --issuer-key "$KID_1=$PUBLIC_KEY_1" \
+  --issuer-key "$KID_2=$PUBLIC_KEY_2" --json
+```
+
+Each binding uses a key ID and hexadecimal public key obtained through a
+trusted channel. Without those bindings, status reports unverified evidence
+and zero authenticated quorum signers. The command verifies every attached
+signature, the selected zone, and the canonical content hash of the exact head
+entry before trusting its freshness. A mismatched or future-dated entry cannot
+produce a fresh checkpoint. A trusted head without event evidence has unknown
+freshness. These results remain artifact-backed and do not prove live mesh
+replication. `fwc doctor audit --audit-head ... --audit-events ...` accepts the
+same bindings through repeatable `--audit-issuer-key KID=PUBKEY_HEX` options.
+
 ### Replay an operation from history
 
 `fwc replay` (also `fwc clone`) can execute a new invocation through the selected

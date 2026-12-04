@@ -6,6 +6,8 @@ use std::process::{Command, Output};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use fcp_audit::{AuditEntry, AuditEntryBuilder, ChainHead, HeadSignature};
+use fcp_crypto::Ed25519SigningKey;
 use serde_json::{Value, json};
 
 fn run_fwc(args: &[&str]) -> Output {
@@ -783,60 +785,107 @@ fn a_fenced_host_keeps_existing_stale_or_missing_chain_status() {
     }
 }
 
-#[test]
-fn signed_head_status_derives_quorum_from_attached_signatures() {
+fn artifact_signer_binding(key: &Ed25519SigningKey) -> String {
+    format!(
+        "{}={}",
+        key.key_id().to_hex(),
+        hex::encode(key.verifying_key().to_bytes())
+    )
+}
+
+fn sign_artifact_head(head: &mut ChainHead, keys: &[Ed25519SigningKey]) {
+    head.signature_count = u32::try_from(keys.len()).expect("signer count fits");
+    let transcript = head.signing_bytes();
+    head.signatures = keys
+        .iter()
+        .map(|key| HeadSignature {
+            issuer_kid: key.key_id().to_hex(),
+            signature: key.sign(&transcript).to_bytes().to_vec(),
+        })
+        .collect();
+}
+
+fn signed_artifact_fixture() -> (ChainHead, AuditEntry, Vec<Ed25519SigningKey>) {
+    let keys = vec![
+        Ed25519SigningKey::from_bytes(&[0x42; 32]).expect("first signing key"),
+        Ed25519SigningKey::from_bytes(&[0x43; 32]).expect("second signing key"),
+    ];
+    let entry = AuditEntryBuilder::new()
+        .event_type("audit.checkpoint")
+        .actor("node-a")
+        .zone_id("z:work")
+        .seq(42)
+        .occurred_at(1_700_000_000)
+        .hlc(fcp_audit::HybridLogicalTimestamp {
+            physical_ms: 1_700_000_000_123,
+            logical: 0,
+            node_id: "node-a".to_owned(),
+        })
+        .build_with_computed_id()
+        .expect("canonical audit entry");
+    let mut head = ChainHead {
+        zone_id: entry.zone_id.clone(),
+        head_entry: entry.id.clone(),
+        head_seq: entry.seq,
+        coverage: 0.95,
+        epoch_id: "epoch-7".to_owned(),
+        signature_count: 0,
+        signatures: Vec::new(),
+    };
+    sign_artifact_head(&mut head, &keys);
+    (head, entry, keys)
+}
+
+fn run_artifact_status(
+    head: &ChainHead,
+    entry: Option<&AuditEntry>,
+    bindings: &[String],
+    zone: Option<&str>,
+    now: u64,
+) -> Output {
     let tempdir = tempfile::tempdir().expect("tempdir creates");
     let head_path = tempdir.path().join("head.json");
     let events_path = tempdir.path().join("events.json");
-    write_json(
-        &head_path,
-        &json!({
-            "zone_id": "z:work",
-            "head_entry": "entry-work-head",
-            "head_seq": 42,
-            "coverage": 0.95,
-            "epoch_id": "epoch-7",
-            "signature_count": 2,
-            "signatures": [
-                {"issuer_kid": "kid-a", "signature": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
-                {"issuer_kid": "kid-b", "signature": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
-            ]
-        }),
-    );
-    write_json(
-        &events_path,
-        &json!([
-            {
-                "id": "entry-work-head",
-                "event_type": "audit.checkpoint",
-                "severity": "info",
-                "actor": "node-a",
-                "zone_id": "z:work",
-                "seq": 42,
-                "occurred_at": 1_700_000_000,
-                "hlc": {
-                    "physical_ms": 1_700_000_000_123_u64,
-                    "logical": 0,
-                    "node_id": "node-a"
-                }
-            }
-        ]),
-    );
+    write_json(&head_path, &json!(head));
+    let mut args = vec![
+        "audit".to_owned(),
+        "chain".to_owned(),
+        "status".to_owned(),
+        "--head".to_owned(),
+        head_path.to_str().expect("head path UTF-8").to_owned(),
+        "--now-unix-secs".to_owned(),
+        now.to_string(),
+        "--max-age-seconds".to_owned(),
+        "60".to_owned(),
+        "--json".to_owned(),
+    ];
+    if let Some(entry) = entry {
+        write_json(&events_path, &json!([entry]));
+        args.extend([
+            "--events".to_owned(),
+            events_path.to_str().expect("events path UTF-8").to_owned(),
+        ]);
+    }
+    for binding in bindings {
+        args.extend(["--issuer-key".to_owned(), binding.clone()]);
+    }
+    if let Some(zone) = zone {
+        args.extend(["--zone".to_owned(), zone.to_owned()]);
+    }
+    run_fwc(&args.iter().map(String::as_str).collect::<Vec<_>>())
+}
 
-    let output = run_fwc(&[
-        "audit",
-        "chain",
-        "status",
-        "--head",
-        head_path.to_str().expect("head path UTF-8"),
-        "--events",
-        events_path.to_str().expect("events path UTF-8"),
-        "--now-unix-secs",
-        "1700000030",
-        "--max-age-seconds",
-        "60",
-        "--json",
-    ]);
+#[test]
+fn signed_head_status_verifies_trusted_quorum_and_canonical_tip() {
+    let (head, entry, keys) = signed_artifact_fixture();
+    let bindings = keys.iter().map(artifact_signer_binding).collect::<Vec<_>>();
+    let output = run_artifact_status(
+        &head,
+        Some(&entry),
+        &bindings,
+        Some("z:work"),
+        1_700_000_030,
+    );
 
     assert!(
         output.status.success(),
@@ -855,13 +904,186 @@ fn signed_head_status_derives_quorum_from_attached_signatures() {
     assert_eq!(payload["last_quorum_height"], 42);
     assert_eq!(payload["quorum_signed_checkpoints"], 1);
     assert_eq!(payload["quorum_signers"], 2);
-    assert_eq!(payload["quorum_signer_ids"], json!(["kid-a", "kid-b"]));
+    assert_eq!(
+        payload["quorum_signer_ids"],
+        json!(
+            keys.iter()
+                .map(|key| key.key_id().to_hex())
+                .collect::<Vec<_>>()
+        )
+    );
     assert_eq!(payload["producer_signature_count"], 2);
     assert_eq!(payload["signature_count_consistent"], true);
     assert_eq!(payload["quorum_freshness_secs"], 30);
     assert_eq!(payload["quorum_rotation_epoch"], "epoch-7");
     assert_eq!(payload["hlc_physical_drift_ms"], 29_877);
     assert_eq!(payload["warnings"], json!([]));
+}
+
+#[test]
+fn artifact_status_never_counts_untrusted_or_invalid_signatures() {
+    for case in [
+        "no-trust",
+        "unknown-signer",
+        "wrong-trust",
+        "tampered-signature",
+        "short-signature",
+        "long-signature",
+        "tampered-head",
+        "inconsistent-count",
+        "duplicate-signer",
+        "duplicate-signer-alias",
+        "invalid-coverage",
+    ] {
+        let (mut head, entry, keys) = signed_artifact_fixture();
+        let mut bindings = keys.iter().map(artifact_signer_binding).collect::<Vec<_>>();
+        match case {
+            "no-trust" => bindings.clear(),
+            "unknown-signer" => bindings.truncate(1),
+            "wrong-trust" => {
+                let unrelated = Ed25519SigningKey::from_bytes(&[0x44; 32]).expect("unrelated key");
+                bindings = vec![artifact_signer_binding(&unrelated)];
+            }
+            "tampered-signature" => head.signatures[0].signature[0] ^= 1,
+            "short-signature" => head.signatures[0].signature.truncate(63),
+            "long-signature" => head.signatures[0].signature.push(0),
+            "tampered-head" => head.epoch_id = "forged-epoch".to_owned(),
+            "inconsistent-count" => head.signature_count += 1,
+            "duplicate-signer" => head.signatures[1] = head.signatures[0].clone(),
+            "duplicate-signer-alias" => {
+                head.signatures[1] = head.signatures[0].clone();
+                head.signatures[1].issuer_kid = head.signatures[0].issuer_kid.to_uppercase();
+                assert_ne!(head.signatures[0].issuer_kid, head.signatures[1].issuer_kid);
+            }
+            "invalid-coverage" => {
+                head.coverage = 1.5;
+                sign_artifact_head(&mut head, &keys);
+            }
+            _ => unreachable!(),
+        }
+        let output = run_artifact_status(&head, Some(&entry), &bindings, None, 1_700_000_030);
+        assert!(output.status.success(), "{case}: {:?}", output);
+        let payload = stdout_json(&output);
+        assert_eq!(payload["status"], "degraded", "{case}: {payload}");
+        assert_eq!(payload["quorum_signed_checkpoints"], 0, "{case}");
+        assert_eq!(payload["quorum_signers"], 0, "{case}");
+        assert_eq!(payload["quorum_signer_ids"], json!([]), "{case}");
+        assert!(payload["last_quorum_height"].is_null(), "{case}");
+        assert!(payload["quorum_freshness_secs"].is_null(), "{case}");
+        assert_eq!(payload["_truth_source"], "offline", "{case}");
+        let warnings = payload["warnings"].as_array().expect("warnings array");
+        assert!(!warnings.is_empty(), "{case}");
+        if case == "no-trust" {
+            assert!(warnings.iter().any(|warning| {
+                warning
+                    .as_str()
+                    .is_some_and(|text| text.contains("unverified"))
+            }));
+        } else if case == "invalid-coverage" {
+            assert!(payload["coverage"].is_null());
+        } else {
+            assert!(
+                warnings.iter().any(|warning| {
+                    warning
+                        .as_str()
+                        .is_some_and(|text| text.contains("verification failed"))
+                }),
+                "{case}: {payload}"
+            );
+        }
+    }
+}
+
+#[test]
+fn artifact_status_binds_zone_and_exact_tip_before_freshness() {
+    for case in [
+        "requested-zone",
+        "entry-zone",
+        "entry-sequence",
+        "entry-id",
+        "entry-content",
+        "future-tip",
+    ] {
+        let (mut head, mut entry, keys) = signed_artifact_fixture();
+        let bindings = keys.iter().map(artifact_signer_binding).collect::<Vec<_>>();
+        let mut zone = "z:work";
+        match case {
+            "requested-zone" => zone = "z:private",
+            "entry-zone" => entry.zone_id = "z:private".to_owned(),
+            "entry-sequence" => entry.seq += 1,
+            "entry-id" => entry.id = "different-entry-at-same-sequence".to_owned(),
+            "entry-content" => entry.occurred_at += 10,
+            "future-tip" => {
+                entry.occurred_at = 1_700_000_031;
+                entry.id = entry.computed_id().expect("future entry ID");
+                head.head_entry = entry.id.clone();
+                sign_artifact_head(&mut head, &keys);
+            }
+            _ => unreachable!(),
+        }
+        let output = run_artifact_status(&head, Some(&entry), &bindings, Some(zone), 1_700_000_030);
+        assert!(output.status.success(), "{case}: {:?}", output);
+        let payload = stdout_json(&output);
+        assert_eq!(payload["status"], "degraded", "{case}: {payload}");
+        assert_eq!(payload["quorum_signed_checkpoints"], 0, "{case}");
+        assert_eq!(payload["quorum_signers"], 0, "{case}");
+        assert!(payload["quorum_freshness_secs"].is_null(), "{case}");
+        assert!(payload["hlc_physical_drift_ms"].is_null(), "{case}");
+        assert!(
+            !payload["warnings"]
+                .as_array()
+                .expect("warnings array")
+                .is_empty(),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn authenticated_artifact_status_preserves_unknown_and_stale_freshness() {
+    let (head, entry, keys) = signed_artifact_fixture();
+    let bindings = keys.iter().map(artifact_signer_binding).collect::<Vec<_>>();
+    for (age, status) in [
+        (60, "fresh"),
+        (61, "stale"),
+        (240, "stale"),
+        (241, "degraded"),
+    ] {
+        let output = run_artifact_status(
+            &head,
+            Some(&entry),
+            &bindings,
+            None,
+            entry.occurred_at + age,
+        );
+        assert!(output.status.success());
+        let payload = stdout_json(&output);
+        assert_eq!(payload["status"], status, "age {age}: {payload}");
+        assert_eq!(payload["quorum_signed_checkpoints"], 1);
+        assert_eq!(payload["quorum_freshness_secs"], age);
+    }
+    let output = run_artifact_status(&head, None, &bindings, None, 1_700_000_030);
+    assert!(output.status.success());
+    let payload = stdout_json(&output);
+    assert_eq!(payload["status"], "stale");
+    assert_eq!(payload["quorum_signed_checkpoints"], 1);
+    assert!(payload["quorum_freshness_secs"].is_null());
+    assert!(payload["hlc_physical_drift_ms"].is_null());
+}
+
+#[test]
+fn artifact_status_rejects_misbound_trust_configuration() {
+    let (head, entry, keys) = signed_artifact_fixture();
+    let bindings = vec![format!(
+        "{}={}",
+        keys[0].key_id().to_hex(),
+        hex::encode(keys[1].verifying_key().to_bytes())
+    )];
+    let output = run_artifact_status(&head, Some(&entry), &bindings, None, 1_700_000_030);
+    assert!(!output.status.success());
+    let payload = stdout_json(&output);
+    assert_eq!(payload["status"], "error");
+    assert!(payload.to_string().contains("derived kid"));
 }
 
 #[test]
