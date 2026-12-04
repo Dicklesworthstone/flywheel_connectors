@@ -38,6 +38,9 @@ pub const MAX_CONNECTOR_STATE_EXPORT_REQUEST_BYTES: usize = 16 * 1024;
 pub const CONNECTOR_STATE_TRANSFER_SCHEMA_VERSION: &str = "fcp.host.state-transfer.v1";
 /// Version of a read-only, exact-root replica inspection receipt.
 pub const CONNECTOR_STATE_INSPECTION_SCHEMA_VERSION: &str = "fcp.host.state-inspection.v1";
+/// Version of a read-only retained-head observation under follow authority.
+pub const CONNECTOR_STATE_FOLLOW_INSPECTION_SCHEMA_VERSION: &str =
+    "fcp.host.state-follow-inspection.v1";
 /// Inspection returns bounded metadata, never serialized state objects.
 pub const MAX_CONNECTOR_STATE_INSPECTION_RESPONSE_BYTES: usize = 16 * 1024;
 /// Version of the explicitly authorized current-root observation.
@@ -180,7 +183,9 @@ impl ConnectorStateDiscoveryRequest {
     /// Rejects oversized JSON, malformed metadata and invalid resource limits.
     pub fn from_json(json: &str) -> HostResult<Self> {
         if json.len() > MAX_CONNECTOR_STATE_EXPORT_REQUEST_BYTES {
-            return Err(invalid("connector-state discovery request exceeds its wire limit"));
+            return Err(invalid(
+                "connector-state discovery request exceeds its wire limit",
+            ));
         }
         let request: Self = serde_json::from_str(json)
             .map_err(|_| invalid("connector-state discovery request is malformed"))?;
@@ -407,7 +412,103 @@ impl ConnectorStateInspectionResponse {
             || !self.replica_only
             || !counts_valid
         {
-            return Err(invalid("connector-state inspection receipt does not match its request"));
+            return Err(invalid(
+                "connector-state inspection receipt does not match its request",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Protected read-only discovery of the locally retained head in one scope.
+///
+/// An independent local import-follow grant is required. The named donor only
+/// selects that grant: it is never looked up or contacted, even if unavailable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorStateFollowInspectionRequest {
+    /// Exact follow authority whose retained replica should be inspected.
+    pub inspect_follow: ConnectorStateSyncRequest,
+}
+
+impl ConnectorStateFollowInspectionRequest {
+    /// Encode a bounded read-only command that cannot be mistaken for a sync.
+    ///
+    /// # Errors
+    /// Rejects invalid metadata, invalid limits and oversized request wrappers.
+    pub fn to_json(&self) -> HostResult<String> {
+        validate_metadata(&self.inspect_follow.peer_node)?;
+        self.inspect_follow.request.validate()?;
+        bounded_json(self, MAX_CONNECTOR_STATE_EXPORT_REQUEST_BYTES)
+    }
+}
+
+/// Result of a bounded fresh catalog observation, never an import outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectorStateFollowInspectionStatus {
+    /// One comparable retained head and its complete ancestry were verified.
+    Verified,
+    /// The bounded catalog contained no root for the requested scope.
+    /// An already admitted import may still publish one after this observation.
+    NoRetainedRoot,
+}
+
+/// Metadata from inspecting a retained replica without knowing its root hash.
+///
+/// The root is the head selected from the observed catalog. A later concurrent
+/// publication can advance it. This is not a donor-head, durability, mesh quorum,
+/// live-activation or prior-attempt-settlement claim, and neither status permits
+/// an automatic retry of an uncertain import. No state payloads are returned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorStateFollowInspectionResponse {
+    /// Always CONNECTOR_STATE_FOLLOW_INSPECTION_SCHEMA_VERSION.
+    pub schema_version: String,
+    /// Exact peer, import-follow grant, scope and bounds for this observation.
+    pub request: ConnectorStateSyncRequest,
+    /// Verified observed head, or absence in the bounded catalog.
+    pub status: ConnectorStateFollowInspectionStatus,
+    /// Immutable observed root, present only for a verified history.
+    pub root_object_id: Option<ObjectId>,
+    /// Objects in the selected root's validated closure, including the root.
+    /// Other catalog entries consume discovery bounds but are not counted here.
+    pub object_count: usize,
+    /// Canonical bytes in that closure; zero only when no root was observed.
+    pub canonical_bytes: usize,
+    /// Always true: no live state was activated or selected for execution.
+    pub replica_only: bool,
+}
+
+impl ConnectorStateFollowInspectionResponse {
+    /// Bind an observation to its exact request and require consistent metadata.
+    ///
+    /// # Errors
+    /// Rejects mismatched identities, unknown schemas, inconsistent root presence
+    /// and invalid counts. The caller must authenticate its host transport.
+    pub fn validate_for(&self, request: &ConnectorStateSyncRequest) -> HostResult<()> {
+        validate_metadata(&request.peer_node)?;
+        request.request.validate()?;
+        let counts_valid = match self.status {
+            ConnectorStateFollowInspectionStatus::Verified => {
+                self.root_object_id.is_some()
+                    && self.object_count > 0
+                    && self.object_count <= request.request.limits.max_objects
+                    && self.canonical_bytes > 0
+                    && self.canonical_bytes <= request.request.limits.max_canonical_bytes
+            }
+            ConnectorStateFollowInspectionStatus::NoRetainedRoot => {
+                self.root_object_id.is_none() && self.object_count == 0 && self.canonical_bytes == 0
+            }
+        };
+        if self.schema_version != CONNECTOR_STATE_FOLLOW_INSPECTION_SCHEMA_VERSION
+            || self.request != *request
+            || !self.replica_only
+            || !counts_valid
+        {
+            return Err(invalid(
+                "connector-state follow inspection does not match its request",
+            ));
         }
         Ok(())
     }
@@ -667,7 +768,9 @@ impl ConnectorStateReplicationService {
                 .iter()
                 .any(|key| fcp_crypto::Ed25519VerifyingKey::from_bytes(key).is_err())
         {
-            return Err(invalid("invalid durable state-transfer source configuration"));
+            return Err(invalid(
+                "invalid durable state-transfer source configuration",
+            ));
         }
         let key = (ConnectorStateTransferDirection::Export, scope.clone());
         if self.stores.contains_key(&key) || self.stores.len() >= MAX_REGISTERED_STATE_STORES {
@@ -741,7 +844,9 @@ impl ConnectorStateReplicationService {
         if self.grants.contains_key(&grant.grant_id)
             || self.follow_grants.contains_key(&grant.grant_id)
         {
-            return Err(invalid("state-transfer grant identifier is already configured"));
+            return Err(invalid(
+                "state-transfer grant identifier is already configured",
+            ));
         }
         if self.grants.len().saturating_add(self.follow_grants.len()) >= MAX_STATE_TRANSFER_GRANTS {
             return Err(invalid("state-transfer grant capacity exhausted"));
@@ -866,7 +971,10 @@ impl ConnectorStateReplicationService {
             };
             let wire = bounded_json(
                 &response,
-                request.limits.max_wire_bytes.min(MAX_CONNECTOR_STATE_EXPORT_REQUEST_BYTES),
+                request
+                    .limits
+                    .max_wire_bytes
+                    .min(MAX_CONNECTOR_STATE_EXPORT_REQUEST_BYTES),
             )?;
             authority()?;
             permit.check(&self.runtime, authenticated_peer, request.limits)?;
@@ -942,21 +1050,27 @@ impl ConnectorStateReplicationService {
                 authorize_transport()
             };
             authority()?;
-            let permit = self.runtime.admit(&request.peer_node, request.request.limits)?;
+            let permit = self
+                .runtime
+                .admit(&request.peer_node, request.request.limits)?;
             let wire =
                 read_while_authorized(discover(request.request.to_json()?), &authority).await?;
             authority()?;
             if wire.len() > MAX_CONNECTOR_STATE_EXPORT_REQUEST_BYTES
                 || wire.len() > request.request.limits.max_wire_bytes
             {
-                return Err(invalid("connector-state discovery response exceeds its wire limit"));
+                return Err(invalid(
+                    "connector-state discovery response exceeds its wire limit",
+                ));
             }
             let observed: ConnectorStateDiscoveryResponse = serde_json::from_str(&wire)
                 .map_err(|_| invalid("connector-state discovery response is malformed"))?;
             if observed.schema_version != CONNECTOR_STATE_DISCOVERY_SCHEMA_VERSION
                 || observed.request != request.request
             {
-                return Err(invalid("connector-state discovery response does not match its request"));
+                return Err(invalid(
+                    "connector-state discovery response does not match its request",
+                ));
             }
             let frozen = ConnectorStatePullRequest {
                 peer_node: request.peer_node.clone(),
@@ -967,7 +1081,8 @@ impl ConnectorStateReplicationService {
             let wire = read_while_authorized(download, &authority).await?;
             // Do not wrap admitted persistence in periodic cancellation or
             // restart it on failure. Existing publication fences remain final.
-            self.import_admitted(&frozen, &wire, &authority, &permit).await
+            self.import_admitted(&frozen, &wire, &authority, &permit)
+                .await
         };
         within_recovery_budget(started, budget, operation)
             .await
@@ -1006,7 +1121,9 @@ impl ConnectorStateReplicationService {
             &request.request,
         )?;
         let store = store.shared()?;
-        let permit = self.runtime.admit(&request.peer_node, request.request.limits)?;
+        let permit = self
+            .runtime
+            .admit(&request.peer_node, request.request.limits)?;
         let result = store
             .inspect_replica_checked(
                 request.request.root_object_id,
@@ -1028,9 +1145,9 @@ impl ConnectorStateReplicationService {
                 inspection.object_count,
                 inspection.canonical_bytes,
             ),
-            Err(ConnectorStateStoreError::ObjectStore(fcp_store::ObjectStoreError::NotFound(id)))
-                if id == request.request.root_object_id =>
-            {
+            Err(ConnectorStateStoreError::ObjectStore(fcp_store::ObjectStoreError::NotFound(
+                id,
+            ))) if id == request.request.root_object_id => {
                 (ConnectorStateInspectionStatus::RootNotFound, 0, 0)
             }
             Err(error) => return Err(state_transfer_error(error)),
@@ -1050,6 +1167,124 @@ impl ConnectorStateReplicationService {
         check_grant_expiry(grant)?;
         permit.check(&self.runtime, &request.peer_node, request.request.limits)?;
         Ok(response)
+    }
+
+    /// Inspect the locally retained head under explicit import-follow authority.
+    ///
+    /// This protected operator read never resolves or contacts the donor, imports
+    /// state, updates the canonical-root cache, or activates a connector. A fresh
+    /// bounded catalog validates comparable histories and selects an immutable
+    /// root; a second bounded walk verifies that exact closure and counts it.
+    /// The catalog and closure each obey the requested object and canonical-byte
+    /// limits, independently, under one shared admission permit and a 60-second
+    /// total deadline. Catalog work includes older roots and unrelated objects.
+    /// Bodies from the catalog are released before the closure walk begins.
+    ///
+    /// Authority is checked between objects, around every await and while reads
+    /// remain pending. The response counts only the selected root's closure.
+    /// Its metadata uses the fixed inspection-response limit; max_wire_bytes
+    /// remains a conservative admission reservation, not a payload export.
+    /// No-root status describes this catalog observation, not the settlement of
+    /// an earlier uncertain import. A later publication may advance either result.
+    ///
+    /// # Errors
+    /// Rejects absent, exact-only, expired or mismatched grants, unsupported or
+    /// oversized catalogs, invalid or competing history, missing selected roots,
+    /// storage errors, admission exhaustion and total-deadline expiry.
+    pub async fn inspect_follow_replica(
+        &self,
+        request: &ConnectorStateSyncRequest,
+    ) -> HostResult<ConnectorStateFollowInspectionResponse> {
+        self.inspect_follow_replica_with_budget(request, Instant::now(), Duration::from_secs(60))
+            .await
+    }
+
+    async fn inspect_follow_replica_with_budget(
+        &self,
+        request: &ConnectorStateSyncRequest,
+        started: Instant,
+        budget: Duration,
+    ) -> HostResult<ConnectorStateFollowInspectionResponse> {
+        use crate::connector_state_recovery::{read_while_authorized, within_recovery_budget};
+
+        let operation = async {
+            let (grant, store) = self.authorize_follow(
+                ConnectorStateTransferDirection::Import,
+                &request.peer_node,
+                &request.request,
+            )?;
+            let authority = || {
+                if started.elapsed() >= budget {
+                    return Err(state_follow_inspection_deadline_error());
+                }
+                check_grant_expiry(grant)
+            };
+            authority()?;
+            let store = store.shared()?;
+            let permit = self
+                .runtime
+                .admit(&request.peer_node, request.request.limits)?;
+            let authorize_read = || {
+                authority().map_err(|_| ConnectorStateStoreError::InvalidReplica {
+                    reason: "state-follow inspection authority expired".to_owned(),
+                })
+            };
+            let root_object_id = read_while_authorized(
+                async {
+                    store
+                        .read_current_root_checked(
+                            request.request.limits.store_limits(),
+                            &authorize_read,
+                        )
+                        .await
+                        .map_err(state_transfer_error)
+                },
+                &authority,
+            )
+            .await?;
+            authority()?;
+            let (status, object_count, canonical_bytes) = if let Some(root) = root_object_id {
+                let inspection = read_while_authorized(
+                    async {
+                        store
+                            .inspect_replica_checked(
+                                root,
+                                request.request.limits.store_limits(),
+                                &authorize_read,
+                            )
+                            .await
+                            .map_err(state_transfer_error)
+                    },
+                    &authority,
+                )
+                .await?;
+                (
+                    ConnectorStateFollowInspectionStatus::Verified,
+                    inspection.object_count,
+                    inspection.canonical_bytes,
+                )
+            } else {
+                (ConnectorStateFollowInspectionStatus::NoRetainedRoot, 0, 0)
+            };
+            authority()?;
+            let response = ConnectorStateFollowInspectionResponse {
+                schema_version: CONNECTOR_STATE_FOLLOW_INSPECTION_SCHEMA_VERSION.to_owned(),
+                request: request.clone(),
+                status,
+                root_object_id,
+                object_count,
+                canonical_bytes,
+                replica_only: true,
+            };
+            response.validate_for(request)?;
+            bounded_json(&response, MAX_CONNECTOR_STATE_INSPECTION_RESPONSE_BYTES)?;
+            authority()?;
+            permit.check(&self.runtime, &request.peer_node, request.request.limits)?;
+            Ok(response)
+        };
+        within_recovery_budget(started, budget, operation)
+            .await
+            .map_err(|_| state_follow_inspection_deadline_error())?
     }
 
     /// Export only a granted root for an authenticated requesting peer.
@@ -1343,7 +1578,10 @@ impl ConnectorStateReplicationService {
             || HostError::PreflightFailed("connector-state follow is not authorized".to_owned());
         // Exact grants are deliberately absent from this lookup. Possessing
         // authority for one known root cannot reveal any other current root.
-        let registered = self.follow_grants.get(&request.grant_id).ok_or_else(denied)?;
+        let registered = self
+            .follow_grants
+            .get(&request.grant_id)
+            .ok_or_else(denied)?;
         let grant = &registered.grant;
         if grant.direction != direction
             || grant.peer_node != peer
@@ -1413,6 +1651,13 @@ fn check_grant_expiry(grant: TransferAuthorization<'_>) -> HostResult<()> {
 fn state_sync_deadline_error() -> HostError {
     HostError::Unavailable(
         "state synchronization deadline elapsed; an admitted durable write may still complete"
+            .to_owned(),
+    )
+}
+
+fn state_follow_inspection_deadline_error() -> HostError {
+    HostError::Unavailable(
+        "state-follow inspection deadline elapsed; no conclusive observation was returned and this read started no import"
             .to_owned(),
     )
 }
@@ -1713,7 +1958,8 @@ mod tests {
     }
 
     fn next_follow_bundle(fixture: &Fixture) -> ConnectorStateReplicaBundle {
-        let response: ConnectorStateExportResponse = serde_json::from_str(&export(fixture)).unwrap();
+        let response: ConnectorStateExportResponse =
+            serde_json::from_str(&export(fixture)).unwrap();
         let older = response.bundle.objects[0].clone();
         let old_state: ConnectorStateObject = CanonicalSerializer::deserialize(
             &older.body,
@@ -1753,6 +1999,509 @@ mod tests {
         }
     }
 
+    type InspectionReadHook = Box<dyn Fn(usize) + Send + Sync>;
+
+    /// Only bounded catalog and body reads are valid inspection operations.
+    struct InspectionReadStore {
+        objects: Arc<MemoryObjectStore>,
+        catalogs: AtomicUsize,
+        reads: AtomicUsize,
+        stall_at_read: AtomicUsize,
+        missing_at_read: AtomicUsize,
+        after_read: std::sync::Mutex<Option<InspectionReadHook>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for InspectionReadStore {
+        async fn put(&self, _object: StoredObject) -> Result<(), fcp_store::ObjectStoreError> {
+            panic!("inspection must not publish objects")
+        }
+
+        async fn get(&self, id: &ObjectId) -> Result<StoredObject, fcp_store::ObjectStoreError> {
+            let read = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
+            if read == self.stall_at_read.load(Ordering::SeqCst) {
+                return std::future::pending().await;
+            }
+            let result = if read == self.missing_at_read.load(Ordering::SeqCst) {
+                Err(fcp_store::ObjectStoreError::NotFound(*id))
+            } else {
+                self.objects.get(id).await
+            };
+            if let Some(hook) = self.after_read.lock().unwrap().as_ref() {
+                hook(read);
+            }
+            result
+        }
+
+        async fn exists(&self, _id: &ObjectId) -> bool {
+            panic!("inspection must validate bodies rather than presence")
+        }
+
+        async fn delete(&self, _id: &ObjectId) -> Result<(), fcp_store::ObjectStoreError> {
+            panic!("inspection must not delete objects")
+        }
+
+        async fn get_header(
+            &self,
+            _id: &ObjectId,
+        ) -> Result<ObjectHeader, fcp_store::ObjectStoreError> {
+            panic!("inspection must validate complete objects")
+        }
+
+        async fn get_storage_meta(
+            &self,
+            _id: &ObjectId,
+        ) -> Result<StorageMeta, fcp_store::ObjectStoreError> {
+            panic!("inspection must not inspect retention")
+        }
+
+        async fn set_retention(
+            &self,
+            _id: &ObjectId,
+            _retention: RetentionClass,
+        ) -> Result<(), fcp_store::ObjectStoreError> {
+            panic!("inspection must not change retention")
+        }
+
+        async fn list_zone(&self, _zone: &ZoneId) -> Vec<ObjectId> {
+            panic!("inspection must use bounded catalog enumeration")
+        }
+
+        async fn list_zone_bounded(
+            &self,
+            zone: &ZoneId,
+            max_objects: usize,
+        ) -> Result<Vec<ObjectId>, fcp_store::ObjectStoreError> {
+            self.catalogs.fetch_add(1, Ordering::SeqCst);
+            self.objects.list_zone_bounded(zone, max_objects).await
+        }
+
+        async fn storage_used(&self) -> u64 {
+            self.objects.storage_used().await
+        }
+
+        async fn storage_quota(&self) -> u64 {
+            self.objects.storage_quota().await
+        }
+    }
+
+    fn inspection_read_store(fixture: &mut Fixture) -> Arc<InspectionReadStore> {
+        let observed = Arc::new(InspectionReadStore {
+            objects: Arc::new(MemoryObjectStore::new(MemoryObjectStoreConfig::default())),
+            catalogs: AtomicUsize::new(0),
+            reads: AtomicUsize::new(0),
+            stall_at_read: AtomicUsize::new(usize::MAX),
+            missing_at_read: AtomicUsize::new(usize::MAX),
+            after_read: std::sync::Mutex::new(None),
+        });
+        let objects: Arc<dyn ObjectStore> = observed.clone();
+        fixture.replica = adapter(objects);
+        fixture.recipient.stores.insert(
+            (ConnectorStateTransferDirection::Import, scope()),
+            RegisteredTransferStore::Shared(Arc::clone(&fixture.replica)),
+        );
+        observed
+    }
+
+    fn seed_inspection_store(objects: &MemoryObjectStore, bundle: &ConnectorStateReplicaBundle) {
+        for object in &bundle.objects {
+            if !run(objects.exists(&object.object_id)) {
+                run(objects.put(object.clone())).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn follow_inspection_observes_empty_and_advancing_replicas_without_mutation() {
+        let mut fixture = fixture();
+        let request = follow_request(&mut fixture);
+        let original: ConnectorStateExportResponse =
+            serde_json::from_str(&export(&fixture)).unwrap();
+        let next = next_follow_bundle(&fixture);
+        let observed = inspection_read_store(&mut fixture);
+        let empty = run(fixture.recipient.inspect_follow_replica(&request)).unwrap();
+        assert_eq!(
+            empty.status,
+            ConnectorStateFollowInspectionStatus::NoRetainedRoot
+        );
+        assert_eq!(empty.root_object_id, None);
+        assert_eq!((empty.object_count, empty.canonical_bytes), (0, 0));
+        empty.validate_for(&request).unwrap();
+        assert_eq!(observed.reads.load(Ordering::SeqCst), 0);
+
+        for bundle in [&original.bundle, &next] {
+            seed_inspection_store(&observed.objects, bundle);
+            let before = run(observed.objects.storage_used());
+            let response = run(fixture.recipient.inspect_follow_replica(&request)).unwrap();
+            response.validate_for(&request).unwrap();
+            assert_eq!(
+                response.status,
+                ConnectorStateFollowInspectionStatus::Verified
+            );
+            assert_eq!(response.root_object_id, Some(bundle.root_object_id));
+            assert_eq!(response.object_count, bundle.objects.len());
+            assert_eq!(
+                response.canonical_bytes,
+                canonical_size(bundle, limits()).unwrap()
+            );
+            assert!(response.replica_only);
+            assert_eq!(run(observed.objects.storage_used()), before);
+            let payload = serde_json::to_value(&response).unwrap();
+            for absent in [
+                "bundle",
+                "objects",
+                "state_cbor",
+                "replica_root_published",
+                "attempt_settled",
+            ] {
+                assert!(payload.get(absent).is_none(), "{absent}");
+            }
+            assert_eq!(fixture.recipient.runtime.active(), 0);
+        }
+        assert_eq!(observed.catalogs.load(Ordering::SeqCst), 3);
+        assert_eq!(fixture.donor.runtime.cache_builds_started(), 0);
+    }
+
+    #[test]
+    fn follow_inspection_bounds_the_entire_catalog_and_counts_only_selected_history() {
+        let mut fixture = fixture();
+        let mut request = follow_request(&mut fixture);
+        let exported: ConnectorStateExportResponse =
+            serde_json::from_str(&export(&fixture)).unwrap();
+        let observed = inspection_read_store(&mut fixture);
+        seed_inspection_store(&observed.objects, &exported.bundle);
+        let unrelated = stored(
+            &header(
+                SchemaId::new("test", "unrelated", semver::Version::new(1, 0, 0)),
+                Vec::new(),
+            ),
+            &"unrelated catalog body",
+        );
+        let unrelated_bytes = StoredObject::canonical_bytes(&unrelated.header, &unrelated.body)
+            .unwrap()
+            .len();
+        run(observed.objects.put(unrelated)).unwrap();
+        let closure_bytes = canonical_size(&exported.bundle, limits()).unwrap();
+        let catalog_objects = exported.bundle.objects.len() + 1;
+        let catalog_bytes = closure_bytes + unrelated_bytes;
+        request.request.limits.max_wire_bytes = 1;
+        for (objects, bytes) in [
+            (catalog_objects - 1, catalog_bytes),
+            (catalog_objects, catalog_bytes - 1),
+        ] {
+            request.request.limits.max_objects = objects;
+            request.request.limits.max_canonical_bytes = bytes;
+            assert!(run(fixture.recipient.inspect_follow_replica(&request)).is_err());
+            assert_eq!(fixture.recipient.runtime.active(), 0);
+        }
+        request.request.limits.max_objects = catalog_objects;
+        request.request.limits.max_canonical_bytes = catalog_bytes;
+        let response = run(fixture.recipient.inspect_follow_replica(&request)).unwrap();
+        response.validate_for(&request).unwrap();
+        assert_eq!(response.object_count, exported.bundle.objects.len());
+        assert_eq!(response.canonical_bytes, closure_bytes);
+        assert!(response.canonical_bytes < request.request.limits.max_canonical_bytes);
+    }
+
+    #[test]
+    fn follow_inspection_refuses_incomplete_corrupt_and_competing_histories() {
+        for damage in [
+            "missing-head",
+            "corrupt-object",
+            "untrusted-writer",
+            "fork",
+            "root-disappears",
+        ] {
+            let mut fixture = fixture();
+            let request = follow_request(&mut fixture);
+            let exported: ConnectorStateExportResponse =
+                serde_json::from_str(&export(&fixture)).unwrap();
+            let observed = inspection_read_store(&mut fixture);
+            let mut bundle = exported.bundle;
+            if damage == "missing-head" {
+                bundle
+                    .objects
+                    .retain(|object| object.object_id == bundle.root_object_id);
+            } else if damage == "corrupt-object" {
+                bundle.objects[0].body[0] ^= 1;
+            }
+            seed_inspection_store(&observed.objects, &bundle);
+            if damage == "untrusted-writer" {
+                let other = Ed25519SigningKey::from_bytes(&[0x6b; 32]).unwrap();
+                let store = FcpStoreConnectorStateStore::new(
+                    observed.clone(),
+                    key(),
+                    scope().connector_id,
+                    scope().zone_id,
+                )
+                .with_trusted_writer_keys([other.verifying_key().to_bytes()]);
+                fixture.recipient.stores.insert(
+                    (ConnectorStateTransferDirection::Import, scope()),
+                    RegisteredTransferStore::Shared(Arc::new(store)),
+                );
+            } else if damage == "fork" {
+                let mut alternate: ConnectorStateObject = CanonicalSerializer::deserialize(
+                    &bundle.objects[0].body,
+                    &FcpStoreConnectorStateStore::state_object_schema_id(),
+                )
+                .unwrap();
+                alternate.state_cbor = vec![0xa1, 0x61, b'n', 0x01];
+                alternate.sign_with(&writer()).unwrap();
+                let state = stored(&alternate.header, &alternate);
+                let root = ConnectorStateRoot {
+                    header: header(
+                        FcpStoreConnectorStateStore::root_schema_id(),
+                        vec![state.object_id],
+                    ),
+                    connector_id: scope().connector_id,
+                    instance_id: None,
+                    zone_id: scope().zone_id,
+                    model: ConnectorStateModel::SingletonWriter,
+                    head: Some(state.object_id),
+                    state_schema_version: 1,
+                };
+                run(observed.objects.put(state)).unwrap();
+                run(observed.objects.put(stored(&root.header, &root))).unwrap();
+            } else if damage == "root-disappears" {
+                // The catalog was complete; losing the selected exact root
+                // during verification must not produce an empty-store receipt.
+                observed
+                    .missing_at_read
+                    .store(bundle.objects.len() + 1, Ordering::SeqCst);
+            }
+            assert!(
+                matches!(
+                    run(fixture.recipient.inspect_follow_replica(&request)),
+                    Err(HostError::Unavailable(_))
+                ),
+                "{damage}"
+            );
+            assert_eq!(fixture.recipient.runtime.active(), 0);
+        }
+    }
+
+    #[test]
+    fn follow_inspection_requires_exact_follow_authority_before_reading_or_capacity() {
+        let mut fixture = fixture();
+        let request = follow_request(&mut fixture);
+        let observed = inspection_read_store(&mut fixture);
+        let first = fixture.recipient.runtime.admit("donor", limits()).unwrap();
+        let second = fixture.recipient.runtime.admit("donor", limits()).unwrap();
+        let original = serde_json::to_value(&request).unwrap();
+        for (pointer, replacement) in [
+            ("/peer_node", serde_json::json!("other")),
+            ("/request/grant_id", serde_json::json!("restore-state")),
+            (
+                "/request/scope/connector_id",
+                serde_json::json!("github:code:v1"),
+            ),
+            ("/request/scope/zone_id", serde_json::json!("z:private")),
+            ("/request/limits/max_objects", serde_json::json!(17)),
+        ] {
+            let mut changed = original.clone();
+            *changed.pointer_mut(pointer).unwrap() = replacement;
+            let changed: ConnectorStateSyncRequest = serde_json::from_value(changed).unwrap();
+            assert!(
+                matches!(
+                    run(fixture.recipient.inspect_follow_replica(&changed)),
+                    Err(HostError::PreflightFailed(_))
+                ),
+                "{pointer}"
+            );
+        }
+        assert!(matches!(
+            run(fixture.recipient.inspect_follow_replica(&request)),
+            Err(HostError::Unavailable(_))
+        ));
+        assert!(run(fixture.donor.inspect_follow_replica(&request)).is_err());
+        assert_eq!(observed.catalogs.load(Ordering::SeqCst), 0);
+        drop((first, second));
+        fixture.recipient.follow_grants["follow-state"]
+            .expired
+            .store(true, Ordering::Release);
+        assert!(matches!(
+            run(fixture.recipient.inspect_follow_replica(&request)),
+            Err(HostError::PreflightFailed(_))
+        ));
+        assert_eq!(fixture.recipient.runtime.active(), 0);
+        assert_eq!(observed.catalogs.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn follow_inspection_rechecks_grant_expiry_within_both_ready_read_passes() {
+        // Two catalog objects followed by a two-object exact history walk.
+        for revoke_after in 1..=4 {
+            let mut fixture = fixture();
+            let request = follow_request(&mut fixture);
+            let exported: ConnectorStateExportResponse =
+                serde_json::from_str(&export(&fixture)).unwrap();
+            let observed = inspection_read_store(&mut fixture);
+            seed_inspection_store(&observed.objects, &exported.bundle);
+            let recipient = Arc::new(fixture.recipient);
+            let weak = Arc::downgrade(&recipient);
+            *observed.after_read.lock().unwrap() = Some(Box::new(move |read| {
+                if read == revoke_after {
+                    weak.upgrade().unwrap().follow_grants["follow-state"]
+                        .expired
+                        .store(true, Ordering::Release);
+                }
+            }));
+            assert!(
+                matches!(
+                    run(recipient.inspect_follow_replica(&request)),
+                    Err(HostError::PreflightFailed(_))
+                ),
+                "read {revoke_after}"
+            );
+            assert_eq!(observed.reads.load(Ordering::SeqCst), revoke_after);
+            assert_eq!(recipient.runtime.active(), 0);
+        }
+    }
+
+    #[test]
+    fn follow_inspection_releases_admission_on_cancel_or_expiry_while_reading() {
+        for stall_at in [1, 3] {
+            for expire in [false, true] {
+                let mut fixture = fixture();
+                let request = follow_request(&mut fixture);
+                let exported: ConnectorStateExportResponse =
+                    serde_json::from_str(&export(&fixture)).unwrap();
+                let observed = inspection_read_store(&mut fixture);
+                seed_inspection_store(&observed.objects, &exported.bundle);
+                observed.stall_at_read.store(stall_at, Ordering::SeqCst);
+                run(async {
+                    let mut inspection =
+                        Box::pin(fixture.recipient.inspect_follow_replica(&request));
+                    let pending = std::future::poll_fn(|cx| {
+                        std::task::Poll::Ready(inspection.as_mut().poll(cx).is_pending())
+                    })
+                    .await;
+                    assert!(pending);
+                    assert_eq!(fixture.recipient.runtime.active(), 1);
+                    assert_eq!(observed.reads.load(Ordering::SeqCst), stall_at);
+                    if expire {
+                        fixture.recipient.follow_grants["follow-state"]
+                            .expired
+                            .store(true, Ordering::Release);
+                        assert!(matches!(
+                            inspection.await,
+                            Err(HostError::PreflightFailed(_))
+                        ));
+                    } else {
+                        drop(inspection);
+                    }
+                });
+                assert_eq!(fixture.recipient.runtime.active(), 0);
+                assert_eq!(observed.reads.load(Ordering::SeqCst), stall_at);
+            }
+        }
+    }
+
+    #[test]
+    fn follow_inspection_total_deadline_covers_pending_reads_and_admission() {
+        let mut fixture = fixture();
+        let request = follow_request(&mut fixture);
+        let exported: ConnectorStateExportResponse =
+            serde_json::from_str(&export(&fixture)).unwrap();
+        let observed = inspection_read_store(&mut fixture);
+        seed_inspection_store(&observed.objects, &exported.bundle);
+        assert!(
+            run(fixture.recipient.inspect_follow_replica_with_budget(
+                &request,
+                Instant::now(),
+                Duration::ZERO,
+            ))
+            .is_err()
+        );
+        assert_eq!(observed.catalogs.load(Ordering::SeqCst), 0);
+        observed.stall_at_read.store(1, Ordering::SeqCst);
+        let error = run(fixture.recipient.inspect_follow_replica_with_budget(
+            &request,
+            Instant::now(),
+            Duration::from_millis(20),
+        ))
+        .unwrap_err();
+        assert!(error.to_string().contains("no conclusive observation"));
+        assert_eq!(fixture.recipient.runtime.active(), 0);
+        assert!(observed.reads.load(Ordering::SeqCst) <= 1);
+    }
+
+    #[test]
+    fn follow_inspection_receipts_bind_authority_root_presence_and_counts() {
+        let mut fixture = fixture();
+        let request = follow_request(&mut fixture);
+        let empty = run(fixture.recipient.inspect_follow_replica(&request)).unwrap();
+        let wire = export(&fixture);
+        run(fixture
+            .recipient
+            .import_from_peer(&fixture.request, &wire, || Ok(())))
+        .unwrap();
+        let verified = run(fixture.recipient.inspect_follow_replica(&request)).unwrap();
+        for response in [&empty, &verified] {
+            let original = serde_json::to_value(response).unwrap();
+            for (pointer, replacement) in [
+                ("/schema_version", serde_json::json!("other")),
+                ("/request/peer_node", serde_json::json!("other")),
+                ("/request/request/grant_id", serde_json::json!("other")),
+                (
+                    "/request/request/scope/zone_id",
+                    serde_json::json!("z:private"),
+                ),
+                ("/request/request/limits/max_objects", serde_json::json!(15)),
+                ("/replica_only", serde_json::json!(false)),
+                ("/object_count", serde_json::json!(17)),
+                (
+                    "/canonical_bytes",
+                    serde_json::json!(limits().max_canonical_bytes + 1),
+                ),
+            ] {
+                let mut changed = original.clone();
+                *changed.pointer_mut(pointer).unwrap() = replacement;
+                let changed: ConnectorStateFollowInspectionResponse =
+                    serde_json::from_value(changed).unwrap();
+                assert!(changed.validate_for(&request).is_err(), "{pointer}");
+            }
+            let mut changed = response.clone();
+            changed.root_object_id = if changed.root_object_id.is_some() {
+                None
+            } else {
+                Some(fixture.request.request.root_object_id)
+            };
+            assert!(changed.validate_for(&request).is_err());
+            changed = response.clone();
+            changed.status = match changed.status {
+                ConnectorStateFollowInspectionStatus::Verified => {
+                    ConnectorStateFollowInspectionStatus::NoRetainedRoot
+                }
+                ConnectorStateFollowInspectionStatus::NoRetainedRoot => {
+                    ConnectorStateFollowInspectionStatus::Verified
+                }
+            };
+            assert!(changed.validate_for(&request).is_err());
+            let mut unexpected = original;
+            unexpected["raw_state"] = serde_json::json!("private");
+            assert!(
+                serde_json::from_value::<ConnectorStateFollowInspectionResponse>(unexpected)
+                    .is_err()
+            );
+        }
+        let command = ConnectorStateFollowInspectionRequest {
+            inspect_follow: request,
+        };
+        let wire = command.to_json().unwrap();
+        assert_eq!(
+            serde_json::from_str::<ConnectorStateFollowInspectionRequest>(&wire).unwrap(),
+            command
+        );
+        assert!(serde_json::from_str::<ConnectorStateSyncRequest>(&wire).is_err());
+        assert!(serde_json::from_str::<ConnectorStateInspectionRequest>(&wire).is_err());
+        let mut ambiguous = serde_json::to_value(command).unwrap();
+        ambiguous["sync"] = serde_json::json!({});
+        assert!(
+            serde_json::from_value::<ConnectorStateFollowInspectionRequest>(ambiguous).is_err()
+        );
+    }
+
     #[test]
     fn follow_authority_is_explicit_and_cannot_reinterpret_exact_grants() {
         let mut fixture = fixture();
@@ -1761,19 +2510,27 @@ mod tests {
             scope: scope(),
             limits: limits(),
         };
-        assert!(run(fixture.donor.discover_for_peer(
-            "recipient", &exact_discovery.to_json().unwrap(), || Ok(()),
-        )).is_err());
+        assert!(
+            run(fixture.donor.discover_for_peer(
+                "recipient",
+                &exact_discovery.to_json().unwrap(),
+                || Ok(()),
+            ))
+            .is_err()
+        );
         let exact_sync = ConnectorStateSyncRequest {
             peer_node: "donor".to_owned(),
             request: exact_discovery,
         };
-        assert!(run(fixture.recipient.sync_from_peer(
-            &exact_sync,
-            |_| async { panic!("an exact-root grant must not discover state") },
-            |_| async { panic!("unauthorized discovery must not fetch pages") },
-            || Ok(()),
-        )).is_err());
+        assert!(
+            run(fixture.recipient.sync_from_peer(
+                &exact_sync,
+                |_| async { panic!("an exact-root grant must not discover state") },
+                |_| async { panic!("unauthorized discovery must not fetch pages") },
+                || Ok(()),
+            ))
+            .is_err()
+        );
         let request = follow_request(&mut fixture);
         let mut collision = fixture.donor.follow_grants["follow-state"].grant.clone();
         collision.grant_id = "restore-state".to_owned();
@@ -1782,7 +2539,10 @@ mod tests {
         exact_collision.grant_id = "follow-state".to_owned();
         assert!(fixture.donor.add_grant(exact_collision).is_err());
         let mut missing_root = serde_json::to_value(&fixture.request.request).unwrap();
-        missing_root.as_object_mut().unwrap().remove("root_object_id");
+        missing_root
+            .as_object_mut()
+            .unwrap()
+            .remove("root_object_id");
         assert!(serde_json::from_value::<ConnectorStateExportRequest>(missing_root).is_err());
         assert!(fixture.recipient.validate_sync(&request).is_ok());
         let original = serde_json::to_value(&request).unwrap();
@@ -1795,7 +2555,10 @@ mod tests {
             let mut changed = original.clone();
             *changed.pointer_mut(pointer).unwrap() = replacement;
             let changed: ConnectorStateSyncRequest = serde_json::from_value(changed).unwrap();
-            assert!(fixture.recipient.validate_sync(&changed).is_err(), "{pointer}");
+            assert!(
+                fixture.recipient.validate_sync(&changed).is_err(),
+                "{pointer}"
+            );
         }
         assert_eq!(fixture.recipient.runtime.active(), 0);
     }
@@ -1815,32 +2578,53 @@ mod tests {
         let retained = run(fixture.recipient.sync_from_peer(
             &request,
             |wire| async move {
-                let observed = donor.discover_for_peer("recipient", &wire, || Ok(())).await?;
-                source.import_replica(next, limits().store_limits()).await.unwrap().unwrap();
+                let observed = donor
+                    .discover_for_peer("recipient", &wire, || Ok(()))
+                    .await?;
+                source
+                    .import_replica(next, limits().store_limits())
+                    .await
+                    .unwrap()
+                    .unwrap();
                 Ok(observed)
             },
             |wire| async move {
-                donor.export_transfer_for_peer("recipient", &wire, || Ok(())).await
+                donor
+                    .export_transfer_for_peer("recipient", &wire, || Ok(()))
+                    .await
             },
             || Ok(()),
-        )).unwrap();
-        assert_eq!(retained.root_object_id, fixture.request.request.root_object_id);
+        ))
+        .unwrap();
+        assert_eq!(
+            retained.root_object_id,
+            fixture.request.request.root_object_id
+        );
         assert!(retained.replica_root_published && retained.replica_only);
-        assert_eq!(run(fixture.replica.read_root()).unwrap().unwrap().0, retained.root_object_id);
+        assert_eq!(
+            run(fixture.replica.read_root()).unwrap().unwrap().0,
+            retained.root_object_id
+        );
         for advances in [true, false] {
             let retained = run(fixture.recipient.sync_from_peer(
                 &request,
                 |wire| async move { donor.discover_for_peer("recipient", &wire, || Ok(())).await },
                 |wire| async move {
-                    donor.export_transfer_for_peer("recipient", &wire, || Ok(())).await
+                    donor
+                        .export_transfer_for_peer("recipient", &wire, || Ok(()))
+                        .await
                 },
                 || Ok(()),
-            )).unwrap();
+            ))
+            .unwrap();
             assert_eq!(retained.root_object_id, next_root);
             assert_eq!(retained.replica_root_published, advances);
             assert!(retained.replica_only);
         }
-        assert_eq!(run(fixture.replica.read_root()).unwrap().unwrap().0, next_root);
+        assert_eq!(
+            run(fixture.replica.read_root()).unwrap().unwrap().0,
+            next_root
+        );
         assert_eq!(fixture.recipient.runtime.active(), 0);
         assert_eq!(fixture.donor.runtime.active(), 0);
     }
@@ -1864,12 +2648,16 @@ mod tests {
             let mut response = original.clone();
             *response.pointer_mut(pointer).unwrap() = replacement;
             let wire = response.to_string();
-            assert!(run(fixture.recipient.sync_from_peer(
-                &request,
-                |_| async { Ok(wire) },
-                |_| async { panic!("mismatched observation must not fetch pages") },
-                || Ok(()),
-            )).is_err(), "{pointer}");
+            assert!(
+                run(fixture.recipient.sync_from_peer(
+                    &request,
+                    |_| async { Ok(wire) },
+                    |_| async { panic!("mismatched observation must not fetch pages") },
+                    || Ok(()),
+                ))
+                .is_err(),
+                "{pointer}"
+            );
         }
         assert!(run(fixture.replica.read_root()).unwrap().is_none());
         assert_eq!(fixture.recipient.runtime.active(), 0);
@@ -1887,7 +2675,9 @@ mod tests {
             let result = run(fixture.recipient.sync_from_peer(
                 &request,
                 |wire| async move {
-                    let observed = donor.discover_for_peer("recipient", &wire, || Ok(())).await?;
+                    let observed = donor
+                        .discover_for_peer("recipient", &wire, || Ok(()))
+                        .await?;
                     if expire_grant {
                         grant.expired.store(true, Ordering::Release);
                     } else {
@@ -1914,26 +2704,34 @@ mod tests {
     fn follow_sync_uses_one_budget_and_fences_revocation_before_publication() {
         let mut fixture = fixture();
         let request = follow_request(&mut fixture);
-        assert!(run(fixture.recipient.sync_with_budget(
-            &request,
-            |_| async { panic!("exhausted budget must not discover") },
-            |_| async { panic!("exhausted budget must not fetch pages") },
-            || Ok(()),
-            Instant::now(),
-            Duration::ZERO,
-        )).is_err());
+        assert!(
+            run(fixture.recipient.sync_with_budget(
+                &request,
+                |_| async { panic!("exhausted budget must not discover") },
+                |_| async { panic!("exhausted budget must not fetch pages") },
+                || Ok(()),
+                Instant::now(),
+                Duration::ZERO,
+            ))
+            .is_err()
+        );
         let donor = &fixture.donor;
         let grant = &fixture.recipient.follow_grants["follow-state"];
-        assert!(run(fixture.recipient.sync_from_peer(
-            &request,
-            |wire| async move { donor.discover_for_peer("recipient", &wire, || Ok(())).await },
-            |wire| async move {
-                let page = donor.export_transfer_for_peer("recipient", &wire, || Ok(())).await?;
-                grant.expired.store(true, Ordering::Release);
-                Ok(page)
-            },
-            || Ok(()),
-        )).is_err());
+        assert!(
+            run(fixture.recipient.sync_from_peer(
+                &request,
+                |wire| async move { donor.discover_for_peer("recipient", &wire, || Ok(())).await },
+                |wire| async move {
+                    let page = donor
+                        .export_transfer_for_peer("recipient", &wire, || Ok(()))
+                        .await?;
+                    grant.expired.store(true, Ordering::Release);
+                    Ok(page)
+                },
+                || Ok(()),
+            ))
+            .is_err()
+        );
         assert!(run(fixture.replica.read_root()).unwrap().is_none());
         assert_eq!(fixture.recipient.runtime.active(), 0);
         assert_eq!(fixture.donor.runtime.active(), 0);
@@ -1943,7 +2741,10 @@ mod tests {
     fn inspection_missing_root_is_read_only_and_does_not_contact_the_donor() {
         let fixture = fixture();
         let response = run(fixture.recipient.inspect_replica(&fixture.request)).unwrap();
-        assert_eq!(response.status, ConnectorStateInspectionStatus::RootNotFound);
+        assert_eq!(
+            response.status,
+            ConnectorStateInspectionStatus::RootNotFound
+        );
         assert_eq!((response.object_count, response.canonical_bytes), (0, 0));
         response.validate_for(&fixture.request).unwrap();
         assert!(response.replica_only);
@@ -1956,9 +2757,10 @@ mod tests {
     fn inspection_revalidates_retained_history_without_a_publication_claim() {
         let fixture = fixture();
         let wire = export(&fixture);
-        let retained = run(fixture.recipient.import_from_peer(
-            &fixture.request, &wire, || Ok(()),
-        )).unwrap();
+        let retained = run(fixture
+            .recipient
+            .import_from_peer(&fixture.request, &wire, || Ok(())))
+        .unwrap();
         for _ in 0..2 {
             let response = run(fixture.recipient.inspect_replica(&fixture.request)).unwrap();
             assert_eq!(response.status, ConnectorStateInspectionStatus::Verified);
@@ -1966,10 +2768,22 @@ mod tests {
             assert_eq!(response.canonical_bytes, retained.canonical_bytes);
             response.validate_for(&fixture.request).unwrap();
             let value = serde_json::to_value(&response).unwrap();
-            for absent in ["bundle", "objects", "state_cbor", "current_root", "replica_root_published"] {
-                assert!(value.get(absent).is_none(), "unexpected claim or state field: {absent}");
+            for absent in [
+                "bundle",
+                "objects",
+                "state_cbor",
+                "current_root",
+                "replica_root_published",
+            ] {
+                assert!(
+                    value.get(absent).is_none(),
+                    "unexpected claim or state field: {absent}"
+                );
             }
-            assert_eq!(run(fixture.replica.read_root()).unwrap().unwrap().0, retained.root_object_id);
+            assert_eq!(
+                run(fixture.replica.read_root()).unwrap().unwrap().0,
+                retained.root_object_id
+            );
             assert_eq!(fixture.recipient.runtime.active(), 0);
         }
     }
@@ -1977,12 +2791,17 @@ mod tests {
     #[test]
     fn inspection_incomplete_ancestry_is_an_error_not_a_missing_root_receipt() {
         let mut fixture = fixture();
-        let response: ConnectorStateExportResponse = serde_json::from_str(&export(&fixture)).unwrap();
+        let response: ConnectorStateExportResponse =
+            serde_json::from_str(&export(&fixture)).unwrap();
         let objects = Arc::new(MemoryObjectStore::new(MemoryObjectStoreConfig::default()));
         // Stage only the authenticated root. Its head is absent, as can happen
         // with damaged storage; presence of a root alone is not verification.
-        let root = response.bundle.objects.into_iter()
-            .find(|object| object.object_id == fixture.request.request.root_object_id).unwrap();
+        let root = response
+            .bundle
+            .objects
+            .into_iter()
+            .find(|object| object.object_id == fixture.request.request.root_object_id)
+            .unwrap();
         run(objects.put(root)).unwrap();
         fixture.recipient.stores.insert(
             (ConnectorStateTransferDirection::Import, scope()),
@@ -1996,21 +2815,26 @@ mod tests {
     #[test]
     fn inspection_requires_pinned_writers_even_for_locally_present_objects() {
         let mut fixture = fixture();
-        let response: ConnectorStateExportResponse = serde_json::from_str(&export(&fixture)).unwrap();
+        let response: ConnectorStateExportResponse =
+            serde_json::from_str(&export(&fixture)).unwrap();
         let objects = Arc::new(MemoryObjectStore::new(MemoryObjectStoreConfig::default()));
         for object in response.bundle.objects {
             run(objects.put(object)).unwrap();
         }
         let other = Ed25519SigningKey::from_bytes(&[0x6b; 32]).unwrap();
-        let untrusted = FcpStoreConnectorStateStore::new(
-            objects, key(), scope().connector_id, scope().zone_id,
-        ).with_trusted_writer_keys([other.verifying_key().to_bytes()]);
+        let untrusted =
+            FcpStoreConnectorStateStore::new(objects, key(), scope().connector_id, scope().zone_id)
+                .with_trusted_writer_keys([other.verifying_key().to_bytes()]);
         fixture.recipient.stores.insert(
             (ConnectorStateTransferDirection::Import, scope()),
             RegisteredTransferStore::Shared(Arc::new(untrusted)),
         );
         let error = run(fixture.recipient.inspect_replica(&fixture.request)).unwrap_err();
-        assert!(error.to_string().contains("state writer authentication failed"));
+        assert!(
+            error
+                .to_string()
+                .contains("state writer authentication failed")
+        );
         assert_eq!(fixture.recipient.runtime.active(), 0);
     }
 
@@ -2019,22 +2843,34 @@ mod tests {
         let fixture = fixture();
         let first = fixture.recipient.runtime.admit("donor", limits()).unwrap();
         let second = fixture.recipient.runtime.admit("donor", limits()).unwrap();
-        assert!(matches!(run(fixture.recipient.inspect_replica(&fixture.request)),
-            Err(HostError::Unavailable(_))));
+        assert!(matches!(
+            run(fixture.recipient.inspect_replica(&fixture.request)),
+            Err(HostError::Unavailable(_))
+        ));
         let mut wrong = fixture.request.clone();
         wrong.request.root_object_id = ObjectId::from_bytes([0xff; 32]);
-        assert!(matches!(run(fixture.recipient.inspect_replica(&wrong)),
-            Err(HostError::PreflightFailed(_))));
+        assert!(matches!(
+            run(fixture.recipient.inspect_replica(&wrong)),
+            Err(HostError::PreflightFailed(_))
+        ));
         wrong = fixture.request.clone();
         wrong.peer_node = "other-peer".to_owned();
-        assert!(matches!(run(fixture.recipient.inspect_replica(&wrong)),
-            Err(HostError::PreflightFailed(_))));
-        assert!(run(fixture.donor.inspect_replica(&fixture.request)).is_err(),
-            "an export-only registration is not a retained-replica read grant");
+        assert!(matches!(
+            run(fixture.recipient.inspect_replica(&wrong)),
+            Err(HostError::PreflightFailed(_))
+        ));
+        assert!(
+            run(fixture.donor.inspect_replica(&fixture.request)).is_err(),
+            "an export-only registration is not a retained-replica read grant"
+        );
         drop((first, second));
-        fixture.recipient.grants["restore-state"].expired.store(true, Ordering::Release);
-        assert!(matches!(run(fixture.recipient.inspect_replica(&fixture.request)),
-            Err(HostError::PreflightFailed(_))));
+        fixture.recipient.grants["restore-state"]
+            .expired
+            .store(true, Ordering::Release);
+        assert!(matches!(
+            run(fixture.recipient.inspect_replica(&fixture.request)),
+            Err(HostError::PreflightFailed(_))
+        ));
         assert_eq!(fixture.recipient.runtime.active(), 0);
         assert!(run(fixture.replica.read_root()).unwrap().is_none());
     }
@@ -2043,17 +2879,18 @@ mod tests {
     fn ready_export_rechecks_transport_within_its_object_walk() {
         let fixture = fixture();
         let checks = AtomicUsize::new(0);
-        let result = run(fixture.donor.export_for_peer(
-            "recipient",
-            &fixture.request.request,
-            || {
-                if checks.fetch_add(1, Ordering::SeqCst) >= 5 {
-                    Err(HostError::PreflightFailed("fixture transport revoked".to_owned()))
-                } else {
-                    Ok(())
-                }
-            },
-        ));
+        let result =
+            run(fixture
+                .donor
+                .export_for_peer("recipient", &fixture.request.request, || {
+                    if checks.fetch_add(1, Ordering::SeqCst) >= 5 {
+                        Err(HostError::PreflightFailed(
+                            "fixture transport revoked".to_owned(),
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }));
         // The former export performed only four transport checks, all outside
         // its ancestry walk, and would incorrectly return this export as allowed.
         assert!(matches!(result, Err(HostError::PreflightFailed(_))));
@@ -2067,9 +2904,10 @@ mod tests {
         let state = fcp_cbor::to_canonical_cbor(&vec![7u64; 4096]).unwrap();
         let fixture = fixture_with_state(state, limits());
         let wire = export(&fixture);
-        let retained = run(fixture.recipient.import_from_peer(
-            &fixture.request, &wire, || Ok(()),
-        )).unwrap();
+        let retained = run(fixture
+            .recipient
+            .import_from_peer(&fixture.request, &wire, || Ok(())))
+        .unwrap();
         let mut request = fixture.request.clone();
         request.request.limits.max_objects = retained.object_count;
         request.request.limits.max_canonical_bytes = retained.canonical_bytes;
@@ -2095,8 +2933,10 @@ mod tests {
         let old_response: ConnectorStateExportResponse = serde_json::from_str(&old_wire).unwrap();
         let old_state_object = old_response.bundle.objects[0].clone();
         let old_state: ConnectorStateObject = CanonicalSerializer::deserialize(
-            &old_state_object.body, &FcpStoreConnectorStateStore::state_object_schema_id(),
-        ).unwrap();
+            &old_state_object.body,
+            &FcpStoreConnectorStateStore::state_object_schema_id(),
+        )
+        .unwrap();
         let next_lease = ObjectId::from_bytes([0x18; 32]);
         let mut next_state = ConnectorStateObject {
             header: header(
@@ -2129,27 +2969,45 @@ mod tests {
             root_object_id: next_root_id,
             objects: vec![old_state_object, next_state_object, next_root_object],
         };
-        run(fixture.replica.import_replica(newer, limits().store_limits())).unwrap().unwrap();
+        run(fixture
+            .replica
+            .import_replica(newer, limits().store_limits()))
+        .unwrap()
+        .unwrap();
         // An ancestry bundle includes its state objects, not earlier root
         // envelopes. The requested historical root is therefore absent here.
         assert_eq!(
-            run(fixture.recipient.inspect_replica(&fixture.request)).unwrap().status,
+            run(fixture.recipient.inspect_replica(&fixture.request))
+                .unwrap()
+                .status,
             ConnectorStateInspectionStatus::RootNotFound,
         );
-        let receipt = run(fixture.recipient.import_from_peer(
-            &fixture.request, &old_wire, || Ok(()),
-        )).unwrap();
-        assert_eq!(receipt.root_object_id, fixture.request.request.root_object_id);
-        assert!(!receipt.replica_root_published, "historical retention must not advertise an advance");
+        let receipt = run(fixture
+            .recipient
+            .import_from_peer(&fixture.request, &old_wire, || Ok(())))
+        .unwrap();
+        assert_eq!(
+            receipt.root_object_id,
+            fixture.request.request.root_object_id
+        );
+        assert!(
+            !receipt.replica_root_published,
+            "historical retention must not advertise an advance"
+        );
         assert!(receipt.replica_only);
         let inspected = run(fixture.recipient.inspect_replica(&fixture.request)).unwrap();
         assert_eq!(inspected.status, ConnectorStateInspectionStatus::Verified);
         assert_eq!(inspected.object_count, receipt.object_count);
         assert_eq!(inspected.canonical_bytes, receipt.canonical_bytes);
-        assert_eq!(run(fixture.replica.read_root()).unwrap().unwrap().0, next_root_id);
         assert_eq!(
-            run(fixture.replica.export_replica(receipt.root_object_id, limits().store_limits()))
-                .unwrap(),
+            run(fixture.replica.read_root()).unwrap().unwrap().0,
+            next_root_id
+        );
+        assert_eq!(
+            run(fixture
+                .replica
+                .export_replica(receipt.root_object_id, limits().store_limits()))
+            .unwrap(),
             old_response.bundle,
         );
     }
@@ -2158,9 +3016,10 @@ mod tests {
     fn inspection_enforces_exact_object_and_canonical_budgets_without_exporting_state() {
         let fixture = fixture();
         let wire = export(&fixture);
-        let retained = run(fixture.recipient.import_from_peer(
-            &fixture.request, &wire, || Ok(()),
-        )).unwrap();
+        let retained = run(fixture
+            .recipient
+            .import_from_peer(&fixture.request, &wire, || Ok(())))
+        .unwrap();
         let mut exact = fixture.request.clone();
         exact.request.limits.max_objects = retained.object_count;
         exact.request.limits.max_canonical_bytes = retained.canonical_bytes;
@@ -2176,7 +3035,10 @@ mod tests {
         too_small.request.limits.max_canonical_bytes -= 1;
         assert!(run(fixture.recipient.inspect_replica(&too_small)).is_err());
         assert_eq!(fixture.recipient.runtime.active(), 0);
-        assert_eq!(run(fixture.replica.read_root()).unwrap().unwrap().0, retained.root_object_id);
+        assert_eq!(
+            run(fixture.replica.read_root()).unwrap().unwrap().0,
+            retained.root_object_id
+        );
     }
 
     #[test]
@@ -2187,9 +3049,18 @@ mod tests {
         for (pointer, replacement) in [
             ("/schema_version", serde_json::json!("other")),
             ("/request/peer_node", serde_json::json!("other-peer")),
-            ("/request/request/grant_id", serde_json::json!("other-grant")),
-            ("/request/request/root_object_id", serde_json::json!("f".repeat(64))),
-            ("/request/request/scope/zone_id", serde_json::json!("z:private")),
+            (
+                "/request/request/grant_id",
+                serde_json::json!("other-grant"),
+            ),
+            (
+                "/request/request/root_object_id",
+                serde_json::json!("f".repeat(64)),
+            ),
+            (
+                "/request/request/scope/zone_id",
+                serde_json::json!("z:private"),
+            ),
             ("/request/request/limits/max_objects", serde_json::json!(15)),
             ("/status", serde_json::json!("verified")),
             ("/object_count", serde_json::json!(1)),
@@ -2198,7 +3069,8 @@ mod tests {
         ] {
             let mut changed = original.clone();
             *changed.pointer_mut(pointer).unwrap() = replacement;
-            let changed: ConnectorStateInspectionResponse = serde_json::from_value(changed).unwrap();
+            let changed: ConnectorStateInspectionResponse =
+                serde_json::from_value(changed).unwrap();
             assert!(changed.validate_for(&fixture.request).is_err(), "{pointer}");
         }
         let mut unexpected = original;
@@ -2209,9 +3081,14 @@ mod tests {
     #[test]
     fn inspection_command_cannot_be_decoded_as_a_mutating_pull() {
         let fixture = fixture();
-        let inspection = ConnectorStateInspectionRequest { inspect: fixture.request };
+        let inspection = ConnectorStateInspectionRequest {
+            inspect: fixture.request,
+        };
         let wire = inspection.to_json().unwrap();
-        assert_eq!(serde_json::from_str::<ConnectorStateInspectionRequest>(&wire).unwrap(), inspection);
+        assert_eq!(
+            serde_json::from_str::<ConnectorStateInspectionRequest>(&wire).unwrap(),
+            inspection
+        );
         assert!(serde_json::from_str::<ConnectorStatePullRequest>(&wire).is_err());
         let mut changed = serde_json::to_value(&inspection).unwrap();
         changed["candidates"] = serde_json::json!([]);
@@ -2768,7 +3645,11 @@ mod tests {
     fn parallel_paged_recovery_preserves_authentication_and_one_import_reservation() {
         let mut fixture = large_fixture();
         fixture.recipient = fixture.recipient.with_page_concurrency(2).unwrap();
-        let held = fixture.recipient.runtime.admit("donor", fixture.request.request.limits).unwrap();
+        let held = fixture
+            .recipient
+            .runtime
+            .admit("donor", fixture.request.request.limits)
+            .unwrap();
         let pages = AtomicUsize::new(0);
         let result = run(fixture.recipient.pull_paged_from_peer(
             &fixture.request,
@@ -2777,16 +3658,25 @@ mod tests {
                 async move {
                     assert_eq!(recipient.runtime.active(), 2);
                     pages.fetch_add(1, Ordering::SeqCst);
-                    donor.export_transfer_for_peer("recipient", &request_json, || Ok(())).await
+                    donor
+                        .export_transfer_for_peer("recipient", &request_json, || Ok(()))
+                        .await
                 }
             },
             || Ok(()),
-        )).unwrap();
+        ))
+        .unwrap();
         assert!(pages.load(Ordering::SeqCst) >= 3);
         assert!(result.replica_only);
         assert!(result.replica_root_published);
-        assert_eq!(result.root_object_id, fixture.request.request.root_object_id);
-        assert_eq!(run(fixture.replica.read_root()).unwrap().unwrap().0, result.root_object_id);
+        assert_eq!(
+            result.root_object_id,
+            fixture.request.request.root_object_id
+        );
+        assert_eq!(
+            run(fixture.replica.read_root()).unwrap().unwrap().0,
+            result.root_object_id
+        );
         assert_eq!(fixture.donor.runtime.cache_builds_started(), 1);
         assert_eq!(fixture.donor.runtime.active(), 0);
         assert_eq!(fixture.recipient.runtime.active(), 1);
@@ -2813,9 +3703,13 @@ mod tests {
                             std::future::pending::<()>().await;
                         }
                         if offset == 2 * 48 * 1024 {
-                            return Err(HostError::Unavailable("fixture later page failed".to_owned()));
+                            return Err(HostError::Unavailable(
+                                "fixture later page failed".to_owned(),
+                            ));
                         }
-                        donor.export_transfer_for_peer("recipient", &request_json, || Ok(())).await
+                        donor
+                            .export_transfer_for_peer("recipient", &request_json, || Ok(()))
+                            .await
                     }
                 },
                 || Ok(()),
@@ -2823,7 +3717,11 @@ mod tests {
         ))
         .expect("later-page failure must cancel the hung sibling");
         assert!(result.is_err());
-        assert_eq!(attempts.load(Ordering::SeqCst), 3, "no implicit retry or later window");
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            3,
+            "no implicit retry or later window"
+        );
         assert!(run(fixture.replica.read_root()).unwrap().is_none());
         assert_eq!(fixture.recipient.runtime.active(), 0);
         assert_eq!(fixture.donor.runtime.active(), 0);
@@ -2847,16 +3745,22 @@ mod tests {
                 async move {
                     assert_eq!(recipient.runtime.active(), 1);
                     pages.fetch_add(1, Ordering::SeqCst);
-                    donor.export_transfer_for_peer("recipient", &request_json, || Ok(())).await
+                    donor
+                        .export_transfer_for_peer("recipient", &request_json, || Ok(()))
+                        .await
                 }
             },
             |_| Ok(()),
-        )).unwrap();
+        ))
+        .unwrap();
         assert!(pages.load(Ordering::SeqCst) >= 3);
         assert_eq!(result.attempts.len(), 1);
         assert!(result.replica.replica_only);
         assert!(result.replica.replica_root_published);
-        assert_eq!(result.replica.root_object_id, fixture.request.request.root_object_id);
+        assert_eq!(
+            result.replica.root_object_id,
+            fixture.request.request.root_object_id
+        );
         assert_eq!(fixture.recipient.runtime.active(), 0);
         assert_eq!(fixture.donor.runtime.active(), 0);
     }

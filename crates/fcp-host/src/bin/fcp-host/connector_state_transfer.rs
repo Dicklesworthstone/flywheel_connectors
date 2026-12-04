@@ -17,6 +17,8 @@
 //! recovery plan or its deadline, or activate a replica.
 //! The same protected operator route accepts an explicit `inspect` command for
 //! read-only verification. Inspection neither resolves nor contacts a donor.
+//! `inspect_follow` observes the local retained head under an import-follow
+//! grant, including when a lost synchronization response concealed its root.
 //! An explicit `sync` command discovers a current root under independent follow
 //! grants at both peers, then freezes that root for the existing paged import.
 //! Discovery and every page share one deadline and one pinned donor incarnation.
@@ -28,10 +30,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use fcp_host::ConnectorStateExportRequest;
 use fcp_host::mesh_routing::MeshRouter;
 use fcp_host::{
-    ConnectorStateFollowGrant, ConnectorStateInspectionRequest, ConnectorStateInspectionResponse,
-    ConnectorStatePullRequest, ConnectorStatePullResponse, ConnectorStateRecoveryRequest,
-    ConnectorStateRecoveryResponse, ConnectorStateReplicationService, ConnectorStateSyncRequest,
-    ConnectorStateTransferDirection, ConnectorStateTransferGrant, ConnectorStateTransferScope,
+    ConnectorStateFollowGrant, ConnectorStateFollowInspectionRequest,
+    ConnectorStateFollowInspectionResponse, ConnectorStateInspectionRequest,
+    ConnectorStateInspectionResponse, ConnectorStatePullRequest, ConnectorStatePullResponse,
+    ConnectorStateRecoveryRequest, ConnectorStateRecoveryResponse,
+    ConnectorStateReplicationService, ConnectorStateSyncRequest, ConnectorStateTransferDirection,
+    ConnectorStateTransferGrant, ConnectorStateTransferScope,
     MAX_CONNECTOR_STATE_RECOVERY_REQUEST_BYTES,
 };
 use fcp_store::{
@@ -157,7 +161,11 @@ fn open_service(
     require_private_ingress(bind)?;
     if config.stores.is_empty()
         || config.stores.len() > 256
-        || config.grants.len().saturating_add(config.follow_grants.len()) > 1024
+        || config
+            .grants
+            .len()
+            .saturating_add(config.follow_grants.len())
+            > 1024
     {
         return Err(invalid(
             "state-transfer configuration has an invalid store or grant count",
@@ -175,7 +183,9 @@ fn open_service(
             ));
         }
         if configured.replica_max_recovery_bytes.is_some() && !configured.retain_replica {
-            return Err(invalid("replica_max_recovery_bytes requires retain_replica"));
+            return Err(invalid(
+                "replica_max_recovery_bytes requires retain_replica",
+            ));
         }
         if configured.replica_max_recovery_bytes == Some(0) {
             return Err(invalid("replica_max_recovery_bytes must be positive"));
@@ -325,7 +335,8 @@ pub(super) fn from_env(
     let Some((path, page_concurrency)) = validate_transfer_settings(
         read_optional_trimmed_env_string(CONFIG_FILE_ENV)?,
         raw_page_concurrency,
-    )? else {
+    )?
+    else {
         return Ok(None);
     };
     if mesh.is_none() {
@@ -365,6 +376,7 @@ pub(super) fn from_env(
 #[serde(untagged)]
 pub(super) enum StatePullCommand {
     Inspection(Box<ConnectorStateInspectionRequest>),
+    FollowInspection(Box<ConnectorStateFollowInspectionRequest>),
     Sync(Box<StateSyncCommand>),
     Single(Box<ConnectorStatePullRequest>),
     Recovery(ConnectorStateRecoveryRequest),
@@ -380,6 +392,7 @@ pub(super) struct StateSyncCommand {
 #[serde(untagged)]
 pub(super) enum StatePullResponse {
     Inspection(ConnectorStateInspectionResponse),
+    FollowInspection(ConnectorStateFollowInspectionResponse),
     Single(ConnectorStatePullResponse),
     Recovery(ConnectorStateRecoveryResponse),
 }
@@ -389,18 +402,26 @@ pub(super) async fn pull_handler(
     Path(connector_id): Path<String>,
     Json(request): Json<StatePullCommand>,
 ) -> Result<Json<StatePullResponse>, (StatusCode, String)> {
-    let inspection_only = matches!(&request, StatePullCommand::Inspection(_));
+    let inspection_only = matches!(
+        &request,
+        StatePullCommand::Inspection(_) | StatePullCommand::FollowInspection(_)
+    );
     let operation = async {
         match request {
-            StatePullCommand::Inspection(request) => {
-                inspect(
-                    state.connector_state_replication.as_deref(),
-                    &connector_id,
-                    *request,
-                )
-                .await
-                .map(StatePullResponse::Inspection)
-            }
+            StatePullCommand::Inspection(request) => inspect(
+                state.connector_state_replication.as_deref(),
+                &connector_id,
+                *request,
+            )
+            .await
+            .map(StatePullResponse::Inspection),
+            StatePullCommand::FollowInspection(request) => inspect_follow(
+                state.connector_state_replication.as_deref(),
+                &connector_id,
+                *request,
+            )
+            .await
+            .map(StatePullResponse::FollowInspection),
             StatePullCommand::Single(request) => pull(&state, &connector_id, *request)
                 .await
                 .map(StatePullResponse::Single),
@@ -438,12 +459,49 @@ async fn inspect(
     request.to_json().map_err(map_host_error)?;
     let connector = parse_connector_id(connector_id)?;
     if connector != request.inspect.request.scope.connector_id {
-        return Err((StatusCode::BAD_REQUEST, "state-inspection path and scope differ".to_owned()));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "state-inspection path and scope differ".to_owned(),
+        ));
     }
     let service = service.ok_or_else(|| {
-        (StatusCode::NOT_FOUND, "connector-state transfer is not configured".to_owned())
+        (
+            StatusCode::NOT_FOUND,
+            "connector-state transfer is not configured".to_owned(),
+        )
     })?;
-    service.inspect_replica(&request.inspect).await.map_err(map_host_error)
+    service
+        .inspect_replica(&request.inspect)
+        .await
+        .map_err(map_host_error)
+}
+
+/// A follow grant permits observing advancing retained state; an exact-root
+/// grant cannot be upgraded into discovery. Like exact inspection, this helper
+/// has no donor transport and never starts or retries an import.
+async fn inspect_follow(
+    service: Option<&ConnectorStateReplicationService>,
+    connector_id: &str,
+    request: ConnectorStateFollowInspectionRequest,
+) -> Result<ConnectorStateFollowInspectionResponse, (StatusCode, String)> {
+    request.to_json().map_err(map_host_error)?;
+    let connector = parse_connector_id(connector_id)?;
+    if connector != request.inspect_follow.request.scope.connector_id {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "state-inspection path and scope differ".to_owned(),
+        ));
+    }
+    let service = service.ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            "connector-state transfer is not configured".to_owned(),
+        )
+    })?;
+    service
+        .inspect_follow_replica(&request.inspect_follow)
+        .await
+        .map_err(map_host_error)
 }
 
 async fn pull(
@@ -760,7 +818,10 @@ mod inspection_tests {
     use fcp_host::{ConnectorStateInspectionStatus, ConnectorStateTransferLimits};
     use fcp_store::{MemoryObjectStore, MemoryObjectStoreConfig};
 
-    fn fixture() -> (ConnectorStateReplicationService, ConnectorStateInspectionRequest) {
+    fn fixture() -> (
+        ConnectorStateReplicationService,
+        ConnectorStateInspectionRequest,
+    ) {
         let scope = ConnectorStateTransferScope {
             connector_id: ConnectorId::from_static("fcp.test:request-response:v1"),
             zone_id: ZoneId::work(),
@@ -774,29 +835,45 @@ mod inspection_tests {
         let writer = fcp_crypto::Ed25519SigningKey::from_bytes(&[0x5a; 32]).unwrap();
         let objects = Arc::new(MemoryObjectStore::new(MemoryObjectStoreConfig::default()));
         let replica = adapter(
-            objects, ObjectIdKey::from_bytes([42; 32]), &scope,
+            objects,
+            ObjectIdKey::from_bytes([42; 32]),
+            &scope,
             &[writer.verifying_key().to_bytes()],
         );
         let mut service = ConnectorStateReplicationService::new();
-        service.register_store(ConnectorStateTransferDirection::Import, scope.clone(), replica).unwrap();
+        service
+            .register_store(
+                ConnectorStateTransferDirection::Import,
+                scope.clone(),
+                replica,
+            )
+            .unwrap();
         let root_object_id = ObjectId::from_bytes([0x11; 32]);
-        service.add_grant(ConnectorStateTransferGrant {
-            grant_id: "inspect-root".to_owned(),
-            direction: ConnectorStateTransferDirection::Import,
-            peer_node: "node-donor".to_owned(),
-            scope: scope.clone(),
-            root_object_id,
-            expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
-            limits,
-        }).unwrap();
-        (service, ConnectorStateInspectionRequest {
-            inspect: ConnectorStatePullRequest {
+        service
+            .add_grant(ConnectorStateTransferGrant {
+                grant_id: "inspect-root".to_owned(),
+                direction: ConnectorStateTransferDirection::Import,
                 peer_node: "node-donor".to_owned(),
-                request: ConnectorStateExportRequest {
-                    grant_id: "inspect-root".to_owned(), scope, root_object_id, limits,
+                scope: scope.clone(),
+                root_object_id,
+                expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+                limits,
+            })
+            .unwrap();
+        (
+            service,
+            ConnectorStateInspectionRequest {
+                inspect: ConnectorStatePullRequest {
+                    peer_node: "node-donor".to_owned(),
+                    request: ConnectorStateExportRequest {
+                        grant_id: "inspect-root".to_owned(),
+                        scope,
+                        root_object_id,
+                        limits,
+                    },
                 },
             },
-        })
+        )
     }
 
     fn run<F: std::future::Future>(future: F) -> F::Output {
@@ -807,11 +884,15 @@ mod inspection_tests {
     fn inspection_command_is_unambiguous_and_never_decodes_as_a_pull() {
         let (_, request) = fixture();
         let value = serde_json::to_value(&request).unwrap();
-        assert!(matches!(serde_json::from_value::<StatePullCommand>(value.clone()).unwrap(),
-            StatePullCommand::Inspection(_)));
+        assert!(matches!(
+            serde_json::from_value::<StatePullCommand>(value.clone()).unwrap(),
+            StatePullCommand::Inspection(_)
+        ));
         let single = serde_json::to_value(&request.inspect).unwrap();
-        assert!(matches!(serde_json::from_value::<StatePullCommand>(single.clone()).unwrap(),
-            StatePullCommand::Single(_)));
+        assert!(matches!(
+            serde_json::from_value::<StatePullCommand>(single.clone()).unwrap(),
+            StatePullCommand::Single(_)
+        ));
         for mixed in [
             serde_json::json!({"inspect": single, "candidates": [single]}),
             serde_json::json!({"inspect": single, "peer_node": "node-donor", "request": single["request"]}),
@@ -825,11 +906,22 @@ mod inspection_tests {
     #[test]
     fn inspection_reads_only_local_replica_without_any_mesh_router() {
         let (service, request) = fixture();
-        let response = run(inspect(Some(&service), request.inspect.request.scope.connector_id.as_str(), request.clone())).unwrap();
-        assert_eq!(response.status, ConnectorStateInspectionStatus::RootNotFound);
+        let response = run(inspect(
+            Some(&service),
+            request.inspect.request.scope.connector_id.as_str(),
+            request.clone(),
+        ))
+        .unwrap();
+        assert_eq!(
+            response.status,
+            ConnectorStateInspectionStatus::RootNotFound
+        );
         response.validate_for(&request.inspect).unwrap();
         let value = serde_json::to_value(StatePullResponse::Inspection(response)).unwrap();
-        assert_eq!(value["schema_version"], fcp_host::CONNECTOR_STATE_INSPECTION_SCHEMA_VERSION);
+        assert_eq!(
+            value["schema_version"],
+            fcp_host::CONNECTOR_STATE_INSPECTION_SCHEMA_VERSION
+        );
         assert_eq!(value["status"], "root_not_found");
         assert!(value.get("attempts").is_none());
         assert!(value.get("replica_root_published").is_none());
@@ -840,10 +932,23 @@ mod inspection_tests {
     fn inspection_validates_path_and_configuration_before_reading() {
         let (service, request) = fixture();
         let wrong_path = "fcp.other:request-response:v1";
-        assert_eq!(run(inspect(None, wrong_path, request.clone())).unwrap_err().0, StatusCode::BAD_REQUEST);
-        assert_eq!(run(inspect(Some(&service), wrong_path, request.clone())).unwrap_err().0, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            run(inspect(None, wrong_path, request.clone()))
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            run(inspect(Some(&service), wrong_path, request.clone()))
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
         let path = request.inspect.request.scope.connector_id.to_string();
-        assert_eq!(run(inspect(None, &path, request)).unwrap_err().0, StatusCode::NOT_FOUND);
+        assert_eq!(
+            run(inspect(None, &path, request)).unwrap_err().0,
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[test]
@@ -884,7 +989,16 @@ mod settings_tests {
                 Some((path, expected)),
             );
         }
-        for raw in ["0", "3", "-1", "1.5", "", "  ", "18446744073709551616", "secret-marker"] {
+        for raw in [
+            "0",
+            "3",
+            "-1",
+            "1.5",
+            "",
+            "  ",
+            "18446744073709551616",
+            "secret-marker",
+        ] {
             let error = validate_transfer_settings(
                 Some("/operator/transfer.json".to_owned()),
                 Some(raw.to_owned()),

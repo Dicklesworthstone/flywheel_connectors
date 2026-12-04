@@ -207,7 +207,10 @@ fn source_fixture_objects() -> (ObjectId, Vec<ObjectId>, Vec<StoredObject>) {
 async fn seed_source(objects: &DurableObjectStore) -> (ObjectId, Vec<ObjectId>) {
     let (root, ancestry, source) = source_fixture_objects();
     for object in source {
-        objects.put(object).await.expect("persist source state and root");
+        objects
+            .put(object)
+            .await
+            .expect("persist source state and root");
     }
     (root, ancestry)
 }
@@ -308,11 +311,7 @@ impl LiveTransfer {
         Self::start_with_authority(recipient_writer, pending, false).await
     }
 
-    async fn start_with_authority(
-        recipient_writer: [u8; 32],
-        pending: bool,
-        follow: bool,
-    ) -> Self {
+    async fn start_with_authority(recipient_writer: [u8; 32], pending: bool, follow: bool) -> Self {
         let directory = tempfile::tempdir().expect("durable transfer fixture");
         let source_dir = directory.path().join("canonical-objects");
         let replica_root = directory.path().join("host-state");
@@ -334,10 +333,17 @@ impl LiveTransfer {
                 grants: if follow {
                     vec![]
                 } else {
-                    vec![grant(ConnectorStateTransferDirection::Export, "recipient", root)]
+                    vec![grant(
+                        ConnectorStateTransferDirection::Export,
+                        "recipient",
+                        root,
+                    )]
                 },
                 follow_grants: if follow {
-                    vec![follow_grant(ConnectorStateTransferDirection::Export, "recipient")]
+                    vec![follow_grant(
+                        ConnectorStateTransferDirection::Export,
+                        "recipient",
+                    )]
                 } else {
                     vec![]
                 },
@@ -348,11 +354,13 @@ impl LiveTransfer {
         let mut recipient_config = recipient_config(&replica_root, root, recipient_writer);
         if follow {
             recipient_config.grants.clear();
-            recipient_config.follow_grants =
-                vec![follow_grant(ConnectorStateTransferDirection::Import, "donor")];
+            recipient_config.follow_grants = vec![follow_grant(
+                ConnectorStateTransferDirection::Import,
+                "donor",
+            )];
         }
-        let recipient_service = open_service(recipient_config, &private_bind())
-        .expect("exclusive retained replica");
+        let recipient_service =
+            open_service(recipient_config, &private_bind()).expect("exclusive retained replica");
 
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -548,21 +556,30 @@ impl LiveTransfer {
     }
 
     fn restart_recipient(&mut self) {
+        self.restart_recipient_with_authority(false);
+    }
+
+    fn restart_recipient_with_authority(&mut self, follow: bool) {
         // The admin router is per request, so replacing this sole state drops
         // every replica writer before opening the persistent namespace again.
         self.recipient = Arc::new(AppState {
             mesh: self.recipient.mesh.clone(),
             ..(*crate::tests::cancel_route_test_state()).clone()
         });
-        let service = open_service(
-            recipient_config(
-                &self.replica_root,
-                self.request.request.root_object_id,
-                self.recipient_writer,
-            ),
-            &private_bind(),
-        )
-        .expect("recover retained replica after service restart");
+        let mut config = recipient_config(
+            &self.replica_root,
+            self.request.request.root_object_id,
+            self.recipient_writer,
+        );
+        if follow {
+            config.grants.clear();
+            config.follow_grants = vec![follow_grant(
+                ConnectorStateTransferDirection::Import,
+                "donor",
+            )];
+        }
+        let service = open_service(config, &private_bind())
+            .expect("recover retained replica after service restart");
         Arc::get_mut(&mut self.recipient)
             .expect("sole recipient state")
             .connector_state_replication = Some(Arc::new(service));
@@ -589,16 +606,23 @@ async fn follow_sync_discovers_and_advances_a_real_durable_replica_without_resta
         (Some("Bearer wrong-token"), Some("z:owner")),
         (Some("Bearer topsecret"), Some("z:work")),
     ] {
-        let response = request_pull(Arc::clone(&fixture.recipient), &body, authorization, zone).await;
+        let response =
+            request_pull(Arc::clone(&fixture.recipient), &body, authorization, zone).await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
     assert_eq!(fixture.mesh_requests.load(Ordering::SeqCst), 0);
     assert_eq!(directory_bytes(&fixture.replica_dir()), empty_replica);
     let first = request_pull(
-        Arc::clone(&fixture.recipient), &body, Some("Bearer topsecret"), Some("z:owner"),
-    ).await;
+        Arc::clone(&fixture.recipient),
+        &body,
+        Some("Bearer topsecret"),
+        Some("z:owner"),
+    )
+    .await;
     assert_eq!(first.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(first.into_body(), 16 * 1024).await.unwrap();
+    let bytes = axum::body::to_bytes(first.into_body(), 16 * 1024)
+        .await
+        .unwrap();
     let first: ConnectorStatePullResponse = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(first.root_object_id, fixture.request.request.root_object_id);
     assert!(first.replica_only && first.replica_root_published);
@@ -609,7 +633,11 @@ async fn follow_sync_discovers_and_advances_a_real_durable_replica_without_resta
     let previous = *fixture.ancestry.last().unwrap();
     let lease = ObjectId::from_bytes([0x17; 32]);
     let mut state = ConnectorStateObject {
-        header: header(FcpStoreConnectorStateStore::state_object_schema_id(), vec![lease, previous], 1_800_200_003),
+        header: header(
+            FcpStoreConnectorStateStore::state_object_schema_id(),
+            vec![lease, previous],
+            1_800_200_003,
+        ),
         connector_id: transfer_scope().connector_id,
         instance_id: None,
         zone_id: transfer_scope().zone_id,
@@ -627,7 +655,11 @@ async fn follow_sync_discovers_and_advances_a_real_durable_replica_without_resta
     let head = state.object_id;
     fixture.source.put(state).await.unwrap();
     let root = ConnectorStateRoot {
-        header: header(FcpStoreConnectorStateStore::root_schema_id(), vec![head], 1_800_200_004),
+        header: header(
+            FcpStoreConnectorStateStore::root_schema_id(),
+            vec![head],
+            1_800_200_004,
+        ),
         connector_id: transfer_scope().connector_id,
         instance_id: None,
         zone_id: transfer_scope().zone_id,
@@ -642,10 +674,16 @@ async fn follow_sync_discovers_and_advances_a_real_durable_replica_without_resta
 
     for published in [true, false] {
         let response = request_pull(
-            Arc::clone(&fixture.recipient), &body, Some("Bearer topsecret"), Some("z:owner"),
-        ).await;
+            Arc::clone(&fixture.recipient),
+            &body,
+            Some("Bearer topsecret"),
+            Some("z:owner"),
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024).await.unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024)
+            .await
+            .unwrap();
         let receipt: ConnectorStatePullResponse = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(receipt.root_object_id, next_root);
         assert_eq!(receipt.object_count, 4);
@@ -671,16 +709,28 @@ async fn exact_root_grants_cannot_be_used_for_discovery_or_sync() {
     let source = directory_bytes(&fixture.source_dir);
     let replica = directory_bytes(&fixture.replica_dir());
     let response = request_pull(
-        Arc::clone(&fixture.recipient), &json!({"sync": &request}),
-        Some("Bearer topsecret"), Some("z:owner"),
-    ).await;
+        Arc::clone(&fixture.recipient),
+        &json!({"sync": &request}),
+        Some("Bearer topsecret"),
+        Some("z:owner"),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert_eq!(fixture.mesh_requests.load(Ordering::SeqCst), 0);
     let router = fixture.recipient.mesh.as_ref().unwrap();
-    let peer = router.state_transfer_peer(&TailscaleNodeId::new("donor")).unwrap();
-    let reply = router.forward_connector_state_discover(&peer, request.request.to_json().unwrap()).await.unwrap();
+    let peer = router
+        .state_transfer_peer(&TailscaleNodeId::new("donor"))
+        .unwrap();
+    let reply = router
+        .forward_connector_state_discover(&peer, request.request.to_json().unwrap())
+        .await
+        .unwrap();
     assert_eq!(reply.status, StatusCode::FORBIDDEN.as_u16());
-    assert!(!reply.body_json.contains(&fixture.request.request.root_object_id.to_string()));
+    assert!(
+        !reply
+            .body_json
+            .contains(&fixture.request.request.root_object_id.to_string())
+    );
     assert_eq!(directory_bytes(&fixture.replica_dir()), replica);
     assert_eq!(directory_bytes(&fixture.source_dir), source);
     fixture.stop().await;
@@ -689,14 +739,163 @@ async fn exact_root_grants_cannot_be_used_for_discovery_or_sync() {
 #[test]
 fn follow_wire_never_downgrades_mixed_exact_or_inspection_authority() {
     let wire = json!({"sync": sync_request()});
-    assert!(matches!(serde_json::from_value::<StatePullCommand>(wire.clone()).unwrap(), StatePullCommand::Sync(_)));
-    for extra in ["inspect", "candidates", "peer_node", "request"] {
+    assert!(matches!(
+        serde_json::from_value::<StatePullCommand>(wire.clone()).unwrap(),
+        StatePullCommand::Sync(_)
+    ));
+    for extra in [
+        "inspect",
+        "inspect_follow",
+        "candidates",
+        "peer_node",
+        "request",
+    ] {
         let mut ambiguous = wire.clone();
         ambiguous[extra] = json!({});
         assert!(serde_json::from_value::<StatePullCommand>(ambiguous).is_err());
     }
     let mut root_override = wire;
     root_override["sync"]["request"]["root_object_id"] = json!(ObjectId::from_bytes([0x33; 32]));
+    assert!(serde_json::from_value::<StatePullCommand>(root_override).is_err());
+}
+
+#[fcp_async_core::runtime::test(flavor = "multi_thread")]
+async fn follow_inspection_recovers_retained_head_without_donor_io_or_import() {
+    let mut fixture = LiveTransfer::start_with_authority(writer_pin(), false, true).await;
+    let request = ConnectorStateFollowInspectionRequest {
+        inspect_follow: sync_request(),
+    };
+    let before = directory_bytes(&fixture.replica_dir());
+    let source = directory_bytes(&fixture.source_dir);
+    for (authorization, zone) in [
+        (None, None),
+        (Some("Bearer wrong-token"), Some("z:owner")),
+        (Some("Bearer topsecret"), Some("z:work")),
+    ] {
+        let response = request_pull(
+            Arc::clone(&fixture.recipient),
+            &request,
+            authorization,
+            zone,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+    let empty = request_pull(
+        Arc::clone(&fixture.recipient),
+        &request,
+        Some("Bearer topsecret"),
+        Some("z:owner"),
+    )
+    .await;
+    assert_eq!(empty.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(empty.into_body(), 16 * 1024)
+        .await
+        .unwrap();
+    let receipt: ConnectorStateFollowInspectionResponse = serde_json::from_slice(&bytes).unwrap();
+    receipt.validate_for(&request.inspect_follow).unwrap();
+    assert_eq!(
+        receipt.status,
+        fcp_host::ConnectorStateFollowInspectionStatus::NoRetainedRoot
+    );
+    assert_eq!(receipt.root_object_id, None);
+    assert_eq!(fixture.mesh_requests.load(Ordering::SeqCst), 0);
+    assert_eq!(directory_bytes(&fixture.replica_dir()), before);
+
+    // Model a successful synchronization whose response was lost to the
+    // operator. Inspection discovers the retained identity without another sync.
+    let synchronized = request_pull(
+        Arc::clone(&fixture.recipient),
+        &json!({"sync": sync_request()}),
+        Some("Bearer topsecret"),
+        Some("z:owner"),
+    )
+    .await;
+    assert_eq!(synchronized.status(), StatusCode::OK);
+    drop(synchronized);
+    let requests = fixture.mesh_requests.load(Ordering::SeqCst);
+    assert_eq!(requests, 2);
+    Arc::get_mut(&mut fixture.recipient).unwrap().mesh = None;
+    for restart in [false, true] {
+        if restart {
+            fixture.restart_recipient_with_authority(true);
+        }
+        let retained = directory_bytes(&fixture.replica_dir());
+        let inspected = request_pull(
+            Arc::clone(&fixture.recipient),
+            &request,
+            Some("Bearer topsecret"),
+            Some("z:owner"),
+        )
+        .await;
+        assert_eq!(inspected.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(inspected.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let receipt: ConnectorStateFollowInspectionResponse =
+            serde_json::from_slice(&bytes).unwrap();
+        receipt.validate_for(&request.inspect_follow).unwrap();
+        assert_eq!(
+            receipt.status,
+            fcp_host::ConnectorStateFollowInspectionStatus::Verified
+        );
+        assert_eq!(
+            receipt.root_object_id,
+            Some(fixture.request.request.root_object_id)
+        );
+        assert_eq!(receipt.object_count, 3);
+        assert!(receipt.replica_only);
+        assert!(fixture.recipient.registry.inventory().await.is_empty());
+        assert_eq!(fixture.mesh_requests.load(Ordering::SeqCst), requests);
+        assert_eq!(directory_bytes(&fixture.replica_dir()), retained);
+        assert_eq!(directory_bytes(&fixture.source_dir), source);
+    }
+    fixture.stop().await;
+}
+
+#[fcp_async_core::runtime::test(flavor = "multi_thread")]
+async fn follow_inspection_requires_follow_authority_and_matching_path() {
+    let fixture = LiveTransfer::start(writer_pin()).await;
+    let request = ConnectorStateFollowInspectionRequest {
+        inspect_follow: sync_request(),
+    };
+    let retained = directory_bytes(&fixture.replica_dir());
+    let response = request_pull(
+        Arc::clone(&fixture.recipient),
+        &request,
+        Some("Bearer topsecret"),
+        Some("z:owner"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let error = inspect_follow(
+        fixture.recipient.connector_state_replication.as_deref(),
+        "fcp.other:utility:1.0.0",
+        request,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.0, StatusCode::BAD_REQUEST);
+    assert_eq!(fixture.mesh_requests.load(Ordering::SeqCst), 0);
+    assert_eq!(directory_bytes(&fixture.replica_dir()), retained);
+    fixture.stop().await;
+}
+
+#[test]
+fn follow_inspection_wire_refuses_mixed_commands_and_root_overrides() {
+    let wire = json!({"inspect_follow": sync_request()});
+    assert!(matches!(
+        serde_json::from_value::<StatePullCommand>(wire.clone()).unwrap(),
+        StatePullCommand::FollowInspection(_)
+    ));
+    for extra in ["sync", "inspect", "peer_node", "request", "candidates"] {
+        let mut ambiguous = wire.clone();
+        ambiguous[extra] = json!({});
+        assert!(serde_json::from_value::<StatePullCommand>(ambiguous).is_err());
+    }
+    let mut root_override = wire;
+    root_override["inspect_follow"]["request"]["root_object_id"] =
+        json!(ObjectId::from_bytes([0x33; 32]));
     assert!(serde_json::from_value::<StatePullCommand>(root_override).is_err());
 }
 
@@ -1038,7 +1237,9 @@ async fn refreshed_donor_keeps_mac_and_recovery_limits_and_cached_exports_immuta
     source.checkpoint().await.unwrap();
     let initial_bytes = directory_bytes(&path);
     let exact_budget = initial_bytes["objects.snapshot.json"].len() as u64
-        + initial_bytes.get("objects.wal.jsonl").map_or(0, |bytes| bytes.len() as u64);
+        + initial_bytes
+            .get("objects.wal.jsonl")
+            .map_or(0, |bytes| bytes.len() as u64);
     let donor = |budget| {
         let mut store = store_config(Some(path.clone()), false, writer_pin());
         store.source_mac_key_hex = Some(hex::encode(mac));
@@ -1047,7 +1248,11 @@ async fn refreshed_donor_keeps_mac_and_recovery_limits_and_cached_exports_immuta
             TransferConfig {
                 replica_root: None,
                 stores: vec![store],
-                grants: vec![grant(ConnectorStateTransferDirection::Export, "recipient", root)],
+                grants: vec![grant(
+                    ConnectorStateTransferDirection::Export,
+                    "recipient",
+                    root,
+                )],
                 follow_grants: vec![],
             },
             &private_bind(),
@@ -1062,7 +1267,10 @@ async fn refreshed_donor_keeps_mac_and_recovery_limits_and_cached_exports_immuta
         root_object_id: root,
         limits: transfer_limits(),
     };
-    bounded.export_for_peer("recipient", &request, || Ok(())).await.unwrap();
+    bounded
+        .export_for_peer("recipient", &request, || Ok(()))
+        .await
+        .unwrap();
     let page = json!({
         "schema_version": "fcp.host.state-transfer-page.v1",
         "export": request,
@@ -1070,15 +1278,29 @@ async fn refreshed_donor_keeps_mac_and_recovery_limits_and_cached_exports_immuta
         "wire_digest": null,
     })
     .to_string();
-    let first_page = cached.export_transfer_for_peer("recipient", &page, || Ok(())).await.unwrap();
+    let first_page = cached
+        .export_transfer_for_peer("recipient", &page, || Ok(()))
+        .await
+        .unwrap();
 
     // A real append after startup is charged to the original recovery limit,
     // even though it does not increase the live root's object count.
-    source.set_retention(&root, RetentionClass::Pinned).await.unwrap();
+    source
+        .set_retention(&root, RetentionClass::Pinned)
+        .await
+        .unwrap();
     let after_append = directory_bytes(&path);
-    assert!(bounded.export_for_peer("recipient", &request, || Ok(())).await.is_err());
+    assert!(
+        bounded
+            .export_for_peer("recipient", &request, || Ok(()))
+            .await
+            .is_err()
+    );
     assert_eq!(directory_bytes(&path), after_append);
-    cached.export_for_peer("recipient", &request, || Ok(())).await.unwrap();
+    cached
+        .export_for_peer("recipient", &request, || Ok(()))
+        .await
+        .unwrap();
 
     // Break the authenticated envelope after startup. Uncached exports must
     // reopen and refuse it without repair; the already verified immutable page
@@ -1090,16 +1312,31 @@ async fn refreshed_donor_keeps_mac_and_recovery_limits_and_cached_exports_immuta
     wal.write_all(b"invalid-mac-envelope\n").unwrap();
     wal.sync_all().unwrap();
     let damaged = directory_bytes(&path);
-    assert!(cached.export_for_peer("recipient", &request, || Ok(())).await.is_err());
+    assert!(
+        cached
+            .export_for_peer("recipient", &request, || Ok(()))
+            .await
+            .is_err()
+    );
     assert_eq!(
-        cached.export_transfer_for_peer("recipient", &page, || Ok(())).await.unwrap(),
+        cached
+            .export_transfer_for_peer("recipient", &page, || Ok(()))
+            .await
+            .unwrap(),
         first_page
     );
-    assert!(cached.export_transfer_for_peer("recipient", &page, || {
-        Err(HostError::PreflightFailed("peer removed".to_owned()))
-    }).await.is_err());
+    assert!(
+        cached
+            .export_transfer_for_peer("recipient", &page, || {
+                Err(HostError::PreflightFailed("peer removed".to_owned()))
+            })
+            .await
+            .is_err()
+    );
     assert!(matches!(
-        cached.export_for_peer("ungranted-peer", &request, || Ok(())).await,
+        cached
+            .export_for_peer("ungranted-peer", &request, || Ok(()))
+            .await,
         Err(HostError::PreflightFailed(_))
     ));
     assert_eq!(directory_bytes(&path), damaged);
@@ -1222,7 +1459,11 @@ fn replica_recovery_limit_requires_a_retained_store_and_a_positive_budget() {
     let directory = tempfile::tempdir().unwrap();
     let replica_root = directory.path().join("replica");
     for (retain, budget) in [(false, 10), (true, 0)] {
-        let mut store = store_config(Some(directory.path().join("missing-source")), retain, writer_pin());
+        let mut store = store_config(
+            Some(directory.path().join("missing-source")),
+            retain,
+            writer_pin(),
+        );
         store.replica_max_recovery_bytes = Some(budget);
         let error = open_service(
             TransferConfig {
