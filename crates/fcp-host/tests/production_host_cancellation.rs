@@ -43,7 +43,6 @@ mod native {
     use std::fs;
     use std::io;
     use std::net::TcpListener;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
     use std::time::Instant;
@@ -160,14 +159,11 @@ mod native {
             let root = tempfile::tempdir()?;
             let history = root.path().join("connector-spawns.stat");
             let marker = root.path().join("invoke-started.json");
-            let wrapper = root.path().join("connector-wrapper.sh");
-            // Record the wrapper's full identity, then exec the existing native
-            // fixture in the SAME process. No pipe/proxy stands in for the runner.
-            fs::write(
-                &wrapper,
-                "#!/bin/sh\nset -eu\ncat \"/proc/$$/stat\" >> \"$FCP_TEST_PROCESS_HISTORY\"\nexec \"$FCP_TEST_CONNECTOR_BINARY\"\n",
-            )?;
-            fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700))?;
+            // The host admits only bounded ELF executables, so it runs the
+            // native fixture itself. The fixture appends its own
+            // /proc/self/stat (pid and start time) to FCP_TEST_PROCESS_HISTORY
+            // at startup. No pipe, proxy or wrapper stands in for the runner.
+            let connector = env!("CARGO_BIN_EXE_fcp-test-connector");
             let connectors = root.path().join("connectors.json");
             fs::write(
                 &connectors,
@@ -175,14 +171,13 @@ mod native {
                     "id": connector_id.as_str(),
                     "name": "Issue 59 native cancellation",
                     "description": "Real blocked native connector",
-                    "binary": wrapper,
+                    "binary": connector,
                     "config": {},
                     "categories": ["test"],
                     "allowed_zones": [ZoneId::work().as_str()],
                     "cancellation_deadline_ms": DEADLINE_MS,
                     "env": {
                         "FCP_TEST_CONNECTOR_ID": connector_id.as_str(),
-                        "FCP_TEST_CONNECTOR_BINARY": env!("CARGO_BIN_EXE_fcp-test-connector"),
                         "FCP_TEST_PROCESS_HISTORY": history,
                         "FCP_TEST_INVOKE_STARTED_FILE": marker,
                         "FCP_TEST_CONNECTOR_ARCHETYPE": "request_response",

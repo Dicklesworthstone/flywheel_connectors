@@ -1220,7 +1220,25 @@ fn run_loop(mut connector: TestConnector) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Opt-in evidence for process-lifecycle tests: append this process's
+/// `/proc/self/stat` line, whose pid and start time identify the incarnation,
+/// to the file named by `FCP_TEST_PROCESS_HISTORY`. The host only runs ELF
+/// executables, so a shell wrapper cannot record this before `exec`.
+fn record_process_identity() -> std::io::Result<()> {
+    let Some(path) = std::env::var_os("FCP_TEST_PROCESS_HISTORY") else {
+        return Ok(());
+    };
+    let stat = std::fs::read_to_string("/proc/self/stat")?;
+    let mut history = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    // One append of one complete line; readers skip an incomplete tail.
+    std::io::Write::write_all(&mut history, stat.as_bytes())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    record_process_identity()?;
     let connector_id = default_connector_id();
     let connector = TestConnector::new(connector_id);
     run_loop(connector)?;
