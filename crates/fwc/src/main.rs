@@ -7401,7 +7401,8 @@ impl HostAdminClient {
             .clone()
             .with_response_limit(8 * 1024 * 1024)
             .get_json("/rpc/lifecycle")?;
-        let mut identities = BTreeSet::new();
+        // ConnectorId is Hash + Eq but deliberately not Ord.
+        let mut identities = std::collections::HashSet::with_capacity(response.connectors.len());
         anyhow::ensure!(
             response
                 .connectors

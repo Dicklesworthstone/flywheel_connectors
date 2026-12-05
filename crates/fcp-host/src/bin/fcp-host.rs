@@ -11409,11 +11409,15 @@ async fn async_main(telemetry_config: TelemetryConfig) -> HostResult<()> {
             fcp_host::mesh_routing::MESH_FORWARD_ROUTE,
             // A forwarded request is JSON embedded as a JSON string, so
             // escaping can inflate a maximal client body several-fold.
+            // Neither layer changes the error type; name it, because rustc
+            // cannot infer `NewError` through the two chained layers.
             post(mesh_forward_admitted_handler)
-                .layer(axum::extract::DefaultBodyLimit::max(
+                .layer::<_, std::convert::Infallible>(axum::extract::DefaultBodyLimit::max(
                     MESH_FORWARD_HTTP_BODY_LIMIT_BYTES,
                 ))
-                .layer(axum::Extension(mesh_forward_intake::Intake::default())),
+                .layer::<_, std::convert::Infallible>(axum::Extension(
+                    mesh_forward_intake::Intake::default(),
+                )),
         )
         .route(
             fcp_host::mesh_routing::MESH_ADVERTISEMENT_ROUTE,
