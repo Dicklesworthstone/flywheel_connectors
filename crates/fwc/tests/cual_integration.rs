@@ -3871,6 +3871,30 @@ fn workflow_batch_throttle_and_progress_tracking() {
     );
 }
 
+#[test]
+fn pipe_rejects_invalid_mapping_before_contacting_a_live_host() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (exit, payload, _) = run_json(&[
+        "--json",
+        "--host",
+        &endpoint,
+        "pipe",
+        "github.create_issue",
+        "slack.post_message",
+        "--map",
+        r#""Issue {{items[bad].title}}" -> text"#,
+    ]);
+    assert_ne!(exit, 0);
+    assert_eq!(payload["error"]["type"], "invalid-mapping");
+    assert_eq!(payload["stage"], "mapping");
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
 /// Workflow 3: Pipe-Mapping-Validation-and-Dry-Run
 ///
 /// Exercises: pipe map parsing → mapping apply → pipeline validate → pipeline estimate.

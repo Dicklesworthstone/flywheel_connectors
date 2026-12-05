@@ -148,8 +148,13 @@ fn validate_mapping_rules(rules: &[MapRule]) -> Result<(), String> {
         if rule.source.trim().is_empty() || rule.target.split('.').any(str::is_empty) {
             return Err("mapping sources and target path segments must not be empty".to_owned());
         }
-        if rule.source.starts_with('"') && serde_json::from_str::<String>(&rule.source).is_err() {
-            return Err("quoted mapping sources must be valid JSON strings".to_owned());
+        if rule.source.starts_with('"') {
+            let literal = serde_json::from_str::<String>(&rule.source)
+                .map_err(|_| "quoted mapping sources must be valid JSON strings")?;
+            visit_mapping_placeholders(&literal, |_, path| visit_mapping_path(path, |_| {}))
+                .ok_or("invalid path or unterminated placeholder in mapping literal")?;
+        } else if visit_mapping_path(&rule.source, |_| {}).is_none() {
+            return Err("invalid mapping source path".to_owned());
         }
         for previous in &rules[..index] {
             if rule.target == previous.target
@@ -240,28 +245,77 @@ fn resolve_source(source: &str, output: &Value) -> Option<Value> {
     }
 
     // Path resolution.
-    resolve_json_path(output, source)
+    lookup_mapping_path(output, source).cloned()
+}
+
+enum MappingPathPart<'a> {
+    Key(&'a str),
+    Index(usize),
+}
+
+/// Parse before discovery, using the same grammar again for lookup. An
+/// explicit dot selects the whole value. An index always selects an array.
+fn visit_mapping_path<'a>(path: &'a str, mut visit: impl FnMut(MappingPathPart<'a>)) -> Option<()> {
+    if path == "." {
+        return Some(());
+    }
+    for segment in path.strip_prefix('.').unwrap_or(path).split('.') {
+        if segment.is_empty() {
+            return None;
+        }
+        let start = segment.find('[').unwrap_or(segment.len());
+        let (key, mut rest) = segment.split_at(start);
+        if !key.is_empty() {
+            visit(MappingPathPart::Key(key));
+        }
+        while !rest.is_empty() {
+            let (index, tail) = rest.strip_prefix('[')?.split_once(']')?;
+            visit(MappingPathPart::Index(index.parse().ok()?));
+            rest = tail;
+        }
+    }
+    Some(())
+}
+
+fn lookup_mapping_path<'a>(output: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut value = Some(output);
+    visit_mapping_path(path, |part| {
+        value = value.and_then(|value| match part {
+            MappingPathPart::Key(key) => value.get(key),
+            MappingPathPart::Index(index) => value.as_array()?.get(index),
+        });
+    })?;
+    value
+}
+
+/// Visit each authored placeholder and return the remaining literal suffix.
+fn visit_mapping_placeholders<'a>(
+    mut text: &'a str,
+    mut visit: impl FnMut(&str, &str) -> Option<()>,
+) -> Option<&'a str> {
+    while let Some((prefix, tail)) = text.split_once("{{") {
+        let (path, suffix) = tail.split_once("}}")?;
+        if path.contains("{{") {
+            return None;
+        }
+        visit(prefix, path.trim())?;
+        text = suffix;
+    }
+    Some(text)
 }
 
 /// Only templates explicitly authored in the mapping are interpolated. Values
 /// extracted from provider JSON remain literal, including braces and quotes.
 fn render_mapping_literal(template: &str, output: &Value) -> Option<String> {
     let mut rendered = String::new();
-    let mut remaining = template;
-    while let Some((prefix, tail)) = remaining.split_once("{{") {
+    let remaining = visit_mapping_placeholders(template, |prefix, path| {
         rendered.push_str(prefix);
-        let (path, rest) = tail.split_once("}}")?;
-        let path = path.trim();
-        if path.is_empty() {
-            return None;
-        }
-        let value = resolve_json_path(output, path)?;
-        match value {
-            Value::String(text) => rendered.push_str(&text),
+        match lookup_mapping_path(output, path)? {
+            Value::String(text) => rendered.push_str(text),
             value => rendered.push_str(&value.to_string()),
         }
-        remaining = rest;
-    }
+        Some(())
+    })?;
     rendered.push_str(remaining);
     Some(rendered)
 }
@@ -2765,14 +2819,47 @@ mod tests {
             result.output,
             json!({"literal": "{{other}}", "rendered": "Issue: {{other}} (3)"})
         );
-        for expression in [
-            r#""{{missing}}" -> text"#,
-            r#""{{title" -> text"#,
-            r#""{{}}" -> text"#,
+        let missing = parse_map_expression(r#""{{missing}}" -> text"#).unwrap();
+        assert_eq!(apply_mapping(&source, &missing).errors.len(), 1);
+    }
+
+    #[test]
+    fn malformed_source_paths_and_templates_fail_before_source_execution() {
+        for source in [
+            r#""{{title""#,
+            r#""{{}}""#,
+            r#""{{ rows[0].{{name}} }}""#,
+            r#""{{rows[n]}}""#,
+            "a..b",
+            "a.",
+            "rows[]",
+            "rows[0",
+            "rows[0]name",
+            "rows[9999999999999999999999999999999]",
         ] {
-            let mapping = parse_map_expression(expression).unwrap();
-            assert_eq!(apply_mapping(&source, &mapping).errors.len(), 1);
+            let expression = format!("{source} -> text");
+            assert!(parse_map_expression(&expression).is_err(), "{source}");
+            let file = json!([{"source": source, "target": "text"}]);
+            assert!(parse_map_file(&file.to_string()).is_err(), "{source}");
         }
+    }
+
+    #[test]
+    fn mapping_resolves_nested_arrays_without_treating_object_keys_as_indices() {
+        let source = json!([{"matrix": [[null, "{{literal}}"]], "numeric": {"0": 3}}]);
+        let mapping = parse_map_expression(
+            r#". -> whole, .[0].matrix[0][0] -> nullable, "value {{[0].matrix[0][1]}}" -> text, [0].numeric.0 -> key"#,
+        ).unwrap();
+        let result = apply_mapping(&source, &mapping);
+        assert!(result.errors.is_empty());
+        assert_eq!(
+            result.output,
+            json!({
+                "whole": source, "nullable": null, "text": "value {{literal}}", "key": 3
+            })
+        );
+        let wrong_kind = parse_map_expression("[0].numeric[0] -> key").unwrap();
+        assert_eq!(apply_mapping(&source, &wrong_kind).errors.len(), 1);
     }
 
     // ── resolve_source ──────────────────────────────────────────────
