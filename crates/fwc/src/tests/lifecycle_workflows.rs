@@ -310,8 +310,11 @@ fn saved_lifecycle_task_fences_an_unconfirmed_restart_before_dispatch_and_after_
             assert!(mutation["receipt"].is_null());
         },
     );
+    let destination = workflow::resolve_task_destination(&compiled, Some(&host))
+        .unwrap()
+        .expect("explicit host resolves a task destination");
     assert!(
-        compiled_task_resume_binding(&compiled, None, Some(&host), None).is_none(),
+        compiled_task_resume_binding(&compiled, None, &destination, None).is_none(),
         "a lifecycle POST must not acquire automatic invocation replay"
     );
     let lease = store.lock_task(&task.id).unwrap();

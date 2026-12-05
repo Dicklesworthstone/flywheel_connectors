@@ -3328,6 +3328,7 @@ mod tests {
     use crate::readiness::CommandAvailability;
     use serde_json::json;
     use std::collections::BTreeMap;
+    use std::fs;
     use uuid::Uuid;
 
     fn store() -> TaskStore {
