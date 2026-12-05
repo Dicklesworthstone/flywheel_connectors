@@ -20,14 +20,14 @@ const INFO: &[u8] = b"z:work:ef72e";
 const AAD: &[u8] = b"obj_id";
 const PLAINTEXT: &[u8] = b"Hello mesh-threshold KEM!";
 
-/// Deterministic 2-of-3 DKG (mirrors threshold_owner_key_e2e's
-/// execute_dkg; seeding keeps repeated runs stable).
+/// Deterministic 2-of-3 DKG (mirrors `threshold_owner_key_e2e`'s
+/// `execute_dkg`; seeding keeps repeated runs stable).
 fn execute_dkg_2_of_3() -> (BTreeMap<u16, FrostKeyPackage>, FrostPublicKeyPackage) {
     let max_signers: u16 = 3;
     let min_signers: u16 = 2;
     let mut round1_secrets = std::collections::BTreeMap::new();
     let mut round1_public = std::collections::BTreeMap::new();
-    let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(0x0f6_1ce_5eed);
+    let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(0x000f_61ce_5eed);
 
     for participant in 1..=max_signers {
         let (secret, package) =

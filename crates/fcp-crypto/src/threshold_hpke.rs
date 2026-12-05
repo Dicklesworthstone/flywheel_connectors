@@ -256,7 +256,7 @@ pub fn decap_share(
     let group_x25519 =
         derive::group_x25519_public_key_from_edwards_verifying_key(key_package.group_public_key())?;
     let participant_scalar = derive::participant_scalar(key_package.signing_share())?;
-    let contribution_ed = ephemeral * &participant_scalar;
+    let contribution_ed = ephemeral * participant_scalar;
     Ok(DecapShare {
         participant: key_package.participant(),
         contribution: contribution_ed.compress().to_bytes(),
@@ -411,11 +411,11 @@ pub fn encap_with_rng<R: CryptoRng + RngCore>(
             "threshold ephemeral scalar is zero".into(),
         ));
     }
-    let ephemeral_point = ED25519_BASEPOINT_POINT * &ephemeral_scalar;
+    let ephemeral_point = ED25519_BASEPOINT_POINT * ephemeral_scalar;
     let ephemeral_pk = ephemeral_point.compress().to_bytes();
 
     // Sealer-side DH: e · X_ed on the Edwards point already validated above.
-    let dh_ed = group_ed * &ephemeral_scalar;
+    let dh_ed = group_ed * ephemeral_scalar;
     let dh = dh_ed.to_montgomery().to_bytes();
     if dh == [0u8; POINT_SIZE] {
         return Err(CryptoError::HpkeFailed(
