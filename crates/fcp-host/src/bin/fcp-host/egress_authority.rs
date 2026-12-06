@@ -13,9 +13,9 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use fcp_host::{HostError, HostResult};
+use fcp_host::{GitHubHttpResourceBinding, HostError, HostResult};
 use fcp_kernel::InvokeRequest;
-use fcp_manifest::{HOST_EGRESS_PERMIT_TAG, HostEgressContext};
+use fcp_manifest::{HOST_EGRESS_PERMIT_TAG, HostEgressContext, HostEgressHttpRequest};
 use futures_util::task::AtomicWaker;
 
 const REFUSAL: &str =
@@ -36,6 +36,7 @@ struct Binding {
     request: String,
     correlation: Option<String>,
     capability: [u8; 32],
+    github_http: Option<GitHubHttpResourceBinding>,
 }
 
 impl Binding {
@@ -52,6 +53,7 @@ impl Binding {
             request: request.id.to_string(),
             correlation: request.correlation_id.as_ref().map(ToString::to_string),
             capability: *blake3::hash(&capability).as_bytes(),
+            github_http: GitHubHttpResourceBinding::from_invocation(request)?,
         })
     }
 
@@ -225,6 +227,25 @@ pub(super) struct Permit {
 }
 
 impl Permit {
+    /// Derive logical resources only from the host-retained admitted input.
+    /// Callers must still verify the original capability for these resources.
+    pub(super) fn github_http_resources(
+        &self,
+        request: &HostEgressHttpRequest,
+        connector_config: Option<&serde_json::Value>,
+    ) -> HostResult<Vec<String>> {
+        self.scope.require_current()?;
+        let resources = self
+            .scope
+            .binding
+            .github_http
+            .as_ref()
+            .ok_or_else(refused)?
+            .resource_uris(request, connector_config)?;
+        self.scope.require_current()?;
+        Ok(resources)
+    }
+
     /// Own the entire child future, including credential waits and response
     /// collection. Dropping this future releases the ordinary credential lease
     /// guard; there is no spawned cleanup or detached egress continuation.

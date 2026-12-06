@@ -11,7 +11,7 @@ use super::{
     HostCredentialInjector, HostEgressHttpRequest, HostError, HostResult, Instant,
     OAuthRefreshProviderResponse, OAuthRefreshTokenConfig, OAuthRefreshTokenGrant,
     OAuthRefreshTokenTransport, TokenRefreshDecision, TokenRefreshPolicy, Utc, Value,
-    authorize_host_egress_context, invalid_oauth_provider_response, oauth_tokens_from_value,
+    authorize_host_http_egress_context, invalid_oauth_provider_response, oauth_tokens_from_value,
 };
 
 const MAX_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
@@ -135,7 +135,7 @@ pub(super) async fn prepare(
         let _refresh = gate.lock().await;
         // Recheck authority after waiting for another request's refresh.
         let fresh_authority =
-            authorize_host_egress_context(state, &request.context, &request.url, started_at).await?;
+            authorize_host_http_egress_context(state, request, started_at).await?;
         // Authorization can yield. Never send refresh material captured before
         // that wait: an administrator may have replaced or disabled it.
         let current = state

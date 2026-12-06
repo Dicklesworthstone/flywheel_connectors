@@ -17090,6 +17090,40 @@ async fn authorize_host_egress_context(
     resource_uri: &str,
     started_at: Instant,
 ) -> HostResult<AuthorizedHostEgress> {
+    authorize_host_egress_resource(
+        state,
+        context,
+        HostEgressResource::Uri(resource_uri),
+        started_at,
+    )
+    .await
+}
+
+enum HostEgressResource<'a> {
+    Uri(&'a str),
+    Http(&'a HostEgressHttpRequest),
+}
+
+async fn authorize_host_http_egress_context(
+    state: &AppState,
+    request: &HostEgressHttpRequest,
+    started_at: Instant,
+) -> HostResult<AuthorizedHostEgress> {
+    authorize_host_egress_resource(
+        state,
+        &request.context,
+        HostEgressResource::Http(request),
+        started_at,
+    )
+    .await
+}
+
+async fn authorize_host_egress_resource(
+    state: &AppState,
+    context: &HostEgressContext,
+    resource: HostEgressResource<'_>,
+    started_at: Instant,
+) -> HostResult<AuthorizedHostEgress> {
     let (connector_id, operation, zone_id) = parse_host_egress_context(context)?;
     let capability_fence = state.lifecycle.capability_revocation_fence();
     let inventory_fence = state
@@ -17140,6 +17174,26 @@ async fn authorize_host_egress_context(
             ))
         })?;
 
+    // The live host-owned invocation binds GitHub's logical resource namespace
+    // to the exact method, provider, path, query and mutation payload. Neither a
+    // broad token nor a callback-supplied logical URI can change admitted input.
+    // Other connectors keep the existing URL-scoped resource verification.
+    let github = fcp_host::GitHubHttpResourceBinding::applies_to(connector_id.as_str());
+    let resource_uris = match resource {
+        HostEgressResource::Http(request) if github => state
+            .invoke_jobs
+            .egress
+            .admit(context)?
+            .github_http_resources(request, snapshot.connector_config.as_ref())?,
+        HostEgressResource::Http(request) => vec![request.url.clone()],
+        HostEgressResource::Uri(_) if github => {
+            return Err(HostError::PreflightFailed(
+                "GitHub host-egress requires its admitted HTTP request".to_owned(),
+            ));
+        }
+        HostEgressResource::Uri(uri) => vec![uri.to_owned()],
+    };
+
     let limit = Duration::from_millis(u64::from(constraints.total_timeout_ms));
     let authorized = fcp_async_core::time::timeout(
         host_egress_authorization_budget(started_at, limit)?,
@@ -17170,7 +17224,7 @@ async fn authorize_host_egress_context(
                     capability_token.clone(),
                     &tool.capability,
                     &operation,
-                    &[resource_uri.to_string()],
+                    &resource_uris,
                 )
                 .map_err(|error| {
                     HostError::PreflightFailed(format!("host-egress capability token rejected: {error}"))
@@ -17583,10 +17637,9 @@ async fn host_egress_http_handler(
     Json(request): Json<HostEgressHttpRequest>,
 ) -> Result<Json<HostEgressHttpResponse>, (StatusCode, String)> {
     let started_at = Instant::now();
-    let authorized =
-        authorize_host_egress_context(&state, &request.context, &request.url, started_at)
-            .await
-            .map_err(map_host_error)?;
+    let authorized = authorize_host_http_egress_context(&state, &request, started_at)
+        .await
+        .map_err(map_host_error)?;
     let lease = fcp_async_core::time::timeout(
         egress_oauth::remaining_budget(&authorized, started_at).map_err(map_host_error)?,
         acquire_host_egress_credential_lease(
@@ -17690,14 +17743,9 @@ async fn perform_authorized_host_http_egress_once(
                 authorized.require_current()?;
                 // Resource authority is checked before DNS or credential use
                 // for this exact hop, including relative Location targets.
-                let hop_authority = authorize_host_egress_context(
-                    state,
-                    &request.context,
-                    &request.url,
-                    started_at,
-                )
-                .await
-                .map_err(|error| redact_host_http_redirect_authorization(error, redirects))?;
+                let hop_authority = authorize_host_http_egress_context(state, &request, started_at)
+                    .await
+                    .map_err(|error| redact_host_http_redirect_authorization(error, redirects))?;
                 authorized.require_current()?;
                 let hop_lease = match lease {
                     Some(lease) if redirects > 0 => Some(
@@ -17751,14 +17799,10 @@ async fn perform_authorized_host_http_egress_once(
                 // DNS and refresh waits must not retain expired or revoked
                 // authority. Read the credential after preparation, then
                 // inject into caller headers without stale injected values.
-                let current_authority = authorize_host_egress_context(
-                    state,
-                    &request.context,
-                    &request.url,
-                    started_at,
-                )
-                .await
-                .map_err(|error| redact_host_http_redirect_authorization(error, redirects))?;
+                let current_authority =
+                    authorize_host_http_egress_context(state, &request, started_at)
+                        .await
+                        .map_err(|error| redact_host_http_redirect_authorization(error, redirects))?;
                 let current_lease = match hop_lease.as_ref() {
                     Some(lease) => Some(
                         state
@@ -17799,7 +17843,12 @@ async fn perform_authorized_host_http_egress_once(
                     &socket_addrs,
                 )
                 .await?;
-                if !egress_auth::requires_original_target(&guard_request)
+                // GitHub mutations have no provider idempotency key. Even a
+                // same-URL 307/308 would replay the admitted write; an inventory
+                // redirect override must not relax the connector's no-follow
+                // contract. Surface the original response without following.
+                if !fcp_host::GitHubHttpResourceBinding::applies_to(&request.context.connector_id)
+                    && !egress_auth::requires_original_target(&guard_request)
                     && advance_host_http_redirect(
                         &mut request,
                         response.status().as_u16(),
@@ -47752,6 +47801,321 @@ while IFS= read -r request; do exit 2; done
         .await
         .unwrap();
         assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+    }
+
+    async fn github_egress_route_fixture(
+        address: SocketAddr,
+        operation: &'static str,
+        resource_allow: Vec<String>,
+        resource_deny: Vec<String>,
+        max_redirects: u8,
+    ) -> (
+        Arc<AppState>,
+        HostEgressHttpRequest,
+        egress_authority::Registration,
+    ) {
+        let connector = "fcp.github";
+        let credential = CredentialId::parse("0face000-7777-4777-8777-777777777777").unwrap();
+        let mut constraints = d9us6_loopback_constraints(address.port());
+        constraints.max_redirects = max_redirects;
+        let (state, key) = d9us6_host_egress_state_with_constraints(
+            connector,
+            operation,
+            constraints,
+            credential,
+            json!({"host_allow": ["127.0.0.1"], "http": {"bearer_token": "github-host-only-credential"}}),
+        )
+        .await;
+        let base_url = format!("http://{address}/api/v3");
+        state
+            .registry
+            .state
+            .write()
+            .await
+            .connectors
+            .get_mut(&ConnectorId::from_static(connector))
+            .unwrap()
+            .config
+            .config = Some(json!({"base_url": base_url}));
+        let token = test_capability_token_with_constraints(
+            &key,
+            "cap.test.egress",
+            operation,
+            "z:work",
+            &fcp_core::CapabilityConstraints {
+                resource_allow,
+                resource_deny,
+                credential_allow: vec![credential],
+                ..Default::default()
+            },
+        );
+        let (method, endpoint, extra, body) = match operation {
+            "github.create_issue" => (
+                "POST",
+                "/issues",
+                json!({"title": "approved issue"}),
+                Some(json!({"title": "approved issue"})),
+            ),
+            "github.merge_pull_request" => (
+                "PUT",
+                "/pulls/7/merge",
+                json!({"pull_number": 7, "sha": "approved-head"}),
+                Some(json!({"sha": "approved-head"})),
+            ),
+            _ => ("GET", "", json!({}), None),
+        };
+        let mut input = json!({"owner": "octocat", "repo": "hello-world"});
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let mut invoke: InvokeRequest = serde_json::from_value(json!({
+            "type": "invoke", "id": "github-egress-parent", "connector_id": connector,
+            "operation": operation, "zone_id": "z:work", "input": input,
+            "capability_token": token,
+        }))
+        .unwrap();
+        let owner = state
+            .invoke_jobs
+            .egress
+            .register(
+                &mut invoke,
+                Instant::now() + Duration::from_secs(10),
+                || Ok(()),
+            )
+            .unwrap();
+        let context = HostEgressContext {
+            connector_id: connector.to_owned(),
+            operation_id: operation.to_owned(),
+            zone_id: "z:work".to_owned(),
+            request_id: invoke.id.to_string(),
+            correlation_id: None,
+            capability_token_cbor_b64: capability_token_b64(&invoke.capability_token).unwrap(),
+            invocation_permit: invoke
+                .context
+                .as_ref()
+                .unwrap()
+                .request_tags
+                .get(fcp_manifest::HOST_EGRESS_PERMIT_TAG)
+                .cloned(),
+        };
+        let request = HostEgressHttpRequest {
+            context,
+            url: format!("{base_url}/repos/octocat/hello-world{endpoint}"),
+            method: method.to_owned(),
+            headers: Vec::new(),
+            body: body.map(|value| {
+                fcp_manifest::Base64Bytes::from_vec(serde_json::to_vec(&value).unwrap())
+            }),
+            credential_id: Some(credential.to_string()),
+        };
+        (state, request, owner)
+    }
+
+    #[fcp_async_core::runtime::test(flavor = "multi_thread")]
+    async fn public_github_egress_maps_exact_logical_grant_to_enterprise_provider() {
+        let observed = Arc::new(StdMutex::new(None::<String>));
+        let (address, server) = d9us6_one_shot_http_server(Arc::clone(&observed)).await;
+        let (state, request, _owner) = github_egress_route_fixture(
+            address,
+            "github.get_repo",
+            vec!["github://octocat/hello-world".to_owned()],
+            Vec::new(),
+            0,
+        )
+        .await;
+        let app = host_egress_routes().with_state(state);
+        let response = send_json_request(
+            app,
+            axum::http::Method::POST,
+            "/rpc/egress/http",
+            serde_json::to_value(request).unwrap(),
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        let response: HostEgressHttpResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(response.status, 200);
+        assert!(response.egress.credential_injected);
+        server.await.unwrap();
+        let observed = observed.lock().unwrap();
+        let observed = observed.as_ref().unwrap();
+        assert!(observed.starts_with("GET /api/v3/repos/octocat/hello-world HTTP/1.1\r\n"));
+        assert!(observed.contains("Bearer github-host-only-credential"));
+        assert!(
+            !observed
+                .to_ascii_lowercase()
+                .contains("x-fcp-credential-id")
+        );
+    }
+
+    #[fcp_async_core::runtime::test(flavor = "multi_thread")]
+    async fn public_github_egress_refuses_changed_admitted_request_before_credential_wait() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (state, original, _owner) = github_egress_route_fixture(
+            address,
+            "github.create_issue",
+            vec!["*".to_owned()],
+            Vec::new(),
+            5,
+        )
+        .await;
+        let app = host_egress_routes().with_state(Arc::clone(&state));
+        // A broad signed grant cannot let the runtime change the approved
+        // invocation. Holding the credential lock proves denial precedes lease
+        // acquisition as well as all DNS/provider IO.
+        let _credentials = state.credential_pools.lock().await;
+        for change in [
+            "repo",
+            "route",
+            "query",
+            "method",
+            "operation",
+            "body",
+            "duplicate_body",
+        ] {
+            let mut request = original.clone();
+            match change {
+                "repo" => request.url = request.url.replace("hello-world", "private-repo"),
+                "route" => request.url.push_str("/7"),
+                "query" => request.url.push_str("?private=unapproved"),
+                "method" => request.method = "DELETE".to_owned(),
+                "operation" => request.context.operation_id = "github.get_repo".to_owned(),
+                "body" => {
+                    request.body = Some(fcp_manifest::Base64Bytes::from_vec(
+                        br#"{"title":"unapproved private title"}"#.to_vec(),
+                    ))
+                }
+                _ => {
+                    request.body = Some(fcp_manifest::Base64Bytes::from_vec(
+                        br#"{"title":"unapproved private title","title":"approved issue"}"#
+                            .to_vec(),
+                    ))
+                }
+            }
+            let response = fcp_async_core::time::timeout(
+                Duration::from_secs(1),
+                send_json_request(
+                    app.clone(),
+                    axum::http::Method::POST,
+                    "/rpc/egress/http",
+                    serde_json::to_value(request).unwrap(),
+                    &[],
+                ),
+            )
+            .await
+            .expect("target refusal must not wait for credentials")
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{change}");
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            let diagnostic = std::str::from_utf8(&body).unwrap();
+            assert!(!diagnostic.contains("unapproved private title"));
+            assert!(!diagnostic.contains("github-host-only-credential"));
+        }
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+        );
+    }
+
+    #[fcp_async_core::runtime::test(flavor = "multi_thread")]
+    async fn public_github_egress_rechecks_logical_resource_deny_before_credential_wait() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (state, request, _owner) = github_egress_route_fixture(
+            listener.local_addr().unwrap(),
+            "github.get_repo",
+            vec!["github://octocat/*".to_owned()],
+            vec!["github://octocat/hello-world".to_owned()],
+            0,
+        )
+        .await;
+        let app = host_egress_routes().with_state(Arc::clone(&state));
+        let _credentials = state.credential_pools.lock().await;
+        let response = fcp_async_core::time::timeout(
+            Duration::from_secs(1),
+            send_json_request(
+                app,
+                axum::http::Method::POST,
+                "/rpc/egress/http",
+                serde_json::to_value(request).unwrap(),
+                &[],
+            ),
+        )
+        .await
+        .expect("logical resource denial must not wait for credentials")
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert!(
+            std::str::from_utf8(&body)
+                .unwrap()
+                .contains("capability token rejected")
+        );
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+        );
+    }
+
+    #[fcp_async_core::runtime::test(flavor = "multi_thread")]
+    async fn public_github_egress_never_replays_same_url_mutation_redirects() {
+        for (status, operation, endpoint, method) in [
+            (307, "github.create_issue", "/issues", "POST"),
+            (308, "github.merge_pull_request", "/pulls/7/merge", "PUT"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (state, request, _owner) = github_egress_route_fixture(
+                address,
+                operation,
+                vec!["*".to_owned()],
+                Vec::new(),
+                5,
+            )
+            .await;
+            let provider = task::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let seen = d9us6_read_complete_http_request(&mut socket).await;
+                socket.write_all(format!("HTTP/1.1 {status} Redirect\r\nLocation: /api/v3/repos/octocat/hello-world{endpoint}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+                socket.flush().await.unwrap();
+                (listener, seen)
+            });
+            let response = send_json_request(
+                host_egress_routes().with_state(state),
+                axum::http::Method::POST,
+                "/rpc/egress/http",
+                serde_json::to_value(request).unwrap(),
+                &[],
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap();
+            let response: HostEgressHttpResponse = serde_json::from_slice(&body).unwrap();
+            assert_eq!(response.status, status);
+            let (listener, seen) = provider.await.unwrap();
+            assert!(seen.starts_with(&format!(
+                "{method} /api/v3/repos/octocat/hello-world{endpoint} HTTP/1.1\r\n"
+            )));
+            assert_eq!(seen.matches("github-host-only-credential").count(), 1);
+            assert!(
+                fcp_async_core::time::timeout(Duration::from_millis(10), listener.accept())
+                    .await
+                    .is_err(),
+                "same-URL {status} must not replay {method}"
+            );
+        }
     }
 
     #[fcp_async_core::runtime::test]

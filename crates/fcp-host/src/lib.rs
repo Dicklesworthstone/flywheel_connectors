@@ -34,6 +34,7 @@ mod emergency_revocation;
 mod enforcement;
 mod error;
 mod event_delivery;
+mod github_egress;
 pub mod executable;
 // Retained-but-unwired: composite host-health framework
 // (`HealthAggregator`, `CompositeHealthStatus`, tri-state `HealthState`,
@@ -94,6 +95,7 @@ pub use emergency_revocation::*;
 pub use enforcement::*;
 pub use error::*;
 pub use event_delivery::*;
+pub use github_egress::GitHubHttpResourceBinding;
 pub use invoke_audit::*;
 pub use invoke_audit_snapshot::*;
 pub use invocation_results::*;
