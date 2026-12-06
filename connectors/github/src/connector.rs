@@ -16,9 +16,11 @@ use fcp_prelude::{
     AgentHint, ApprovalMode, BaseConnector, CapabilityGrant, CapabilityId, CapabilityToken,
     CapabilityVerifier, ConnectorId, CredentialId, EventCaps, FcpError, FcpResult,
     HandshakeRequest, HandshakeResponse, HealthSnapshot, HealthState, IdempotencyClass, InstanceId,
-    Introspection, OperationId, OperationInfo, RiskLevel, SafetyTier, SelfCheckReport, SessionId,
-    SimulateRequest, SimulateResponse, ZoneId, reject_secret_config_material,
+    Introspection, InvokeRequest, OperationId, OperationInfo, RiskLevel, SafetyTier,
+    SelfCheckReport, SessionId, SimulateRequest, SimulateResponse, ZoneId,
+    reject_secret_config_material,
 };
+use fcp_sdk::{ConnectorRuntime, ConnectorRuntimeConfig};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -295,7 +297,27 @@ impl GitHubConnector {
             GitHubClient::new_with_auth(cfg.auth.clone()).map_err(|e| FcpError::Internal {
                 message: format!("Failed to create HTTP client: {e}"),
             })?;
-        let client = client.with_base_url(&cfg.base_url);
+        let mut client = client.with_base_url(&cfg.base_url);
+        let mut runtime_config =
+            ConnectorRuntimeConfig::default().with_host_egress_proxy_url_from_env();
+        if let Some(value) = params.get("host_egress_proxy_url") {
+            let endpoint = value.as_str().ok_or_else(|| FcpError::InvalidRequest {
+                code: 1003,
+                message: "host_egress_proxy_url must be a host callback endpoint string".into(),
+            })?;
+            runtime_config = runtime_config.with_host_egress_proxy_url(endpoint);
+        }
+        let proxy = ConnectorRuntime::new(runtime_config)
+            .host_egress_proxy_client()
+            .map_err(|_| FcpError::InvalidRequest {
+                code: 1003,
+                message: "invalid host egress proxy endpoint".into(),
+            })?;
+        if let Some(proxy) = proxy {
+            client = client
+                .with_host_egress_proxy(proxy)
+                .map_err(|error| error.to_fcp_error())?;
+        }
 
         self.client = Some(client);
         self.config = Some(cfg);
@@ -403,12 +425,20 @@ impl GitHubConnector {
         let shutdown = self.shutdown.load(Ordering::Acquire);
         let configured = self.client.is_some() && self.config.is_some() && !shutdown;
         let handshaken = configured && self.verifier.is_some() && self.session_id.is_some();
+        let provider_transport_ready = self
+            .client
+            .as_ref()
+            .is_some_and(GitHubClient::has_host_egress_proxy);
         let metrics = self.base.metrics();
         let mut health = HealthSnapshot::ready();
         health.status = if shutdown {
             HealthState::Stopping
-        } else if handshaken {
+        } else if handshaken && provider_transport_ready {
             HealthState::Ready
+        } else if handshaken {
+            HealthState::Degraded {
+                reason: "host egress proxy required for provider operations; local webhooks remain available".into(),
+            }
         } else if configured {
             HealthState::Degraded {
                 reason: "handshake required".into(),
@@ -423,6 +453,8 @@ impl GitHubConnector {
             "connector_id": self.base.id,
             "configured": configured,
             "handshaken": handshaken,
+            "provider_transport_ready": configured && provider_transport_ready,
+            "webhook_ready": handshaken && self.granted_capabilities.contains("github.process_webhook"),
             "instance_id": self.base.instance_id,
             "zone": self.bound_zone,
             "session_id": self.session_id,
@@ -516,15 +548,23 @@ impl GitHubConnector {
 
         // 6. credential_injection
         let is_secretless = self.config.as_ref().is_some_and(|c| c.auth.is_secretless());
+        let proxy_configured = self
+            .client
+            .as_ref()
+            .is_some_and(GitHubClient::has_host_egress_proxy);
         checks.push(DoctorCheck {
             name: "credential_injection".into(),
-            status: if is_secretless {
+            status: if is_secretless && proxy_configured {
                 DoctorStatus::Warn
+            } else if is_secretless {
+                DoctorStatus::Fail
             } else {
                 DoctorStatus::Pass
             },
-            message: if is_secretless {
-                "Using credential_id — requires egress proxy for injection".into()
+            message: if is_secretless && proxy_configured {
+                "Host egress callback configured; credential injection is verified per admitted invocation".into()
+            } else if is_secretless {
+                "Provider operations require host_egress_proxy_url or FCP_HOST_EGRESS_PROXY_URL; local webhook handling is available after handshake".into()
             } else {
                 "Direct Bearer auth unavailable through connector configure".into()
             },
@@ -564,9 +604,21 @@ impl GitHubConnector {
         };
 
         if cfg.auth.is_secretless() {
+            let proxy_configured = self
+                .client
+                .as_ref()
+                .is_some_and(GitHubClient::has_host_egress_proxy);
             let report = SelfCheckReport::degraded(
-                "credential_injection_required",
-                "Secretless mode — cannot verify connectivity without egress proxy",
+                if proxy_configured {
+                    "invocation_authority_required"
+                } else {
+                    "credential_injection_required"
+                },
+                if proxy_configured {
+                    "Host egress callback configured; provider connectivity requires an admitted invocation and is not probed by self-check"
+                } else {
+                    "Configure a host egress callback before invoking provider operations"
+                },
             );
             return serde_json::to_value(report).map_err(|e| FcpError::Internal {
                 message: format!("Failed to serialize self-check: {e}"),
@@ -1115,20 +1167,37 @@ impl GitHubConnector {
             zone_id.as_ref(),
         )?;
 
+        // Webhook processing is local and needs no provider credentials. Every
+        // network operation binds its own immutable copy of the original host
+        // envelope after capability/resource admission has succeeded.
+        if operation == "github.process_webhook" {
+            return self.invoke_process_webhook(input).await;
+        }
+        let request: InvokeRequest =
+            serde_json::from_value(params.clone()).map_err(|_| FcpError::InvalidRequest {
+                code: 1003,
+                message: "Provider operations require a complete canonical invoke envelope".into(),
+            })?;
+        let client = self
+            .client
+            .as_ref()
+            .ok_or(FcpError::NotConfigured)?
+            .for_invocation(&request)
+            .map_err(|error| error.to_fcp_error())?;
+
         match operation {
-            "github.create_issue" => self.invoke_create_issue(input).await,
-            "github.get_issue" => self.invoke_get_issue(input).await,
-            "github.search_issues" => self.invoke_search_issues(input).await,
-            "github.create_pull_request" => self.invoke_create_pull_request(input).await,
-            "github.get_pull_request" => self.invoke_get_pull_request(input).await,
-            "github.merge_pull_request" => self.invoke_merge_pull_request(input).await,
-            "github.get_repo" => self.invoke_get_repo(input).await,
-            "github.search_repos" => self.invoke_search_repos(input).await,
-            "github.list_workflows" => self.invoke_list_workflows(input).await,
-            "github.trigger_workflow" => self.invoke_trigger_workflow(input).await,
-            "github.get_file_content" => self.invoke_get_file_content(input).await,
-            "github.search_code" => self.invoke_search_code(input).await,
-            "github.process_webhook" => self.invoke_process_webhook(input).await,
+            "github.create_issue" => Self::invoke_create_issue(&client, input).await,
+            "github.get_issue" => Self::invoke_get_issue(&client, input).await,
+            "github.search_issues" => Self::invoke_search_issues(&client, input).await,
+            "github.create_pull_request" => Self::invoke_create_pull_request(&client, input).await,
+            "github.get_pull_request" => Self::invoke_get_pull_request(&client, input).await,
+            "github.merge_pull_request" => Self::invoke_merge_pull_request(&client, input).await,
+            "github.get_repo" => Self::invoke_get_repo(&client, input).await,
+            "github.search_repos" => Self::invoke_search_repos(&client, input).await,
+            "github.list_workflows" => Self::invoke_list_workflows(&client, input).await,
+            "github.trigger_workflow" => Self::invoke_trigger_workflow(&client, input).await,
+            "github.get_file_content" => Self::invoke_get_file_content(&client, input).await,
+            "github.search_code" => Self::invoke_search_code(&client, input).await,
             _ => Err(FcpError::OperationNotGranted {
                 operation: operation.into(),
             }),
@@ -1137,8 +1206,10 @@ impl GitHubConnector {
 
     // ── Operation implementations ─────────────────────────────────
 
-    async fn invoke_create_issue(&self, input: serde_json::Value) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
+    async fn invoke_create_issue(
+        client: &GitHubClient,
+        input: serde_json::Value,
+    ) -> FcpResult<serde_json::Value> {
         let owner = require_str(&input, "owner")?;
         let repo = require_str(&input, "repo")?;
         let title = require_str(&input, "title")?;
@@ -1166,8 +1237,10 @@ impl GitHubConnector {
         Ok(json!({ "issue": issue }))
     }
 
-    async fn invoke_get_issue(&self, input: serde_json::Value) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
+    async fn invoke_get_issue(
+        client: &GitHubClient,
+        input: serde_json::Value,
+    ) -> FcpResult<serde_json::Value> {
         let owner = require_str(&input, "owner")?;
         let repo = require_str(&input, "repo")?;
         let issue_number = require_u32(&input, "issue_number")?;
@@ -1180,8 +1253,10 @@ impl GitHubConnector {
         Ok(json!({ "issue": issue }))
     }
 
-    async fn invoke_search_issues(&self, input: serde_json::Value) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
+    async fn invoke_search_issues(
+        client: &GitHubClient,
+        input: serde_json::Value,
+    ) -> FcpResult<serde_json::Value> {
         let query = require_str(&input, "query")?;
         let pagination = page_request(&input, true)?;
 
@@ -1199,10 +1274,9 @@ impl GitHubConnector {
     }
 
     async fn invoke_create_pull_request(
-        &self,
+        client: &GitHubClient,
         input: serde_json::Value,
     ) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
         let owner = require_str(&input, "owner")?;
         let repo = require_str(&input, "repo")?;
         let title = require_str(&input, "title")?;
@@ -1226,10 +1300,9 @@ impl GitHubConnector {
     }
 
     async fn invoke_get_pull_request(
-        &self,
+        client: &GitHubClient,
         input: serde_json::Value,
     ) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
         let owner = require_str(&input, "owner")?;
         let repo = require_str(&input, "repo")?;
         let pull_number = require_u32(&input, "pull_number")?;
@@ -1243,10 +1316,9 @@ impl GitHubConnector {
     }
 
     async fn invoke_merge_pull_request(
-        &self,
+        client: &GitHubClient,
         input: serde_json::Value,
     ) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
         let owner = require_str(&input, "owner")?;
         let repo = require_str(&input, "repo")?;
         let pull_number = require_u32(&input, "pull_number")?;
@@ -1275,8 +1347,10 @@ impl GitHubConnector {
         Ok(json!({ "merged": result.merged, "sha": result.sha, "message": result.message }))
     }
 
-    async fn invoke_get_repo(&self, input: serde_json::Value) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
+    async fn invoke_get_repo(
+        client: &GitHubClient,
+        input: serde_json::Value,
+    ) -> FcpResult<serde_json::Value> {
         let owner = require_str(&input, "owner")?;
         let repo = require_str(&input, "repo")?;
 
@@ -1288,8 +1362,10 @@ impl GitHubConnector {
         Ok(json!({ "repository": repository }))
     }
 
-    async fn invoke_search_repos(&self, input: serde_json::Value) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
+    async fn invoke_search_repos(
+        client: &GitHubClient,
+        input: serde_json::Value,
+    ) -> FcpResult<serde_json::Value> {
         let query = require_str(&input, "query")?;
         let pagination = page_request(&input, true)?;
 
@@ -1307,10 +1383,9 @@ impl GitHubConnector {
     }
 
     async fn invoke_list_workflows(
-        &self,
+        client: &GitHubClient,
         input: serde_json::Value,
     ) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
         let owner = require_str(&input, "owner")?;
         let repo = require_str(&input, "repo")?;
         let pagination = page_request(&input, false)?;
@@ -1328,10 +1403,9 @@ impl GitHubConnector {
     }
 
     async fn invoke_trigger_workflow(
-        &self,
+        client: &GitHubClient,
         input: serde_json::Value,
     ) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
         let owner = require_str(&input, "owner")?;
         let repo = require_str(&input, "repo")?;
         let workflow_id = require_str(&input, "workflow_id")?;
@@ -1347,10 +1421,9 @@ impl GitHubConnector {
     }
 
     async fn invoke_get_file_content(
-        &self,
+        client: &GitHubClient,
         input: serde_json::Value,
     ) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
         let owner = require_str(&input, "owner")?;
         let repo = require_str(&input, "repo")?;
         let path = require_str(&input, "path")?;
@@ -1364,8 +1437,10 @@ impl GitHubConnector {
         Ok(json!({ "content": content }))
     }
 
-    async fn invoke_search_code(&self, input: serde_json::Value) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
+    async fn invoke_search_code(
+        client: &GitHubClient,
+        input: serde_json::Value,
+    ) -> FcpResult<serde_json::Value> {
         let query = require_str(&input, "query")?;
         let pagination = page_request(&input, true)?;
 
@@ -2148,7 +2223,8 @@ mod tests {
         let mut connector = GitHubConnector::new();
         connector
             .handle_configure(json!({
-                "credential_id": uuid::Uuid::new_v4().to_string()
+                "credential_id": uuid::Uuid::new_v4().to_string(),
+                "host_egress_proxy_url": "http://127.0.0.1:9"
             }))
             .await
             .unwrap();
@@ -2950,10 +3026,10 @@ mod tests {
             .unwrap();
 
         let result = connector.handle_doctor().await.unwrap();
-        assert_eq!(result["status"], "degraded");
+        assert_eq!(result["status"], "unhealthy");
         let checks = result["checks"].as_array().unwrap();
         assert_eq!(checks.len(), 6);
-        assert!(checks.iter().any(|c| c["status"] == "warn"));
+        assert!(checks.iter().any(|c| c["status"] == "fail"));
     }
 
     #[fcp_async_core::runtime::test]
@@ -2966,7 +3042,7 @@ mod tests {
     }
 
     #[fcp_async_core::runtime::test]
-    async fn test_doctor_credential_id_warns() {
+    async fn test_doctor_credential_id_without_callback_fails() {
         let mut connector = GitHubConnector::new();
         let cid = uuid::Uuid::new_v4().to_string();
         connector
@@ -2975,13 +3051,13 @@ mod tests {
             .unwrap();
 
         let result = connector.handle_doctor().await.unwrap();
-        assert_eq!(result["status"], "degraded");
+        assert_eq!(result["status"], "unhealthy");
         let checks = result["checks"].as_array().unwrap();
         let cred_check = checks
             .iter()
             .find(|c| c["name"] == "credential_injection")
             .unwrap();
-        assert_eq!(cred_check["status"], "warn");
+        assert_eq!(cred_check["status"], "fail");
     }
 
     #[fcp_async_core::runtime::test]
@@ -3004,6 +3080,49 @@ mod tests {
         let result = connector.handle_self_check().await.unwrap();
         assert_eq!(result["status"], "degraded");
         assert_eq!(result["reason_code"], "credential_injection_required");
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn host_callback_self_check_requires_an_admitted_invocation() {
+        let connector = configured_connector().await;
+        let result = connector.handle_self_check().await.unwrap();
+        assert_eq!(result["status"], "degraded");
+        assert_eq!(result["reason_code"], "invocation_authority_required");
+        assert_eq!(connector.client.as_ref().unwrap().total_requests(), 0);
+        let doctor = connector.handle_doctor().await.unwrap();
+        assert_eq!(doctor["status"], "degraded");
+        assert!(
+            doctor["checks"].as_array().unwrap().iter().any(|check| {
+                check["name"] == "credential_injection" && check["status"] == "warn"
+            })
+        );
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn missing_host_callback_preserves_local_webhook_readiness() {
+        let mut connector = GitHubConnector::new();
+        connector
+            .handle_configure(json!({
+                "credential_id": uuid::Uuid::new_v4().to_string()
+            }))
+            .await
+            .unwrap();
+        connector
+            .handle_handshake(json!({
+                "protocol_version": "2.0.0",
+                "zone": "z:work",
+                "host_public_key": vec![0u8; 32],
+                "nonce": vec![0u8; 32],
+                "capabilities_requested": ["github.process_webhook"]
+            }))
+            .await
+            .unwrap();
+        let health: HealthSnapshot =
+            serde_json::from_value(connector.handle_health().await.unwrap()).unwrap();
+        assert!(!health.is_ready());
+        let details = health.details.unwrap();
+        assert_eq!(details["provider_transport_ready"], false);
+        assert_eq!(details["webhook_ready"], true);
     }
 
     // ─── Introspection metadata tests ──────────────────────────────

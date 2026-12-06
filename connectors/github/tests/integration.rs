@@ -15,6 +15,8 @@
 #![allow(clippy::too_many_lines)]
 #![allow(clippy::doc_markdown)]
 
+mod support;
+
 use chrono::{Duration, Utc};
 use fcp_crypto::cose::CapabilityTokenBuilder;
 use fcp_crypto::ed25519::Ed25519SigningKey;
@@ -27,7 +29,7 @@ use wiremock::{
 };
 
 use fcp_github::client::GitHubClient;
-use fcp_github::connector::GitHubConnector;
+use support::{HostBackedConnector as GitHubConnector, HostProxy, PERMIT, PROVIDER_AUTHORIZATION};
 
 // ============================================================================
 // Helpers
@@ -61,6 +63,7 @@ fn generate_bound_token_with_resources(
             .iter()
             .map(|resource| (*resource).to_owned())
             .collect(),
+        credential_allow: vec![fcp_core::CredentialId::parse(TEST_CREDENTIAL_ID).unwrap()],
         ..Default::default()
     };
     let mut cbor = Vec::new();
@@ -914,6 +917,10 @@ async fn redirect_control_can_forward_credential_reference_and_mutation_body() {
 async fn github_mutations_do_not_follow_authenticated_redirects() {
     use fcp_github::client::GitHubAuth;
     use fcp_github::error::GitHubError;
+    use fcp_sdk::migration::HostEgressProxyClient;
+
+    let signing_key = Ed25519SigningKey::generate();
+    let authority = GitHubConnector::new();
 
     for status in [301, 302, 303, 307, 308] {
         for same_origin in [true, false] {
@@ -936,24 +943,22 @@ async fn github_mutations_do_not_follow_authenticated_redirects() {
                         target.uri()
                     };
                     let location = format!("{destination}/unadmitted");
-                    let (auth, auth_header, auth_value) = if secretless {
+                    let (auth, auth_value) = if secretless {
                         (
                             GitHubAuth::CredentialId(
                                 fcp_prelude::CredentialId::parse(TEST_CREDENTIAL_ID).unwrap(),
                             ),
-                            "X-FCP-Credential-ID",
-                            TEST_CREDENTIAL_ID,
+                            PROVIDER_AUTHORIZATION,
                         )
                     } else {
                         (
                             GitHubAuth::Token("boundary-test-token".into()),
-                            "Authorization",
                             "Bearer boundary-test-token",
                         )
                     };
                     Mock::given(method(verb))
                         .and(path(endpoint))
-                        .and(header(auth_header, auth_value))
+                        .and(header("Authorization", auth_value))
                         .respond_with(
                             ResponseTemplate::new(status)
                                 .insert_header("Location", location.as_str()),
@@ -965,6 +970,38 @@ async fn github_mutations_do_not_follow_authenticated_redirects() {
                         .unwrap()
                         .with_base_url(source.uri())
                         .with_retry_config(3, 1, 1);
+                    let proxy =
+                        secretless.then(|| HostProxy::start(&source.uri(), TEST_CREDENTIAL_ID));
+                    let client = if let Some(proxy) = &proxy {
+                        let operation_id = match operation {
+                            "issue" => "github.create_issue",
+                            "pull" => "github.create_pull_request",
+                            "merge" => "github.merge_pull_request",
+                            "workflow" => "github.trigger_workflow",
+                            _ => unreachable!("known boundary operation"),
+                        };
+                        let token =
+                            generate_valid_bound_token(&signing_key, &authority, operation_id);
+                        let request: fcp_core::InvokeRequest = serde_json::from_value(json!({
+                            "type": "invoke",
+                            "id": format!("redirect-{operation}-{status}-{same_origin}"),
+                            "connector_id": "fcp.github",
+                            "operation": operation_id,
+                            "zone_id": "z:work",
+                            "input": {"owner": "octocat", "repo": "hello-world"},
+                            "capability_token": token,
+                            "context": {"request_tags": {(fcp_manifest::HOST_EGRESS_PERMIT_TAG): PERMIT}}
+                        })).unwrap();
+                        client
+                            .with_host_egress_proxy(
+                                HostEgressProxyClient::new(proxy.url()).unwrap(),
+                            )
+                            .unwrap()
+                            .for_invocation(&request)
+                            .unwrap()
+                    } else {
+                        client
+                    };
                     let error = invoke_boundary_mutation(&client, operation)
                         .await
                         .expect_err("redirect must not authorize another provider request");
@@ -978,7 +1015,9 @@ async fn github_mutations_do_not_follow_authenticated_redirects() {
                         ),
                         "expected original {status} for {operation}, got {error:?}"
                     );
-                    assert_eq!(source.received_requests().await.unwrap().len(), 1);
+                    let requests = source.received_requests().await.unwrap();
+                    assert_eq!(requests.len(), 1);
+                    assert!(!requests[0].headers.contains_key("x-fcp-credential-id"));
                     assert!(target.received_requests().await.unwrap().is_empty());
                     source.verify().await;
                 }
@@ -1708,6 +1747,53 @@ async fn capability_missing_token_fails() {
     );
 }
 
+/// Missing host permits fail before either callback or provider dispatch.
+#[fcp_async_core::test]
+async fn provider_invoke_without_host_permit_never_contacts_host_or_provider() {
+    let host = MockServer::start().await;
+    let provider = MockServer::start().await;
+    let mut connector = GitHubConnector::new();
+    connector
+        .handle_configure(json!({
+            "credential_id": TEST_CREDENTIAL_ID,
+            "base_url": provider.uri(),
+            "host_egress_proxy_url": host.uri()
+        }))
+        .await
+        .unwrap();
+    let signing_key = setup_handshake(&mut connector, &["github.read"]).await;
+    let token = generate_valid_bound_token(&signing_key, &connector, "github.get_repo");
+    let request = json!({
+        "type": "invoke",
+        "id": "missing-host-permit",
+        "connector_id": "fcp.github",
+        "operation": "github.get_repo",
+        "zone_id": "z:work",
+        "input": {"owner": "octocat", "repo": "hello-world"},
+        "capability_token": token
+    });
+    for context in [None, Some(json!({"request_tags": {}}))] {
+        let mut request = request.clone();
+        if let Some(context) = context {
+            request["context"] = context;
+        }
+        let error = connector
+            .raw()
+            .handle_invoke(request)
+            .await
+            .expect_err("a signed capability alone cannot replace an active host permit");
+        assert!(
+            matches!(
+                &error,
+                fcp_core::FcpError::InvalidRequest { message, .. } if message.contains("permit")
+            ),
+            "expected missing host permit refusal, got {error:?}"
+        );
+    }
+    assert!(host.received_requests().await.unwrap().is_empty());
+    assert!(provider.received_requests().await.unwrap().is_empty());
+}
+
 /// Invoke before handshake fails (no verifier).
 #[fcp_async_core::test]
 async fn capability_no_handshake_fails() {
@@ -1839,7 +1925,7 @@ async fn lifecycle_health_before_configure() {
     assert_eq!(details["instance_id"], connector.instance_id().as_str());
 }
 
-/// Health requires both configuration and a successful handshake before readiness.
+/// Health requires a host callback and a successful handshake before readiness.
 #[fcp_async_core::test]
 async fn lifecycle_health_after_configure() {
     let mock_server = MockServer::start().await;
@@ -1856,6 +1942,7 @@ async fn lifecycle_health_after_configure() {
     let details = health.details.expect("lifecycle details");
     assert_eq!(details["configured"], true);
     assert_eq!(details["handshaken"], false);
+    assert_eq!(details["provider_transport_ready"], true);
     assert_eq!(details["api_url"], mock_server.uri());
 
     setup_handshake(&mut connector, &["github.read"]).await;
@@ -1870,6 +1957,7 @@ async fn lifecycle_health_after_configure() {
     let details = health.details.expect("lifecycle details");
     assert_eq!(details["configured"], true);
     assert_eq!(details["handshaken"], true);
+    assert_eq!(details["provider_transport_ready"], true);
     assert_eq!(details["instance_id"], connector.instance_id().as_str());
     assert!(
         mock_server.received_requests().await.unwrap().is_empty(),
@@ -2426,7 +2514,7 @@ async fn config_custom_base_url() {
 
     Mock::given(method("GET"))
         .and(path("/repos/octocat/hello-world"))
-        .and(header("X-FCP-Credential-ID", TEST_CREDENTIAL_ID))
+        .and(header("Authorization", PROVIDER_AUTHORIZATION))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "id": 1_296_269,
             "name": "hello-world",
@@ -2469,6 +2557,9 @@ async fn config_custom_base_url() {
         .expect("get_repo via custom base_url should succeed");
 
     assert_eq!(result["repository"]["stargazers_count"], 99);
+    let requests = mock_server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(!requests[0].headers.contains_key("x-fcp-credential-id"));
 }
 
 // ============================================================================
@@ -2495,7 +2586,7 @@ async fn doctor_before_configure() {
     assert_eq!(config_check["status"], "fail");
 }
 
-/// Doctor after secretless configure reports degraded until an egress injector is present.
+/// Doctor reports configured transport without claiming provider connectivity.
 #[fcp_async_core::test]
 async fn doctor_after_configure() {
     let _ctx = AsyncTestContext::for_scenario("github.doctor.after_configure");
@@ -2528,9 +2619,9 @@ async fn doctor_after_configure() {
     assert_eq!(cred_check["status"], "warn");
 }
 
-/// Doctor with credential_id mode reports degraded (warn on credential_injection).
+/// A credential handle without a host callback is not a usable provider transport.
 #[fcp_async_core::test]
-async fn doctor_credential_id_mode_degraded() {
+async fn doctor_credential_id_without_callback_unhealthy() {
     let _ctx = AsyncTestContext::for_scenario("github.doctor.credential_id");
     let mut connector = GitHubConnector::new();
 
@@ -2546,10 +2637,9 @@ async fn doctor_credential_id_mode_degraded() {
         .await
         .expect("doctor should succeed");
 
-    // All pass except credential_injection is warn => overall "degraded"
     assert_eq!(
-        result["status"], "degraded",
-        "doctor should be degraded with credential_id auth: {result}"
+        result["status"], "unhealthy",
+        "doctor should report the missing host credential transport: {result}"
     );
 
     let checks = result["checks"].as_array().unwrap();
@@ -2557,7 +2647,7 @@ async fn doctor_credential_id_mode_degraded() {
         .iter()
         .find(|c| c["name"] == "credential_injection")
         .unwrap();
-    assert_eq!(cred_check["status"], "warn");
+    assert_eq!(cred_check["status"], "fail");
 }
 
 /// SelfCheck before configure reports failed.
@@ -2593,9 +2683,10 @@ async fn self_check_credential_id_mode() {
         .expect("self_check should return a report");
 
     assert_eq!(result["status"], "degraded");
+    assert_eq!(result["reason_code"], "credential_injection_required");
 }
 
-/// SelfCheck in secretless mode reports degraded without an egress injector.
+/// A configured callback does not authorize SelfCheck to probe the provider.
 #[fcp_async_core::test]
 async fn self_check_connectivity_ok() {
     let _ctx = AsyncTestContext::for_scenario("github.self_check.ok");
@@ -2619,10 +2710,11 @@ async fn self_check_connectivity_ok() {
         .expect("self_check should return a report");
 
     assert_eq!(result["status"], "degraded");
-    assert_eq!(result["reason_code"], "credential_injection_required");
+    assert_eq!(result["reason_code"], "invocation_authority_required");
+    assert!(mock_server.received_requests().await.unwrap().is_empty());
 }
 
-/// SelfCheck does not expose raw connectivity status before credential injection.
+/// Provider refusal remains unobserved until an admitted invocation probes it.
 #[fcp_async_core::test]
 async fn self_check_connectivity_failed() {
     let _ctx = AsyncTestContext::for_scenario("github.self_check.failed");
@@ -2645,7 +2737,8 @@ async fn self_check_connectivity_failed() {
         .expect("self_check should return a report");
 
     assert_eq!(result["status"], "degraded");
-    assert_eq!(result["reason_code"], "credential_injection_required");
+    assert_eq!(result["reason_code"], "invocation_authority_required");
+    assert!(mock_server.received_requests().await.unwrap().is_empty());
 }
 
 // ============================================================================

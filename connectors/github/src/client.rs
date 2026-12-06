@@ -1,12 +1,22 @@
 //! GitHub API client.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::Duration;
 
+use base64::Engine;
 use bytes::Bytes;
-use fcp_prelude::CredentialId;
+use fcp_async_core::ExecutionContext;
+use fcp_manifest::{
+    Base64Bytes, HOST_EGRESS_PERMIT_TAG, HostEgressContext, HostEgressHttpHeader,
+    HostEgressHttpRequest,
+};
+use fcp_prelude::{CredentialId, InvokeRequest};
 use fcp_sdk::migration::{
-    AttemptOutcome, HttpRetryConfig, RetryLoop, transport_error_reached_service,
+    AttemptOutcome, HostEgressProxyClient, HttpRetryConfig, RetryLoop,
+    transport_error_reached_service,
 };
 use fcp_sdk::{ConnectorRuntime, ConnectorRuntimeConfig};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -25,14 +35,37 @@ use crate::{
 /// Default API base URL.
 pub const DEFAULT_BASE_URL: &str = "https://api.github.com";
 
+// Keep these budgets aligned with manifest.toml. The host independently checks
+// the manifest before dispatch; the connector also bounds decoded response data.
+fn response_limit(operation: &str) -> usize {
+    match operation {
+        "github.search_issues"
+        | "github.search_repos"
+        | "github.search_code"
+        | "github.get_file_content" => 10 * 1024 * 1024,
+        "github.list_workflows" => 5 * 1024 * 1024,
+        _ => 1024 * 1024,
+    }
+}
+
+fn operation_timeout(operation: &str) -> Duration {
+    match operation {
+        "github.search_issues" | "github.search_repos" | "github.search_code" => {
+            Duration::from_secs(60)
+        }
+        _ => Duration::from_secs(30),
+    }
+}
+
 fn build_github_http_transport(builder: reqwest::ClientBuilder) -> GitHubResult<Client> {
     // Only the SDK may decide whether an operation is safe to replay.
-    // Redirects can forward credential-reference headers or repeat a mutation
+    // Redirects can forward credentials or repeat a mutation
     // under a repository that was never authorized. Apply these restrictions
     // last, after all other transport settings.
     builder
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
+        .no_proxy()
         .build()
         .map_err(GitHubError::Http)
 }
@@ -145,13 +178,18 @@ impl GitHubAuth {
 }
 
 /// GitHub API client with retry logic and rate limit awareness.
+#[derive(Clone)]
 pub struct GitHubClient {
     client: Client,
     auth: GitHubAuth,
     base_url: String,
     runtime: ConnectorRuntime,
     retry_config: HttpRetryConfig,
-    total_requests: AtomicU64,
+    total_requests: Arc<AtomicU64>,
+    proxy: Option<HostEgressProxyClient>,
+    // Authority is bound to this invocation clone, never shared mutable state.
+    invocation: Option<HostEgressContext>,
+    invocation_context: Option<ExecutionContext>,
 }
 
 impl std::fmt::Debug for GitHubClient {
@@ -160,6 +198,7 @@ impl std::fmt::Debug for GitHubClient {
             .field("auth", &self.auth)
             .field("base_url", &self.base_url)
             .field("retry_config", &self.retry_config)
+            .field("host_egress_proxy", &self.proxy.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -197,21 +236,124 @@ impl GitHubClient {
                 max_delay_ms: 60_000,
                 ..HttpRetryConfig::default()
             },
-            total_requests: AtomicU64::new(0),
+            total_requests: Arc::new(AtomicU64::new(0)),
+            proxy: None,
+            invocation: None,
+            invocation_context: None,
         })
     }
 
-    /// Apply auth headers to a request builder.
-    fn apply_auth(&self, builder: RequestBuilder) -> RequestBuilder {
+    /// Authenticate an explicit direct-token client. Credential references can
+    /// only travel in a host RPC envelope, never an unauthenticated fallback.
+    fn apply_auth(&self, builder: RequestBuilder) -> GitHubResult<RequestBuilder> {
         match &self.auth {
-            GitHubAuth::Token(token) => builder.header("Authorization", format!("Bearer {token}")),
-            GitHubAuth::CredentialId(id) => builder.header("X-FCP-Credential-ID", id.to_string()),
+            GitHubAuth::Token(token) => Ok(builder.bearer_auth(token)),
+            GitHubAuth::CredentialId(_) => Err(GitHubError::ValidationError {
+                message: "credential_id requires host-mediated HTTP transport".into(),
+            }),
         }
+    }
+
+    /// Install the host callback used for secretless provider requests.
+    ///
+    /// # Errors
+    /// Rejects mixing direct tokens and host credential injection.
+    pub fn with_host_egress_proxy(mut self, proxy: HostEgressProxyClient) -> GitHubResult<Self> {
+        if !self.auth.is_secretless() {
+            return Err(GitHubError::ValidationError {
+                message: "host egress requires credential_id authentication".into(),
+            });
+        }
+        self.proxy = Some(proxy);
+        self.invocation = None;
+        self.invocation_context = None;
+        Ok(self)
+    }
+
+    /// Whether secretless HTTP has a configured host callback. Connectivity and
+    /// authorization are established only by a subsequent admitted invocation.
+    #[must_use]
+    pub fn has_host_egress_proxy(&self) -> bool {
+        self.proxy.is_some()
+    }
+
+    /// Bind the original signed request and opaque host dispatch permit to one
+    /// invocation. Cloning cannot replace authority on any concurrent request.
+    ///
+    /// # Errors
+    /// Rejects missing callback/permit, malformed envelopes, or zero deadlines.
+    pub fn for_invocation(&self, request: &InvokeRequest) -> GitHubResult<Self> {
+        if request.r#type != "invoke" || request.id.0.is_empty() {
+            return Err(GitHubError::ValidationError {
+                message: "host egress requires a canonical invoke envelope".into(),
+            });
+        }
+        request
+            .validate_idempotency_key()
+            .map_err(|_| GitHubError::ValidationError {
+                message: "invalid invocation idempotency key".into(),
+            })?;
+        if request.deadline_ms == Some(0) {
+            return Err(GitHubError::ValidationError {
+                message: "invocation deadline must be positive".into(),
+            });
+        }
+        let timeout = request.deadline_ms.map_or_else(
+            || operation_timeout(request.operation.as_str()),
+            |millis| {
+                Duration::from_millis(millis).min(operation_timeout(request.operation.as_str()))
+            },
+        );
+        let mut client = self.clone();
+        client.invocation_context = Some(self.runtime.request_context_with_timeout(timeout));
+        if self.auth.is_secretless() {
+            let proxy = self
+                .proxy
+                .as_ref()
+                .ok_or_else(|| GitHubError::ValidationError {
+                    message: "credential_id requires a configured host egress proxy".into(),
+                })?;
+            let permit = request
+                .context
+                .as_ref()
+                .and_then(|context| context.request_tags.get(HOST_EGRESS_PERMIT_TAG))
+                .filter(|permit| !permit.is_empty())
+                .ok_or_else(|| GitHubError::ValidationError {
+                    message: "host egress requires an active invocation permit".into(),
+                })?;
+            let capability = request.capability_token.raw().to_cbor().map_err(|_| {
+                GitHubError::ValidationError {
+                    message: "capability token cannot be encoded for host egress".into(),
+                }
+            })?;
+            // Base64 expansion plus the bounded attribution/header envelope.
+            let proxy_limit = response_limit(request.operation.as_str()) * 4 / 3 + 64 * 1024;
+            client.proxy = Some(
+                proxy
+                    .clone()
+                    .with_timeout(timeout)
+                    .and_then(|proxy| proxy.with_max_response_bytes(proxy_limit))
+                    .map_err(|_| GitHubError::ValidationError {
+                        message: "invalid host egress proxy bounds".into(),
+                    })?,
+            );
+            client.invocation = Some(HostEgressContext {
+                connector_id: request.connector_id.to_string(),
+                operation_id: request.operation.to_string(),
+                zone_id: request.zone_id.to_string(),
+                request_id: request.id.to_string(),
+                correlation_id: request.correlation_id.as_ref().map(ToString::to_string),
+                capability_token_cbor_b64: base64::engine::general_purpose::STANDARD
+                    .encode(capability),
+                invocation_permit: Some(permit.clone()),
+            });
+        }
+        Ok(client)
     }
 
     /// Perform a health check by fetching the authenticated user.
     pub async fn health_check(&self) -> GitHubResult<serde_json::Value> {
-        self.get("/user").await
+        self.get("github.health", "/user").await
     }
 
     /// Set the base URL (for testing).
@@ -246,6 +388,12 @@ impl GitHubClient {
         self.total_requests.load(Ordering::Relaxed)
     }
 
+    fn request_context(&self) -> ExecutionContext {
+        self.invocation_context
+            .as_ref()
+            .map_or_else(|| self.runtime.request_context(), ExecutionContext::child)
+    }
+
     // ── Issue operations ──────────────────────────────────────────
 
     /// Create an issue.
@@ -261,8 +409,12 @@ impl GitHubClient {
     ) -> GitHubResult<Issue> {
         validate_owner_repo(owner, "owner")?;
         validate_owner_repo(repo, "repo")?;
-        self.post(&format!("/repos/{owner}/{repo}/issues"), req)
-            .await
+        self.post(
+            "github.create_issue",
+            &format!("/repos/{owner}/{repo}/issues"),
+            req,
+        )
+        .await
     }
 
     /// Get a single issue.
@@ -278,8 +430,11 @@ impl GitHubClient {
     ) -> GitHubResult<Issue> {
         validate_owner_repo(owner, "owner")?;
         validate_owner_repo(repo, "repo")?;
-        self.get(&format!("/repos/{owner}/{repo}/issues/{issue_number}"))
-            .await
+        self.get(
+            "github.get_issue",
+            &format!("/repos/{owner}/{repo}/issues/{issue_number}"),
+        )
+        .await
     }
 
     /// Search issues and pull requests.
@@ -294,9 +449,10 @@ impl GitHubClient {
     ) -> GitHubResult<SearchResults<Issue>> {
         let PageRequest { page, per_page } = pagination.validate(true)?;
         let encoded = urlencoding::encode(query);
-        self.get(&format!(
-            "/search/issues?q={encoded}&page={page}&per_page={per_page}"
-        ))
+        self.get(
+            "github.search_issues",
+            &format!("/search/issues?q={encoded}&page={page}&per_page={per_page}"),
+        )
         .await
     }
 
@@ -315,8 +471,12 @@ impl GitHubClient {
     ) -> GitHubResult<PullRequest> {
         validate_owner_repo(owner, "owner")?;
         validate_owner_repo(repo, "repo")?;
-        self.post(&format!("/repos/{owner}/{repo}/pulls"), req)
-            .await
+        self.post(
+            "github.create_pull_request",
+            &format!("/repos/{owner}/{repo}/pulls"),
+            req,
+        )
+        .await
     }
 
     /// Get a single pull request.
@@ -332,8 +492,11 @@ impl GitHubClient {
     ) -> GitHubResult<PullRequest> {
         validate_owner_repo(owner, "owner")?;
         validate_owner_repo(repo, "repo")?;
-        self.get(&format!("/repos/{owner}/{repo}/pulls/{pull_number}"))
-            .await
+        self.get(
+            "github.get_pull_request",
+            &format!("/repos/{owner}/{repo}/pulls/{pull_number}"),
+        )
+        .await
     }
 
     /// Merge a pull request.
@@ -351,6 +514,7 @@ impl GitHubClient {
         validate_owner_repo(owner, "owner")?;
         validate_owner_repo(repo, "repo")?;
         self.put(
+            "github.merge_pull_request",
             &format!("/repos/{owner}/{repo}/pulls/{pull_number}/merge"),
             req,
         )
@@ -367,7 +531,8 @@ impl GitHubClient {
     pub async fn get_repo(&self, owner: &str, repo: &str) -> GitHubResult<Repository> {
         validate_owner_repo(owner, "owner")?;
         validate_owner_repo(repo, "repo")?;
-        self.get(&format!("/repos/{owner}/{repo}")).await
+        self.get("github.get_repo", &format!("/repos/{owner}/{repo}"))
+            .await
     }
 
     /// Search repositories.
@@ -382,9 +547,10 @@ impl GitHubClient {
     ) -> GitHubResult<SearchResults<Repository>> {
         let PageRequest { page, per_page } = pagination.validate(true)?;
         let encoded = urlencoding::encode(query);
-        self.get(&format!(
-            "/search/repositories?q={encoded}&page={page}&per_page={per_page}"
-        ))
+        self.get(
+            "github.search_repos",
+            &format!("/search/repositories?q={encoded}&page={page}&per_page={per_page}"),
+        )
         .await
     }
 
@@ -404,9 +570,10 @@ impl GitHubClient {
         validate_owner_repo(owner, "owner")?;
         validate_owner_repo(repo, "repo")?;
         let PageRequest { page, per_page } = pagination.validate(false)?;
-        self.get(&format!(
-            "/repos/{owner}/{repo}/actions/workflows?page={page}&per_page={per_page}"
-        ))
+        self.get(
+            "github.list_workflows",
+            &format!("/repos/{owner}/{repo}/actions/workflows?page={page}&per_page={per_page}"),
+        )
         .await
     }
 
@@ -437,13 +604,25 @@ impl GitHubClient {
             }
             body["inputs"] = serde_json::Value::Object(inputs.clone());
         }
+        if self.auth.is_secretless() {
+            self.host_request(
+                "github.trigger_workflow",
+                "POST",
+                &format!(
+                    "/repos/{owner}/{repo}/actions/workflows/{encoded_workflow_id}/dispatches"
+                ),
+                Some(serde_json::to_vec(&body)?),
+            )
+            .await?;
+            return Ok(());
+        }
         let url = format!(
             "{}/repos/{owner}/{repo}/actions/workflows/{encoded_workflow_id}/dispatches",
             self.base_url
         );
 
         self.total_requests.fetch_add(1, Ordering::Relaxed);
-        let ctx = self.runtime.request_context();
+        let ctx = self.request_context();
         let policy = self.retry_config.to_retry_policy();
 
         RetryLoop::execute(&ctx, &policy, |attempt| {
@@ -452,8 +631,11 @@ impl GitHubClient {
             async move {
                 debug!(attempt, "Triggering workflow dispatch");
 
-                match self
-                    .apply_auth(self.client.post(url))
+                let builder = match self.apply_auth(self.client.post(url)) {
+                    Ok(builder) => builder,
+                    Err(error) => return AttemptOutcome::Terminal(error),
+                };
+                match builder
                     .header("Accept", "application/vnd.github+json")
                     .header("X-GitHub-Api-Version", "2022-11-28")
                     .json(body)
@@ -534,7 +716,7 @@ impl GitHubClient {
             endpoint.push_str("?ref=");
             endpoint.push_str(&urlencoding::encode(git_ref));
         }
-        self.get(&endpoint).await
+        self.get("github.get_file_content", &endpoint).await
     }
 
     // ── Code Search ───────────────────────────────────────────────
@@ -551,22 +733,27 @@ impl GitHubClient {
     ) -> GitHubResult<SearchResults<CodeSearchItem>> {
         let PageRequest { page, per_page } = pagination.validate(true)?;
         let encoded = urlencoding::encode(query);
-        self.get(&format!(
-            "/search/code?q={encoded}&page={page}&per_page={per_page}"
-        ))
+        self.get(
+            "github.search_code",
+            &format!("/search/code?q={encoded}&page={page}&per_page={per_page}"),
+        )
         .await
     }
 
     // ── HTTP primitives ───────────────────────────────────────────
 
     /// Make a GET request with retries via [`RetryLoop`].
-    async fn get<R>(&self, endpoint: &str) -> GitHubResult<R>
+    async fn get<R>(&self, operation: &str, endpoint: &str) -> GitHubResult<R>
     where
         R: serde::de::DeserializeOwned + Send,
     {
+        if self.auth.is_secretless() {
+            let bytes = self.host_request(operation, "GET", endpoint, None).await?;
+            return serde_json::from_slice(&bytes).map_err(GitHubError::Json);
+        }
         let url = format!("{}{endpoint}", self.base_url);
         self.total_requests.fetch_add(1, Ordering::Relaxed);
-        let ctx = self.runtime.request_context();
+        let ctx = self.request_context();
         let policy = self.retry_config.to_retry_policy();
 
         RetryLoop::execute(&ctx, &policy, |attempt| {
@@ -574,8 +761,11 @@ impl GitHubClient {
             async move {
                 debug!(attempt, endpoint, "GitHub API GET");
 
-                match self
-                    .apply_auth(self.client.get(url))
+                let builder = match self.apply_auth(self.client.get(url)) {
+                    Ok(builder) => builder,
+                    Err(error) => return AttemptOutcome::Terminal(error),
+                };
+                match builder
                     .header("Accept", "application/vnd.github+json")
                     .header("X-GitHub-Api-Version", "2022-11-28")
                     .send()
@@ -601,14 +791,19 @@ impl GitHubClient {
     }
 
     /// Make a POST request with retries via [`RetryLoop`].
-    async fn post<T, R>(&self, endpoint: &str, body: &T) -> GitHubResult<R>
+    async fn post<T, R>(&self, operation: &str, endpoint: &str, body: &T) -> GitHubResult<R>
     where
         T: serde::Serialize + Sync,
         R: serde::de::DeserializeOwned + Send,
     {
+        if self.auth.is_secretless() {
+            return self
+                .host_json_mutation(operation, "POST", endpoint, body)
+                .await;
+        }
         let url = format!("{}{endpoint}", self.base_url);
         self.total_requests.fetch_add(1, Ordering::Relaxed);
-        let ctx = self.runtime.request_context();
+        let ctx = self.request_context();
         let policy = self.retry_config.to_retry_policy();
 
         RetryLoop::execute(&ctx, &policy, |attempt| {
@@ -616,8 +811,11 @@ impl GitHubClient {
             async move {
                 debug!(attempt, endpoint, "GitHub API POST");
 
-                match self
-                    .apply_auth(self.client.post(url))
+                let builder = match self.apply_auth(self.client.post(url)) {
+                    Ok(builder) => builder,
+                    Err(error) => return AttemptOutcome::Terminal(error),
+                };
+                match builder
                     .header("Accept", "application/vnd.github+json")
                     .header("X-GitHub-Api-Version", "2022-11-28")
                     .json(body)
@@ -653,14 +851,19 @@ impl GitHubClient {
     }
 
     /// Merge through PUT without replaying a possibly applied mutation.
-    async fn put<T, R>(&self, endpoint: &str, body: &T) -> GitHubResult<R>
+    async fn put<T, R>(&self, operation: &str, endpoint: &str, body: &T) -> GitHubResult<R>
     where
         T: serde::Serialize + Sync,
         R: serde::de::DeserializeOwned + Send,
     {
+        if self.auth.is_secretless() {
+            return self
+                .host_json_mutation(operation, "PUT", endpoint, body)
+                .await;
+        }
         let url = format!("{}{endpoint}", self.base_url);
         self.total_requests.fetch_add(1, Ordering::Relaxed);
-        let ctx = self.runtime.request_context();
+        let ctx = self.request_context();
         let policy = self.retry_config.to_retry_policy();
 
         RetryLoop::execute(&ctx, &policy, |attempt| {
@@ -668,8 +871,11 @@ impl GitHubClient {
             async move {
                 debug!(attempt, endpoint, "GitHub API PUT");
 
-                match self
-                    .apply_auth(self.client.put(url))
+                let builder = match self.apply_auth(self.client.put(url)) {
+                    Ok(builder) => builder,
+                    Err(error) => return AttemptOutcome::Terminal(error),
+                };
+                match builder
                     .header("Accept", "application/vnd.github+json")
                     .header("X-GitHub-Api-Version", "2022-11-28")
                     .json(body)
@@ -701,7 +907,192 @@ impl GitHubClient {
         .await
     }
 
-    /// Handle a response, deserializing success or parsing errors.
+    /// Secretless transport can only use an admitted invocation's host callback.
+    /// The callback independently authorizes the signed operation, target URL,
+    /// credential allow-list and dispatch permit before injecting credentials.
+    async fn host_request(
+        &self,
+        operation: &str,
+        method: &str,
+        endpoint: &str,
+        body: Option<Vec<u8>>,
+    ) -> GitHubResult<Bytes> {
+        let proxy = self
+            .proxy
+            .as_ref()
+            .ok_or_else(|| GitHubError::ValidationError {
+                message: "credential_id requires a configured host egress proxy".into(),
+            })?;
+        let context = self
+            .invocation
+            .as_ref()
+            .filter(|context| context.operation_id == operation)
+            .ok_or_else(|| GitHubError::ValidationError {
+                message: "host egress requires matching admitted invocation authority".into(),
+            })?;
+        let GitHubAuth::CredentialId(credential_id) = &self.auth else {
+            return Err(GitHubError::ValidationError {
+                message: "host egress requires credential_id authentication".into(),
+            });
+        };
+        let ctx = self
+            .invocation_context
+            .as_ref()
+            .ok_or_else(|| GitHubError::ValidationError {
+                message: "host egress requires an invocation deadline".into(),
+            })?;
+        let mut headers = vec![
+            HostEgressHttpHeader {
+                name: "accept".into(),
+                value: "application/vnd.github+json".into(),
+            },
+            HostEgressHttpHeader {
+                name: "x-github-api-version".into(),
+                value: "2022-11-28".into(),
+            },
+            HostEgressHttpHeader {
+                name: "user-agent".into(),
+                value: "fcp-github/0.1.0".into(),
+            },
+        ];
+        if body.is_some() {
+            headers.push(HostEgressHttpHeader {
+                name: "content-type".into(),
+                value: "application/json".into(),
+            });
+        }
+        let request = HostEgressHttpRequest {
+            context: context.clone(),
+            url: format!("{}{endpoint}", self.base_url),
+            method: method.into(),
+            headers,
+            body: body.map(Base64Bytes::from_vec),
+            credential_id: Some(credential_id.to_string()),
+        };
+        let mutation = method != "GET";
+        let limit = response_limit(operation);
+        self.total_requests.fetch_add(1, Ordering::Relaxed);
+        let policy = self.retry_config.to_retry_policy();
+        let request = &request;
+        let result = RetryLoop::execute(ctx, &policy, move |_attempt| async move {
+            let response = match proxy.http(request).await {
+                Ok(response) => response,
+                Err(error) => {
+                    // A failed connector-to-host hop cannot prove the host did
+                    // not dispatch the write. Never retry or fall back, and do
+                    // not retain host error text that may echo signed authority.
+                    return AttemptOutcome::Terminal(if mutation {
+                        GitHubError::MutationOutcomeUnknown {
+                            status: error.status(),
+                        }
+                    } else {
+                        GitHubError::HostProxy {
+                            status: error.status(),
+                        }
+                    });
+                }
+            };
+            if !response.egress.credential_injected {
+                return AttemptOutcome::Terminal(if mutation {
+                    GitHubError::MutationOutcomeUnknown { status: None }
+                } else {
+                    GitHubError::HostProxy { status: None }
+                });
+            }
+            if response.body.as_bytes().len() > limit {
+                return AttemptOutcome::Terminal(if mutation {
+                    GitHubError::MutationOutcomeUnknown {
+                        status: Some(response.status),
+                    }
+                } else {
+                    GitHubError::ResponseTooLarge { limit }
+                });
+            }
+            // The SDK checked status range and exact request/operation/zone/
+            // correlation attribution plus the host's decision and execution mode.
+            let status = match StatusCode::from_u16(response.status) {
+                Ok(status) => status,
+                Err(_) => return AttemptOutcome::Terminal(GitHubError::HostProxy { status: None }),
+            };
+            let bytes = Bytes::copy_from_slice(response.body.as_bytes());
+            if status.is_success() {
+                return AttemptOutcome::Success(bytes);
+            }
+            let header_number = |name: &str| {
+                response
+                    .headers
+                    .iter()
+                    .find(|header| header.name.eq_ignore_ascii_case(name))
+                    .and_then(|header| header.value.parse::<u64>().ok())
+            };
+            let retry_after_secs = header_number("retry-after");
+            let error = if status == StatusCode::FORBIDDEN
+                && header_number("x-ratelimit-remaining") == Some(0)
+            {
+                GitHubError::RateLimited {
+                    retry_after_ms: retry_after_secs.unwrap_or(60).saturating_mul(1000),
+                }
+            } else {
+                parse_error_response(status, &bytes, retry_after_secs)
+            };
+            if mutation {
+                // Retryability must stay false in the returned FCP error too,
+                // so the host cannot replay a write after this loop stops.
+                AttemptOutcome::Terminal(if status.is_server_error() {
+                    GitHubError::MutationOutcomeUnknown {
+                        status: Some(response.status),
+                    }
+                } else if error.is_retryable() {
+                    GitHubError::MutationRejected {
+                        status: response.status,
+                    }
+                } else {
+                    error
+                })
+            } else if error.is_retryable() {
+                AttemptOutcome::Retryable {
+                    retry_after: error.retry_after(),
+                    error,
+                }
+            } else {
+                AttemptOutcome::Terminal(error)
+            }
+        })
+        .await;
+        if mutation {
+            // Cancellation/deadline errors are produced outside the attempt
+            // closure; those also leave a submitted write's outcome unknown.
+            result.map_err(|error| match error {
+                GitHubError::Api {
+                    status_code: Some(408 | 499 | 500),
+                    ..
+                } => GitHubError::MutationOutcomeUnknown { status: None },
+                other => other,
+            })
+        } else {
+            result
+        }
+    }
+
+    async fn host_json_mutation<T, R>(
+        &self,
+        operation: &str,
+        method: &str,
+        endpoint: &str,
+        body: &T,
+    ) -> GitHubResult<R>
+    where
+        T: serde::Serialize + Sync,
+        R: serde::de::DeserializeOwned + Send,
+    {
+        let bytes = self
+            .host_request(operation, method, endpoint, Some(serde_json::to_vec(body)?))
+            .await?;
+        serde_json::from_slice(&bytes)
+            .map_err(|_| GitHubError::MutationOutcomeUnknown { status: None })
+    }
+
+    /// Handle a direct-token response, deserializing success or parsing errors.
     async fn handle_response<R>(&self, response: Response) -> GitHubResult<R>
     where
         R: serde::de::DeserializeOwned + Send,
@@ -839,6 +1230,10 @@ mod urlencoding {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fcp_crypto::cose::CapabilityTokenBuilder;
+    use fcp_crypto::ed25519::Ed25519SigningKey;
+    use fcp_manifest::{HostEgressDecisionMetadata, HostEgressHttpResponse};
+    use fcp_prelude::{CapabilityConstraints, CapabilityToken, FcpError};
     use fcp_testkit::LogCapture;
     use std::{
         io::{BufRead, BufReader, Read, Write},
@@ -1418,6 +1813,462 @@ mod tests {
         let auth = GitHubAuth::Token("test_token".into());
         let client = GitHubClient::new_with_auth(auth);
         assert!(client.is_ok());
+    }
+
+    const TEST_CREDENTIAL_ID: &str = "11223344-5566-7788-99aa-bbccddeeff00";
+
+    fn credential_client(provider: &TcpListener) -> GitHubClient {
+        GitHubClient::new_with_auth(GitHubAuth::CredentialId(
+            CredentialId::parse(TEST_CREDENTIAL_ID).unwrap(),
+        ))
+        .unwrap()
+        .with_base_url(format!("http://{}", provider.local_addr().unwrap()))
+        .with_retry_config(3, 1, 2)
+    }
+
+    fn proxy_invocation(operation: &str) -> InvokeRequest {
+        let key = Ed25519SigningKey::generate();
+        let now = chrono::Utc::now();
+        let capability = match operation {
+            "github.trigger_workflow" | "github.merge_pull_request" => "github.admin",
+            "github.create_issue" | "github.create_pull_request" => "github.write",
+            _ => "github.read",
+        };
+        let constraints = CapabilityConstraints {
+            resource_allow: vec!["*".into()],
+            credential_allow: vec![CredentialId::parse(TEST_CREDENTIAL_ID).unwrap()],
+            ..Default::default()
+        };
+        let mut constraints_cbor = Vec::new();
+        ciborium::into_writer(&constraints, &mut constraints_cbor).unwrap();
+        let token = CapabilityTokenBuilder::new()
+            .capability_id(capability)
+            .zone_id("z:work")
+            .principal("user:test")
+            .operations(&[operation])
+            .issuer("node:test")
+            .validity(now, now + chrono::Duration::hours(1))
+            .target_instance("proxy-client-test-instance")
+            .try_constraints_cbor(&constraints_cbor)
+            .unwrap()
+            .sign(&key)
+            .unwrap();
+        serde_json::from_value(serde_json::json!({
+            "type": "invoke",
+            "id": "proxy-client-test",
+            "connector_id": "fcp.github",
+            "zone_id": "z:work",
+            "operation": operation,
+            "input": {"owner": "octocat", "repo": "hello-world"},
+            "capability_token": CapabilityToken::from_raw(token),
+            "deadline_ms": 5000,
+            "correlation_id": uuid::Uuid::new_v4().to_string(),
+            "context": {"request_tags": {(HOST_EGRESS_PERMIT_TAG): "test-host-permit"}}
+        }))
+        .unwrap()
+    }
+
+    fn proxy_response(
+        request: &InvokeRequest,
+        provider: &TcpListener,
+        status: u16,
+        body: Vec<u8>,
+    ) -> serde_json::Value {
+        serde_json::to_value(HostEgressHttpResponse {
+            status,
+            headers: Vec::new(),
+            body: Base64Bytes::from_vec(body),
+            egress: HostEgressDecisionMetadata {
+                connector_id: request.connector_id.to_string(),
+                operation_id: request.operation.to_string(),
+                zone_id: request.zone_id.to_string(),
+                request_id: request.id.to_string(),
+                correlation_id: request.correlation_id.as_ref().map(ToString::to_string),
+                execution_mode: "host_egress_proxy".into(),
+                constraint_source: "manifest".into(),
+                decision: "allow".into(),
+                resolved_host: "127.0.0.1".into(),
+                resolved_port: provider.local_addr().unwrap().port(),
+                credential_injected: true,
+                elapsed_ms: 1,
+            },
+        })
+        .unwrap()
+    }
+
+    fn assert_no_provider_request(provider: &TcpListener) {
+        assert!(
+            matches!(provider.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+        );
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn credential_reference_never_falls_back_to_direct_provider_http() {
+        let provider = TcpListener::bind("127.0.0.1:0").unwrap();
+        provider.set_nonblocking(true).unwrap();
+        let client = credential_client(&provider);
+        assert!(matches!(
+            client.get_repo("octocat", "hello-world").await.unwrap_err(),
+            GitHubError::ValidationError { .. }
+        ));
+        assert!(matches!(
+            client
+                .trigger_workflow("octocat", "hello-world", "build.yml", "main", None)
+                .await
+                .unwrap_err(),
+            GitHubError::ValidationError { .. }
+        ));
+        // The private direct-transport guard also rejects a credential handle,
+        // even if a future operation forgets the secretless dispatch branch.
+        assert!(
+            client
+                .apply_auth(client.client.get(&client.base_url))
+                .is_err()
+        );
+        assert_eq!(client.total_requests(), 0);
+        assert_no_provider_request(&provider);
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn configured_callback_requires_matching_invocation_before_any_http() {
+        let provider = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = TcpListener::bind("127.0.0.1:0").unwrap();
+        provider.set_nonblocking(true).unwrap();
+        host.set_nonblocking(true).unwrap();
+        let client = credential_client(&provider)
+            .with_host_egress_proxy(
+                HostEgressProxyClient::new(format!("http://{}", host.local_addr().unwrap()))
+                    .unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(
+            client.get_repo("octocat", "hello-world").await.unwrap_err(),
+            GitHubError::ValidationError { .. }
+        ));
+        let scoped = client
+            .for_invocation(&proxy_invocation("github.get_repo"))
+            .unwrap();
+        assert!(matches!(
+            scoped
+                .trigger_workflow("octocat", "hello-world", "build.yml", "main", None)
+                .await
+                .unwrap_err(),
+            GitHubError::ValidationError { .. }
+        ));
+        assert_eq!(client.total_requests(), 0);
+        assert_no_provider_request(&provider);
+        assert_no_provider_request(&host);
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn malformed_or_unattributed_host_responses_are_terminal_without_fallback() {
+        for defect in [
+            "missing_attribution",
+            "request_id",
+            "correlation_id",
+            "credential_injected",
+        ] {
+            let provider = TcpListener::bind("127.0.0.1:0").unwrap();
+            provider.set_nonblocking(true).unwrap();
+            let invocation = proxy_invocation("github.get_repo");
+            let mut response = proxy_response(&invocation, &provider, 200, b"{}".to_vec());
+            match defect {
+                "missing_attribution" => {
+                    response.as_object_mut().unwrap().remove("egress");
+                }
+                "request_id" => {
+                    response["egress"]["request_id"] = "foreign-authority-sentinel".into()
+                }
+                "correlation_id" => {
+                    response["egress"]["correlation_id"] = "foreign-authority-sentinel".into()
+                }
+                "credential_injected" => response["egress"]["credential_injected"] = false.into(),
+                _ => unreachable!(),
+            }
+            let host = TestApiServer::respond(TestHttpResponse::json(
+                "POST",
+                "/rpc/egress/http",
+                200,
+                response,
+            ));
+            let client = credential_client(&provider)
+                .with_host_egress_proxy(HostEgressProxyClient::new(host.uri()).unwrap())
+                .unwrap()
+                .for_invocation(&invocation)
+                .unwrap();
+            let error = client.get_repo("octocat", "hello-world").await.unwrap_err();
+            assert!(
+                matches!(error, GitHubError::HostProxy { status: None }),
+                "{defect}: {error:?}"
+            );
+            assert!(!error.is_retryable());
+            assert!(!format!("{error:?}").contains("foreign-authority-sentinel"));
+            assert_no_provider_request(&provider);
+            host.finish();
+        }
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn failed_host_or_provider_mutations_are_redacted_and_never_replayed() {
+        for failure in [
+            "host_503",
+            "provider_503",
+            "malformed_success",
+            "provider_429",
+        ] {
+            let provider = TcpListener::bind("127.0.0.1:0").unwrap();
+            provider.set_nonblocking(true).unwrap();
+            let invocation = proxy_invocation("github.create_issue");
+            let secret_marker = "host-authority-sentinel-must-not-leak";
+            let (status, response) = match failure {
+                "host_503" => (503, serde_json::json!({"error": secret_marker})),
+                "provider_503" => (
+                    200,
+                    proxy_response(
+                        &invocation,
+                        &provider,
+                        503,
+                        serde_json::to_vec(&serde_json::json!({"message": secret_marker})).unwrap(),
+                    ),
+                ),
+                "malformed_success" => (
+                    200,
+                    proxy_response(
+                        &invocation,
+                        &provider,
+                        201,
+                        secret_marker.as_bytes().to_vec(),
+                    ),
+                ),
+                "provider_429" => (
+                    200,
+                    proxy_response(
+                        &invocation,
+                        &provider,
+                        429,
+                        serde_json::to_vec(&serde_json::json!({"message": secret_marker})).unwrap(),
+                    ),
+                ),
+                _ => unreachable!(),
+            };
+            let host = TestApiServer::respond(TestHttpResponse::json(
+                "POST",
+                "/rpc/egress/http",
+                status,
+                response,
+            ));
+            let client = credential_client(&provider)
+                .with_host_egress_proxy(HostEgressProxyClient::new(host.uri()).unwrap())
+                .unwrap()
+                .for_invocation(&invocation)
+                .unwrap();
+            let error = client
+                .create_issue(
+                    "octocat",
+                    "hello-world",
+                    &CreateIssueRequest {
+                        title: "fixture issue".into(),
+                        body: None,
+                        assignees: None,
+                        labels: None,
+                        milestone: None,
+                    },
+                )
+                .await
+                .unwrap_err();
+            match failure {
+                "host_503" | "provider_503" => assert!(
+                    matches!(
+                        error,
+                        GitHubError::MutationOutcomeUnknown { status: Some(503) }
+                    ),
+                    "{failure}: {error:?}"
+                ),
+                "provider_429" => assert!(matches!(
+                    error,
+                    GitHubError::MutationRejected { status: 429 }
+                )),
+                _ => assert!(matches!(
+                    error,
+                    GitHubError::MutationOutcomeUnknown { status: None }
+                )),
+            }
+            assert!(!error.is_retryable());
+            let mapped = error.to_fcp_error();
+            assert!(matches!(
+                mapped,
+                FcpError::External {
+                    retryable: false,
+                    retry_after: None,
+                    ..
+                }
+            ));
+            assert!(!format!("{mapped:?}").contains(secret_marker));
+            assert_no_provider_request(&provider);
+            host.finish();
+        }
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn attributed_host_workflow_dispatch_accepts_an_empty_provider_response() {
+        let provider = TcpListener::bind("127.0.0.1:0").unwrap();
+        provider.set_nonblocking(true).unwrap();
+        let invocation = proxy_invocation("github.trigger_workflow");
+        let response = proxy_response(&invocation, &provider, 204, Vec::new());
+        let host = TestApiServer::respond(TestHttpResponse::json(
+            "POST",
+            "/rpc/egress/http",
+            200,
+            response,
+        ));
+        let client = credential_client(&provider)
+            .with_host_egress_proxy(HostEgressProxyClient::new(host.uri()).unwrap())
+            .unwrap()
+            .for_invocation(&invocation)
+            .unwrap();
+        client
+            .trigger_workflow("octocat", "hello-world", "build.yml", "main", None)
+            .await
+            .unwrap();
+        assert_eq!(client.total_requests(), 1);
+        assert_no_provider_request(&provider);
+        host.finish();
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn host_response_decoded_body_obeys_the_operation_budget() {
+        let provider = TcpListener::bind("127.0.0.1:0").unwrap();
+        provider.set_nonblocking(true).unwrap();
+        let invocation = proxy_invocation("github.get_repo");
+        let limit = 1024 * 1024;
+        // This fits the encoded host envelope allowance, but exceeds the
+        // get_repo operation's decoded provider-response budget.
+        let response = proxy_response(&invocation, &provider, 200, vec![b'x'; limit + 1]);
+        let host = TestApiServer::respond(TestHttpResponse::json(
+            "POST",
+            "/rpc/egress/http",
+            200,
+            response,
+        ));
+        let client = credential_client(&provider)
+            .with_host_egress_proxy(HostEgressProxyClient::new(host.uri()).unwrap())
+            .unwrap()
+            .for_invocation(&invocation)
+            .unwrap();
+        let error = client.get_repo("octocat", "hello-world").await.unwrap_err();
+        assert!(matches!(
+            error,
+            GitHubError::ResponseTooLarge { limit: 1_048_576 }
+        ));
+        assert!(!error.is_retryable());
+        assert_no_provider_request(&provider);
+        host.finish();
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn invocation_deadline_stops_a_dispatched_mutation_without_replay() {
+        let provider = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = TcpListener::bind("127.0.0.1:0").unwrap();
+        provider.set_nonblocking(true).unwrap();
+        host.set_nonblocking(true).unwrap();
+        let host_url = format!("http://{}", host.local_addr().unwrap());
+        let (observed_tx, observed_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            let accept_deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let stream = loop {
+                match host.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            std::time::Instant::now() < accept_deadline,
+                            "host request not received"
+                        );
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(error) => panic!("accept host request: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut first_line = String::new();
+            reader.read_line(&mut first_line).unwrap();
+            assert!(first_line.starts_with("POST /rpc/egress/http "));
+            let mut content_length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+            }
+            assert!((1..=65_536).contains(&content_length));
+            reader.read_exact(&mut vec![0; content_length]).unwrap();
+            observed_tx.send(()).unwrap();
+            // Hold the connection without a response until the caller returns.
+            // An independent outer guard bounds the test if deadline wiring breaks.
+            release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_no_provider_request(&host);
+        });
+        let mut invocation = proxy_invocation("github.trigger_workflow");
+        invocation.deadline_ms = Some(100);
+        let client = credential_client(&provider)
+            .with_host_egress_proxy(HostEgressProxyClient::new(host_url).unwrap())
+            .unwrap()
+            .for_invocation(&invocation)
+            .unwrap();
+        let result = ExecutionContext::request_scoped(Duration::from_secs(1))
+            .run(client.trigger_workflow("octocat", "hello-world", "build.yml", "main", None))
+            .await;
+        let _ = release_tx.send(());
+        worker.join().unwrap();
+        observed_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let error = result
+            .expect("invocation deadline must expire before the outer test guard")
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            GitHubError::MutationOutcomeUnknown { status: None }
+        ));
+        assert!(!error.is_retryable());
+        assert_no_provider_request(&provider);
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn shutdown_cancels_invocation_clones_before_host_dispatch() {
+        let provider = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = TcpListener::bind("127.0.0.1:0").unwrap();
+        provider.set_nonblocking(true).unwrap();
+        host.set_nonblocking(true).unwrap();
+        let client = credential_client(&provider)
+            .with_host_egress_proxy(
+                HostEgressProxyClient::new(format!("http://{}", host.local_addr().unwrap()))
+                    .unwrap(),
+            )
+            .unwrap();
+        let scoped = client
+            .for_invocation(&proxy_invocation("github.trigger_workflow"))
+            .unwrap();
+        client.shutdown();
+        let error = scoped
+            .trigger_workflow("octocat", "hello-world", "build.yml", "main", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            GitHubError::MutationOutcomeUnknown { status: None }
+        ));
+        assert!(!error.is_retryable());
+        assert_no_provider_request(&provider);
+        assert_no_provider_request(&host);
     }
 
     #[test]

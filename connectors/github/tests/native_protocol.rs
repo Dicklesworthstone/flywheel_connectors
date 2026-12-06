@@ -96,11 +96,19 @@ impl NativeProcess {
         );
         assert!(handshaken.get("error").is_none(), "{handshaken}");
         let health = self.health();
-        assert!(health.is_ready());
+        assert!(
+            !health.is_ready(),
+            "provider transport needs a host callback"
+        );
         let details = health.details.unwrap();
         assert_eq!(details["connector_id"], "fcp.github");
         assert_eq!(details["configured"], true);
         assert_eq!(details["handshaken"], true);
+        assert_eq!(details["provider_transport_ready"], false);
+        assert_eq!(
+            details["webhook_ready"],
+            capabilities.contains(&"github.process_webhook")
+        );
         serde_json::from_value(details["instance_id"].clone()).unwrap()
     }
 

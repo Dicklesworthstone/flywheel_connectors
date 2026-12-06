@@ -90,3 +90,13 @@ fn github_manifest_declares_no_egress_for_process_webhook() {
     assert_eq!(constraints.total_timeout_ms, 15_000);
     assert_eq!(constraints.max_response_bytes, 1_048_576);
 }
+
+#[test]
+fn github_manifest_disables_redirects_at_the_host_boundary() {
+    let raw = include_str!("../manifest.toml");
+    let manifest = ConnectorManifest::parse_str(raw).expect("manifest should validate");
+    for (operation, metadata) in &manifest.provides.operations {
+        let constraints = metadata.network_constraints.as_ref().expect("network policy");
+        assert_eq!(constraints.max_redirects, 0, "{operation} must not move or replay an authorized request through a host redirect");
+    }
+}

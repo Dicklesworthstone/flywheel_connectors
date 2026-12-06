@@ -14,6 +14,23 @@ pub enum GitHubError {
     #[error("HTTP error: {0}")]
     Http(#[from] reqwest::Error),
 
+    /// The host callback failed or did not attest to the authorized request.
+    /// Never retain its response body, which may contain request authority.
+    #[error("GitHub host egress failed (status {status:?})")]
+    HostProxy { status: Option<u16> },
+
+    /// A mutation may have reached GitHub before the response was lost.
+    #[error("GitHub mutation outcome is unknown (status {status:?}); do not automatically replay")]
+    MutationOutcomeUnknown { status: Option<u16> },
+
+    /// A provider rejection must not make the caller replay a mutation.
+    #[error("GitHub mutation rejected (status {status}); automatic replay is disabled")]
+    MutationRejected { status: u16 },
+
+    /// The provider response exceeded this operation's manifest budget.
+    #[error("GitHub response exceeded the {limit}-byte limit")]
+    ResponseTooLarge { limit: usize },
+
     /// JSON serialization/deserialization failed
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
@@ -78,6 +95,29 @@ impl GitHubError {
                 status_code: e.status().map(|s| s.as_u16()),
                 retryable: self.is_retryable(),
                 retry_after: self.retry_after(),
+            },
+            Self::HostProxy { status } | Self::MutationOutcomeUnknown { status } => {
+                FcpError::External {
+                    service: "github".into(),
+                    message: self.to_string(),
+                    status_code: *status,
+                    retryable: false,
+                    retry_after: None,
+                }
+            }
+            Self::MutationRejected { status } => FcpError::External {
+                service: "github".into(),
+                message: self.to_string(),
+                status_code: Some(*status),
+                retryable: false,
+                retry_after: None,
+            },
+            Self::ResponseTooLarge { .. } => FcpError::External {
+                service: "github".into(),
+                message: self.to_string(),
+                status_code: None,
+                retryable: false,
+                retry_after: None,
             },
             Self::Api {
                 message,
@@ -170,6 +210,28 @@ pub type GitHubResult<T> = Result<T, GitHubError>;
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn host_failures_and_ambiguous_mutations_stay_nonretryable_at_fcp_boundary() {
+        for error in [
+            GitHubError::HostProxy { status: Some(503) },
+            GitHubError::MutationOutcomeUnknown { status: Some(502) },
+            GitHubError::MutationOutcomeUnknown { status: None },
+            GitHubError::MutationRejected { status: 429 },
+            GitHubError::ResponseTooLarge { limit: 1024 },
+        ] {
+            assert!(!error.is_retryable());
+            assert!(error.retry_after().is_none());
+            assert!(matches!(
+                error.to_fcp_error(),
+                FcpError::External {
+                    retryable: false,
+                    retry_after: None,
+                    ..
+                }
+            ));
+        }
+    }
 
     // ── Display messages ────────────────────────────────────────────
 

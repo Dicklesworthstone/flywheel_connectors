@@ -1,7 +1,6 @@
 use chrono::{Duration, Utc};
 use fcp_crypto::{cose::CapabilityTokenBuilder, ed25519::Ed25519SigningKey};
 use fcp_e2e::{ConnectorSuite, E2eRunner, InvokeExpectations};
-use fcp_github::connector::GitHubConnector;
 use fcp_prelude::{
     AgentHint, CapabilityConstraints, CapabilityId, CapabilityToken, ConnectorId, ConnectorMetrics,
     FcpConnector, FcpError, HandshakeRequest, HandshakeResponse, HealthSnapshot, IdempotencyClass,
@@ -14,6 +13,9 @@ use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{header, method, path},
 };
+
+mod support;
+use support::HostBackedConnector as GitHubConnector;
 
 const CONNECTOR_ID: &str = "fcp.github";
 const OP_GET_REPO: &str = "github.get_repo";
@@ -153,9 +155,14 @@ impl FcpConnector for GitHubAdapter {
             req.capability_token = build_token(signing_key, instance_id);
         }
         let request_id = req.id.clone();
-        let request = serde_json::to_value(req).map_err(|err| FcpError::Internal {
+        let mut request = serde_json::to_value(req).map_err(|err| FcpError::Internal {
             message: format!("failed to serialize invoke request: {err}"),
         })?;
+        if self.host_token_issuer.is_some() {
+            request["context"] = json!({
+                "request_tags": {(fcp_manifest::HOST_EGRESS_PERMIT_TAG): support::PERMIT}
+            });
+        }
         let value = self.connector.handle_invoke(request).await?;
         Ok(InvokeResponse::ok(request_id, value))
     }
@@ -197,6 +204,7 @@ fn build_token(signing_key: &Ed25519SigningKey, instance_id: &str) -> Capability
     let now = Utc::now();
     let constraints = CapabilityConstraints {
         resource_allow: vec![format!("github://{OWNER}/{REPO}")],
+        credential_allow: vec![fcp_core::CredentialId::parse(TEST_CREDENTIAL_ID).unwrap()],
         ..Default::default()
     };
     let mut cbor = Vec::new();
@@ -277,7 +285,7 @@ async fn connector_suite_happy_path_gets_repo() {
 
     Mock::given(method("GET"))
         .and(path(format!("/repos/{OWNER}/{REPO}")))
-        .and(header("X-FCP-Credential-ID", TEST_CREDENTIAL_ID))
+        .and(header("Authorization", support::PROVIDER_AUTHORIZATION))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "id": 1_296_269,
             "name": REPO,
@@ -343,7 +351,7 @@ async fn connector_suite_error_path_reports_not_found_repo() {
 
     Mock::given(method("GET"))
         .and(path(format!("/repos/{OWNER}/{REPO}")))
-        .and(header("X-FCP-Credential-ID", TEST_CREDENTIAL_ID))
+        .and(header("Authorization", support::PROVIDER_AUTHORIZATION))
         .respond_with(ResponseTemplate::new(404).set_body_json(json!({
             "message": "Not Found",
             "documentation_url": "https://docs.github.com/rest/repos/repos#get-a-repository"

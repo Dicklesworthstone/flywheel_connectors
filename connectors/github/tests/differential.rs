@@ -1,12 +1,17 @@
-//! Differential loopback-vs-live coverage for the GitHub connector.
+//! Compare host-mediated connector output with an explicitly gated provider read.
+//! The live control uses the standalone token client; native host admission and
+//! credential injection are exercised by the loopback connector fixture.
+
+mod support;
 
 use chrono::{Duration, Utc};
 use fcp_crypto::cose::CapabilityTokenBuilder;
 use fcp_crypto::ed25519::Ed25519SigningKey;
-use fcp_github::connector::GitHubConnector;
-use fcp_prelude::{CapabilityConstraints, CapabilityToken};
+use fcp_github::client::GitHubClient;
+use fcp_prelude::{CapabilityConstraints, CapabilityToken, CredentialId};
 use fcp_testkit::{DifferentialHarness, DifferentialResult};
 use serde_json::{Value, json};
+use support::HostBackedConnector as GitHubConnector;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{header, method, path},
@@ -31,6 +36,7 @@ fn generate_read_token(
     let now = Utc::now();
     let constraints = CapabilityConstraints {
         resource_allow: vec![format!("github://{OWNER}/{REPO}")],
+        credential_allow: vec![CredentialId::parse(TEST_CREDENTIAL_ID).unwrap()],
         ..Default::default()
     };
     let mut cbor = Vec::new();
@@ -139,8 +145,19 @@ async fn github_get_repo_loopback_vs_live() {
         return;
     }
 
-    let (live_connector, live_signing_key) = setup_connector("https://api.github.com").await;
-    let live_response = invoke_get_repo(&live_connector, &live_signing_key).await;
+    let Some(token) = std::env::var("GITHUB_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty())
+    else {
+        eprintln!(
+            "SKIP: GITHUB_TOKEN is required for the explicitly authenticated live provider control."
+        );
+        return;
+    };
+    let live_client = GitHubClient::new(token).expect("construct standalone provider client");
+    let live_response = json!({
+        "repository": live_client.get_repo(OWNER, REPO).await.expect("live provider read should succeed")
+    });
     let live_repository = live_response
         .get("repository")
         .cloned()
@@ -149,7 +166,7 @@ async fn github_get_repo_loopback_vs_live() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path(format!("/repos/{OWNER}/{REPO}")))
-        .and(header("x-fcp-credential-id", TEST_CREDENTIAL_ID))
+        .and(header("authorization", support::PROVIDER_AUTHORIZATION))
         .respond_with(ResponseTemplate::new(200).set_body_json(live_repository))
         .mount(&server)
         .await;

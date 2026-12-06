@@ -12,9 +12,11 @@ use std::{
 
 use chrono::{Duration as ChronoDuration, Utc};
 use fcp_crypto::{cose::CapabilityTokenBuilder, ed25519::Ed25519SigningKey};
-use fcp_github::connector::GitHubConnector;
 use fcp_prelude::CapabilityConstraints;
 use serde_json::{Value, json};
+
+mod support;
+use support::HostBackedConnector as GitHubConnector;
 
 const ACCEPTANCE_SUITE_CLASS: &str = "local_non_mock";
 const CONNECTOR_ID: &str = "fcp.github";
@@ -32,10 +34,11 @@ struct ObservedGitHubRequest {
 }
 
 impl ObservedGitHubRequest {
-    fn credential_header_matches(&self) -> bool {
+    fn injected_authorization_matches(&self) -> bool {
         self.headers
-            .get("x-fcp-credential-id")
-            .is_some_and(|value| value == TEST_CREDENTIAL_ID)
+            .get("authorization")
+            .is_some_and(|value| value == support::PROVIDER_AUTHORIZATION)
+            && !self.headers.contains_key("x-fcp-credential-id")
     }
 
     fn github_api_version_seen(&self) -> bool {
@@ -254,6 +257,7 @@ fn generate_valid_token(
     let now = Utc::now();
     let constraints = CapabilityConstraints {
         resource_allow: vec!["*".into()],
+        credential_allow: vec![fcp_core::CredentialId::parse(TEST_CREDENTIAL_ID).unwrap()],
         ..Default::default()
     };
     let mut constraints_cbor = Vec::new();
@@ -366,7 +370,7 @@ async fn loopback_acceptance_exercises_read_write_and_admin_paths() {
     assert!(
         observations
             .iter()
-            .all(ObservedGitHubRequest::credential_header_matches)
+            .all(ObservedGitHubRequest::injected_authorization_matches)
     );
     assert!(
         observations
@@ -390,7 +394,7 @@ async fn loopback_acceptance_exercises_read_write_and_admin_paths() {
         "fixture_id": FIXTURE_ID,
         "suite_class": ACCEPTANCE_SUITE_CLASS,
         "acceptance_suite_class": ACCEPTANCE_SUITE_CLASS,
-        "fixture_mode": "loopback_http",
+        "fixture_mode": "loopback_host_egress_http",
         "operations": [
             "github.get_repo",
             "github.create_issue",
@@ -398,9 +402,9 @@ async fn loopback_acceptance_exercises_read_write_and_admin_paths() {
         ],
         "requests_observed": observations.len(),
         "paths": observations.iter().map(|request| request.path.clone()).collect::<Vec<_>>(),
-        "credential_header_seen": observations
+        "host_injected_authorization_seen": observations
             .iter()
-            .all(ObservedGitHubRequest::credential_header_matches),
+            .all(ObservedGitHubRequest::injected_authorization_matches),
         "github_api_version_seen": observations
             .iter()
             .all(ObservedGitHubRequest::github_api_version_seen),

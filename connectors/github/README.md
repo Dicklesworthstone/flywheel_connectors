@@ -40,28 +40,30 @@ The current crate exposes these operations:
 Important runtime truths the contract preserves:
 
 - Package and binary name are `fcp-github`.
-- Runtime `BaseConnector` ID is `github`.
+- Runtime `BaseConnector` ID is `fcp.github`.
 - Manifest connector ID is `fcp.github`.
 - Configuration requires a host credential reference through `credential_id`; raw `token` fields are rejected as leaked secret material.
-- `credential_id` mode sends `X-FCP-Credential-ID` and expects host egress policy to inject real secret material.
+- `credential_id` mode sends an attributed HTTP request to the host's `/rpc/egress/http` callback. The host verifies invocation authority and injects provider credentials; the connector never sends the credential reference to GitHub as an HTTP header.
+- The host binds each provider request to the original admitted operation, configured API endpoint, target, and query or pagination. Repository operations preserve their logical `github://...` resource scopes; search operations retain URL-scoped resource verification. For writes, the host also checks the original approved mutation payload before injecting credentials.
+- Configure the callback with `host_egress_proxy_url` or `FCP_HOST_EGRESS_PROXY_URL`. The SDK supports HTTP(S) and Unix-domain host callback endpoints. Missing callbacks, permits, or response attribution fail closed without direct-provider fallback.
 - Default base URL is `https://api.github.com`.
-- `credential_id` mode accepts HTTPS custom base URLs for egress-proxy routing, plus loopback hosts for tests.
+- `credential_id` mode accepts custom HTTPS provider base URLs, subject to host egress policy, plus loopback hosts for tests. The provider `base_url` and host callback endpoint are separate settings.
 - All base URLs reject userinfo, query strings, and fragments.
-- Runtime request timeout is 30 seconds.
+- Native provider invocation timeouts follow the manifest: 30 seconds for repository operations and 60 seconds for search, tightened by the caller's `deadline_ms`. Response bodies are bounded by the operation's 1, 5, or 10 MiB limit, including decoded host-proxy responses.
 - HTTP requests include `Accept: application/vnd.github+json` and `X-GitHub-Api-Version: 2022-11-28`.
 - The client uses the shared retry loop with `max_retries = 3`, `initial_delay_ms = 1000`, and `max_delay_ms = 60000`.
-- Read requests may retry connect/timeout errors and retryable API errors; 429 and secondary-rate-limit 403 responses map to `RateLimited`.
-- Mutations, including pull request merges, retry only when the transport proves that submission did not reach the service. A timeout, lost response, or retryable HTTP response after submission does not justify replay.
-- The HTTP transport does not follow redirects or perform automatic retries beneath the shared retry loop. A renamed or moved repository requires a new explicit request with authority for the intended target.
+- Read requests may retry retryable provider errors; 429 and secondary-rate-limit 403 responses map to `RateLimited`. Host callback failures are terminal because their response cannot establish provider execution state or authorization.
+- Host-mediated mutations, including pull request merges and workflow dispatches, are never replayed automatically. A timeout, lost response, malformed success, or server error yields a nonretryable unknown-outcome error. Explicit standalone clients using direct tokens may retry a failure only when the transport proves submission never reached the service.
+- Every provider operation's manifest sets `max_redirects = 0`. The host also refuses GitHub redirect follow-ups when managed policy has a looser ceiling, preserving the approved target. The standalone HTTP transport and host callback client disable redirects and automatic retries beneath the shared retry loop. A renamed or moved repository requires a new explicit request with authority for the intended target.
 - Owner and repository names are validated before resource authorization and URL construction; `.` and `..` are rejected.
 - File paths must be repository-relative, with no empty, dot, or parent segments, backslashes, or control characters. The empty path selects the root. Valid path segments are percent-encoded before content lookup; percent signs in input are literal filename characters.
 - Runtime handshake accepts FCP `2.0` / `2.0.0`, installs an instance-bound `CapabilityVerifier`, and grants only the requested capability classes that implemented operations actually use.
 - Runtime handshake returns a SHA-256 hash of the bundled `manifest.toml`.
-- Native `invoke` requires the complete `InvokeRequest`: `type = "invoke"`, a non-empty string `id`, `connector_id = "fcp.github"`, the negotiated `zone_id`, `operation`, `input`, and `capability_token`. The dispatcher validates the envelope and idempotency-key shape before provider execution; operation admission then validates input, derives resource URIs, and verifies the bound token and negotiated grant.
+- Native `invoke` requires the complete `InvokeRequest`: `type = "invoke"`, a non-empty string `id`, `connector_id = "fcp.github"`, the negotiated `zone_id`, `operation`, `input`, and `capability_token`. The dispatcher validates the envelope and idempotency-key shape before provider execution; operation admission then validates input, derives resource URIs, and verifies the bound token and negotiated grant. Provider operations also require the host's opaque dispatch permit in `context.request_tags[HOST_EGRESS_PERMIT_TAG]`. The original capability, operation, zone, request ID, correlation ID, and permit are forwarded in each host egress request and bound to an invocation-local client.
 - `simulate` validates operation inventory, input shape, configured state, handshaken state, resource URI construction, and bound capability token before returning an allowed result.
 - Every configure and handshake attempt revokes previous authority and rotates instance identity, including rejected attempts. A configured account remains bound to its negotiated zone until reconfiguration; `z:public` is rejected.
 - `github.process_webhook` never calls GitHub. It accepts only host-forwarded structured payloads with `signature_validated = true`, requires repository context, and deduplicates the latest 1024 delivery IDs in process memory. Simulation does not consume a delivery receipt, and receipts survive session rotation and reconfiguration.
-- `health()` returns a canonical `HealthSnapshot` from local state, including actual instance/session identity and monotonic uptime. It becomes ready after configuration and handshake; `self_check()` degrades for `credential_id` because real connectivity depends on the egress proxy.
+- `health()` returns a canonical `HealthSnapshot` from local state, including actual instance/session identity and monotonic uptime. Provider readiness requires configuration, handshake, and a host callback. `provider_transport_ready` reports callback availability, while `webhook_ready` reports the negotiated local webhook capability. `self_check()` abstains from authenticated provider probes because those require an admitted invocation; a configured callback alone does not prove provider connectivity.
 - `handle_shutdown()` shuts down the client runtime, clears configuration and authority, and reports stopping health. The native process flushes its shutdown acknowledgment and exits even if stdin remains open.
 
 ### Native host contract
@@ -83,7 +85,7 @@ This README documents the runtime truth and keeps current drift visible:
 - Source contains `invoke_begin_oauth` and `invoke_complete_oauth` helpers, but neither operation is advertised by introspection or reachable through `handle_invoke`.
 - Manifest description mentions releases, but there are no release operations in this runtime slice.
 - Manifest event caps say streaming is enabled, while runtime handshake advertises no streaming support and introspection exposes no event stream catalog; the only event-shaped output is returned by `github.process_webhook`.
-- `connectors/github/tests/local_non_mock.rs` exercises the production connector invoke path against a deterministic loopback GitHub API fixture for read, write, and workflow-dispatch operations.
+- `connectors/github/tests/local_non_mock.rs` exercises the production connector invoke path through a loopback host callback and GitHub API fixture for read, write, and workflow-dispatch operations.
 
 A follow-up parity bead should reconcile search/rate-limit capability mapping, align webhook schemas and declared event support, either publish or remove the OAuth helper paths, and decide whether the loopback acceptance fixture should grow into GitHub fixture replay.
 
@@ -259,8 +261,8 @@ These are excluded on purpose:
 
 - local configuration, client, shutdown, and request metric state
 - auth mode without secret disclosure
-- base URL class and credential-injection warning state
-- degraded self-check for `credential_id` mode because real connectivity depends on the egress proxy
+- base URL class, callback availability, and separate provider/webhook readiness
+- degraded self-check for `credential_id` mode because authenticated connectivity requires an admitted invocation
 - operation metadata with capability, risk, safety tier, idempotency, schemas, and hints
 - bound capability-token verification during `invoke`
 - simulation denial for unknown operation, invalid input, unconfigured connector, missing handshake, resource URI construction failure, and bound capability-token mismatch
@@ -309,7 +311,7 @@ scripts/e2e/github_connector_verification.sh
 **Prerequisites**:
 
 - Use a GitHub test organization or repository for live mutation proof.
-- Configure the connector with `credential_id` only; raw token fields are treated as leaked secret material.
+- Configure the connector with a `credential_id` and a host egress callback (configuration key `host_egress_proxy_url` or environment variable `FCP_HOST_EGRESS_PROXY_URL`); raw token fields are treated as leaked secret material. A host-signed token must allow that credential and an active host dispatch permit must accompany each provider invocation.
 - Use loopback WireMock fixtures for routine proof.
 - Give live tokens only the scopes needed for the operation family under test.
 
@@ -327,7 +329,7 @@ scripts/e2e/github_connector_verification.sh
 **Common remediation**:
 
 - If configuration fails, provide a valid `credential_id` and remove any raw token material from config.
-- If credential-reference self-check degrades, materialize host credentials through the egress proxy before invoking provider operations.
+- If `doctor()` reports missing credential injection, configure the host callback. Self-check remains degraded with a callback because it has no invocation authority; verify authenticated connectivity through an admitted read operation.
 - If provider returns 403 with no rate-limit budget remaining, treat it as rate-limited and honor retry guidance.
 - After an uncertain issue creation, pull request creation, merge, or workflow dispatch, inspect the repository before submitting again. Provider errors do not prove that a mutation had no effect.
 - If a repository request returns a redirect, resolve its intended target and obtain matching capability authority before making a new request; the connector never follows it automatically.
