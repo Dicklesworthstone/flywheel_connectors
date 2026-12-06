@@ -326,26 +326,37 @@ pub enum SchemaValidationError {
     ValidationFailed {
         /// Human-readable summary message.
         message: String,
-        /// Individual validation errors (formatted strings).
+        /// A bounded sample of sanitized validation errors.
         errors: Vec<String>,
     },
 }
 
-/// Compiled JSON Schema validator for repeated use.
-#[derive(Debug, Clone)]
+/// Compiled, bounded, local-only JSON Schema validator for repeated use.
+#[derive(Clone)]
 pub struct SchemaValidator {
     validator: std::sync::Arc<jsonschema::Validator>,
+}
+
+impl std::fmt::Debug for SchemaValidator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SchemaValidator").finish_non_exhaustive()
+    }
 }
 
 impl SchemaValidator {
     /// Compile a JSON Schema into a reusable validator.
     ///
+    /// In-document references and built-in meta-schemas are supported. External
+    /// retrieval is disabled, and compilation applies the shared operation
+    /// contract size, depth, node, and non-backtracking pattern limits.
+    ///
     /// # Errors
-    /// Returns [`SchemaValidationError::InvalidSchema`] if the schema is invalid.
+    /// Returns [`SchemaValidationError::InvalidSchema`] for an invalid,
+    /// unsupported, excessive, or externally resolved schema.
     pub fn compile(schema: &serde_json::Value) -> Result<Self, SchemaValidationError> {
-        let validator = jsonschema::Validator::new(schema).map_err(|e| {
+        let validator = fcp_manifest::compile_dynamic_schema(schema).map_err(|_| {
             SchemaValidationError::InvalidSchema {
-                message: e.to_string(),
+                message: "schema is invalid, unsupported or exceeds local limits".to_owned(),
             }
         })?;
         Ok(Self {
@@ -355,22 +366,12 @@ impl SchemaValidator {
 
     /// Validate a JSON value against the compiled schema.
     ///
+    /// Failure diagnostics are bounded and exclude payload and schema contents.
+    ///
     /// # Errors
     /// Returns [`SchemaValidationError::ValidationFailed`] if validation fails.
     pub fn validate(&self, value: &serde_json::Value) -> Result<(), SchemaValidationError> {
-        let details: Vec<String> = self
-            .validator
-            .iter_errors(value)
-            .map(|error| {
-                let path = error.instance_path().to_string();
-                let message = error.masked().to_string();
-                if path.is_empty() {
-                    message
-                } else {
-                    format!("{path}: {message}")
-                }
-            })
-            .collect();
+        let details = fcp_manifest::schema_validation_diagnostics(&self.validator, value);
 
         if details.is_empty() {
             Ok(())
@@ -794,6 +795,143 @@ mod tests {
         let v = SchemaValidator::compile(&schema).unwrap();
         let debug = format!("{v:?}");
         assert!(debug.contains("SchemaValidator"));
+    }
+
+    #[test]
+    fn schema_validator_rejects_external_refs_without_contacting_loopback() {
+        use std::io::{Read, Write};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !server_stop.load(Ordering::SeqCst) && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(1)))
+                            .unwrap();
+                        stream
+                            .set_write_timeout(Some(Duration::from_secs(1)))
+                            .unwrap();
+                        let mut request = [0_u8; 4096];
+                        let _ = stream.read(&mut request);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntrue",
+                        );
+                        return true;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(error) => panic!("loopback schema listener failed: {error}"),
+                }
+            }
+            false
+        });
+
+        let result = SchemaValidator::compile(&json!({
+            "$ref": format!("http://{address}/external-schema-secret-canary")
+        }));
+        stop.store(true, Ordering::SeqCst);
+        assert!(
+            !server.join().unwrap(),
+            "schema admission contacted the network"
+        );
+        let error = result.expect_err("external references must be refused");
+        assert!(matches!(error, SchemaValidationError::InvalidSchema { .. }));
+        assert!(!format!("{error:?} {error}").contains("external-schema-secret-canary"));
+
+        for schema in [
+            json!({"$ref": "file:///external-schema-secret-canary"}),
+            json!({"$ref": "external-schema-secret-canary.json"}),
+            json!({"$schema": "https://example.invalid/external-schema-secret-canary"}),
+        ] {
+            let error = SchemaValidator::compile(&schema).unwrap_err();
+            assert!(matches!(error, SchemaValidationError::InvalidSchema { .. }));
+            assert!(!format!("{error:?} {error}").contains("external-schema-secret-canary"));
+        }
+    }
+
+    #[test]
+    fn schema_validator_preserves_internal_refs_and_builtin_drafts() {
+        let validator = SchemaValidator::compile(&json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$defs": {"positive": {"type": "integer", "minimum": 1}},
+            "type": "object",
+            "properties": {"$ref": {"$ref": "#/$defs/positive"}},
+            "required": ["$ref"]
+        }))
+        .unwrap();
+        assert!(validator.validate(&json!({"$ref": 1})).is_ok());
+        assert!(validator.validate(&json!({"$ref": 0})).is_err());
+        assert!(validator.validate(&json!({"$ref": "wrong-type"})).is_err());
+    }
+
+    #[test]
+    fn schema_validator_enforces_shared_representation_and_pattern_limits() {
+        let mut deep = json!(true);
+        for _ in 0..34 {
+            deep = json!({"not": deep});
+        }
+        let wide = json!({"enum": (0..4096).collect::<Vec<_>>()});
+        let oversized = json!({"type": "string", "description": "界".repeat(22_000)});
+        let backreference = json!({"type": "string", "pattern": r"(a)\1"});
+        for schema in [deep, wide, oversized, backreference] {
+            assert!(matches!(
+                SchemaValidator::compile(&schema),
+                Err(SchemaValidationError::InvalidSchema { .. })
+            ));
+        }
+        let supported = SchemaValidator::compile(&json!({
+            "type": "string", "pattern": "^[a-z]+$"
+        }))
+        .unwrap();
+        assert!(supported.validate(&json!("safe")).is_ok());
+        assert!(supported.validate(&json!("123")).is_err());
+    }
+
+    #[test]
+    fn schema_validator_bounds_diagnostics_and_redacts_all_schema_material() {
+        let validator = SchemaValidator::compile(&json!({
+            "type": "array", "items": {"const": "schema-secret-canary"}
+        }))
+        .unwrap();
+        let error = validator
+            .validate(&json!(vec!["instance-secret-canary"; 64]))
+            .unwrap_err();
+        let SchemaValidationError::ValidationFailed { errors, .. } = &error else {
+            panic!("expected validation failure");
+        };
+        assert_eq!(errors.len(), fcp_manifest::MAX_SCHEMA_VALIDATION_ERRORS);
+        let diagnostic = format!("{error:?} {error} {validator:?}");
+        assert!(diagnostic.len() < 1024);
+        assert!(!diagnostic.contains("schema-secret-canary"));
+        assert!(!diagnostic.contains("instance-secret-canary"));
+
+        let validator = SchemaValidator::compile(&json!({
+            "type": "object",
+            "required": ["required-property-secret-canary"],
+            "additionalProperties": false
+        }))
+        .unwrap();
+        let error = validator
+            .validate(&json!({"extra-property-secret-canary": "value-secret-canary"}))
+            .unwrap_err();
+        let diagnostic = format!("{error:?} {error} {validator:?}");
+        for secret in [
+            "required-property-secret-canary",
+            "extra-property-secret-canary",
+            "value-secret-canary",
+        ] {
+            assert!(!diagnostic.contains(secret));
+        }
     }
 
     #[test]
@@ -1406,9 +1544,10 @@ mod tests {
     #[test]
     fn schema_validator_compile_invalid_schema_ref() {
         let schema = json!({"$ref": "http://nonexistent.example.com/schema"});
-        // Should compile (jsonschema doesn't resolve remote refs at compile)
-        // or fail gracefully
-        let _ = SchemaValidator::compile(&schema);
+        assert!(matches!(
+            SchemaValidator::compile(&schema),
+            Err(SchemaValidationError::InvalidSchema { .. })
+        ));
     }
 
     #[test]

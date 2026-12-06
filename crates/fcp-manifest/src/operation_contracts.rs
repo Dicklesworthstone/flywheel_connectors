@@ -12,6 +12,12 @@ use serde_json::Value;
 
 use crate::ConnectorManifest;
 
+/// Maximum compact JSON representation accepted for a dynamic schema.
+pub const MAX_DYNAMIC_SCHEMA_BYTES: usize = 64 * 1024;
+
+/// Maximum number of sanitized diagnostics returned for one value.
+pub const MAX_SCHEMA_VALIDATION_ERRORS: usize = 5;
+
 /// Immutable validators compiled from a strictly validated embedded manifest.
 ///
 /// Compilation can resolve in-document references and built-in meta-schemas,
@@ -230,6 +236,47 @@ pub fn compile_dynamic_schema(schema: &Value) -> FcpResult<Validator> {
         .map_err(|_| invalid_dynamic_contract())
 }
 
+/// Return a bounded sample of fixed-category validation diagnostics.
+///
+/// Diagnostics never include instance values, property names, paths, schema
+/// constants, or arbitrary text supplied by a validator. An empty result means
+/// the value is valid; otherwise at most [`MAX_SCHEMA_VALIDATION_ERRORS`]
+/// failures are returned. This is a sample, not a count of every failure.
+#[must_use]
+pub fn schema_validation_diagnostics(validator: &Validator, value: &Value) -> Vec<String> {
+    validator
+        .iter_errors(value)
+        .take(MAX_SCHEMA_VALIDATION_ERRORS)
+        .map(|error| {
+            // Only emit our fixed messages. Custom validation keywords may be
+            // arbitrary strings, and even masked upstream errors can expose
+            // schema constants or caller-controlled property names.
+            match error.kind().keyword() {
+                "type" => "value has an incompatible JSON type",
+                "required" => "a required property is missing",
+                "additionalProperties" | "unevaluatedProperties" => {
+                    "object contains an undeclared property"
+                }
+                "minProperties" | "maxProperties" => "object property count violates its schema",
+                "propertyNames" => "an object property name violates its schema",
+                "enum" | "const" => "value does not match an allowed schema value",
+                "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf" => {
+                    "number violates a schema constraint"
+                }
+                "minLength" | "maxLength" | "pattern" | "format" => {
+                    "string violates a schema constraint"
+                }
+                "minItems" | "maxItems" | "uniqueItems" | "contains" | "minContains"
+                | "maxContains" | "additionalItems" | "unevaluatedItems" => {
+                    "array violates a schema constraint"
+                }
+                _ => "value violates a schema constraint",
+            }
+            .to_owned()
+        })
+        .collect()
+}
+
 fn check_dynamic_schema_bounds(schema: &Value) -> FcpResult<()> {
     use std::io::{self, Write};
 
@@ -260,7 +307,7 @@ fn check_dynamic_schema_bounds(schema: &Value) -> FcpResult<()> {
             self.0 = self
                 .0
                 .checked_add(bytes.len())
-                .filter(|size| *size <= 64 * 1024)
+                .filter(|size| *size <= MAX_DYNAMIC_SCHEMA_BYTES)
                 .ok_or_else(|| io::Error::other("dynamic schema byte limit"))?;
             Ok(bytes.len())
         }
