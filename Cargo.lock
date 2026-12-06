@@ -4887,6 +4887,7 @@ dependencies = [
  "criterion",
  "fcp-async-core",
  "fcp-core",
+ "fcp-manifest",
  "fcp-prelude",
  "fcp-streaming",
  "fcp-testkit",

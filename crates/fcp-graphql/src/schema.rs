@@ -8,16 +8,37 @@ use serde_json::Value;
 
 use crate::error::GraphqlClientError;
 
-#[derive(Debug, Default)]
+const MAX_CACHED_SCHEMAS: usize = 64;
+
+#[derive(Default)]
 pub struct SchemaCache {
     // Cache by exact schema text so distinct schemas can never alias onto the
     // same validator entry through a truncated hash key.
     inner: Mutex<HashMap<String, Arc<Validator>>>,
 }
 
+impl std::fmt::Debug for SchemaCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SchemaCache")
+            .field(
+                "cached_schemas",
+                &self.inner.lock().map(|cache| cache.len()).ok(),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
 impl SchemaCache {
-    /// Fetch or compile a schema validator.
+    /// Fetch or compile a bounded local-only schema validator.
+    ///
+    /// Source text is bounded before parsing. The shared operation-contract
+    /// compiler preserves local references while refusing external retrieval
+    /// and excessive representations or patterns. At most 64 validators are
+    /// retained; additional valid schemas remain usable without being cached.
     pub fn get_or_compile(&self, schema: &str) -> Result<Arc<Validator>, GraphqlClientError> {
+        if schema.len() > fcp_manifest::MAX_DYNAMIC_SCHEMA_BYTES {
+            return Err(invalid_schema());
+        }
         let guard = self
             .inner
             .lock()
@@ -31,18 +52,23 @@ impl SchemaCache {
 
         let value: Value = serde_json::from_str(schema)?;
         let validator =
-            Validator::new(&value).map_err(|err| GraphqlClientError::SchemaValidation {
-                message: "invalid JSON Schema".to_string(),
-                errors: vec![err.to_string()],
-            })?;
+            fcp_manifest::compile_dynamic_schema(&value).map_err(|_| invalid_schema())?;
 
         let validator = Arc::new(validator);
-        self.inner
+        let mut guard = self
+            .inner
             .lock()
             .map_err(|_| GraphqlClientError::Protocol {
                 message: "schema cache lock poisoned".to_string(),
-            })?
-            .insert(schema.to_string(), Arc::clone(&validator));
+            })?;
+        // Compilation runs outside the lock. Another caller may have admitted
+        // this exact schema while it was being compiled.
+        if let Some(existing) = guard.get(schema) {
+            return Ok(Arc::clone(existing));
+        }
+        if guard.len() < MAX_CACHED_SCHEMAS {
+            guard.insert(schema.to_string(), Arc::clone(&validator));
+        }
 
         Ok(validator)
     }
@@ -50,18 +76,29 @@ impl SchemaCache {
     /// Validate a JSON value against a schema.
     pub fn validate(&self, schema: &str, value: &Value) -> Result<(), GraphqlClientError> {
         let validator = self.get_or_compile(schema)?;
-        let mut errors = Vec::new();
-        for error in validator.iter_errors(value) {
-            errors.push(error.to_string());
-        }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(GraphqlClientError::SchemaValidation {
-                message: "schema validation failed".to_string(),
-                errors,
-            })
-        }
+        validate_compiled(&validator, value)
+    }
+}
+
+fn invalid_schema() -> GraphqlClientError {
+    GraphqlClientError::SchemaValidation {
+        message: "invalid JSON Schema".to_owned(),
+        errors: vec!["schema is invalid, unsupported or exceeds local limits".to_owned()],
+    }
+}
+
+pub(crate) fn validate_compiled(
+    validator: &Validator,
+    value: &Value,
+) -> Result<(), GraphqlClientError> {
+    let errors = fcp_manifest::schema_validation_diagnostics(validator, value);
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(GraphqlClientError::SchemaValidation {
+            message: "schema validation failed".to_owned(),
+            errors,
+        })
     }
 }
 
@@ -78,6 +115,110 @@ mod tests {
             "age": {"type": "integer"}
         }
     }"#;
+
+    #[test]
+    fn compile_preserves_local_refs_and_rejects_external_schema_sources() {
+        let cache = SchemaCache::default();
+        let schema = r##"{
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$defs": {"positive": {"type": "integer", "minimum": 1}},
+            "type": "object",
+            "properties": {"$ref": {"$ref": "#/$defs/positive"}},
+            "required": ["$ref"]
+        }"##;
+        assert!(cache.validate(schema, &json!({"$ref": 1})).is_ok());
+        assert!(cache.validate(schema, &json!({"$ref": 0})).is_err());
+        for schema in [
+            r#"{"$ref":"https://example.invalid/external-schema-secret-canary"}"#,
+            r#"{"$ref":"file:///external-schema-secret-canary"}"#,
+            r#"{"$ref":"external-schema-secret-canary.json"}"#,
+            r#"{"$schema":"https://example.invalid/external-schema-secret-canary"}"#,
+        ] {
+            let error = cache.get_or_compile(schema).unwrap_err();
+            assert!(matches!(error, GraphqlClientError::SchemaValidation { .. }));
+            assert!(!format!("{error:?} {error}").contains("external-schema-secret-canary"));
+        }
+    }
+
+    #[test]
+    fn compile_bounds_source_before_parse_and_applies_shared_schema_limits() {
+        let cache = SchemaCache::default();
+        let mut source = " ".repeat(fcp_manifest::MAX_DYNAMIC_SCHEMA_BYTES - 4);
+        source.push_str("true");
+        assert!(cache.get_or_compile(&source).is_ok());
+        source.push(' ');
+        assert!(matches!(
+            cache.get_or_compile(&source),
+            Err(GraphqlClientError::SchemaValidation { .. })
+        ));
+
+        let mut deep = json!(true);
+        for _ in 0..34 {
+            deep = json!({"not": deep});
+        }
+        for schema in [
+            deep,
+            json!({"enum": (0..4096).collect::<Vec<_>>()}),
+            json!({"description": "界".repeat(22_000)}),
+            json!({"type": "string", "pattern": r"(a)\1"}),
+        ] {
+            assert!(matches!(
+                cache.get_or_compile(&schema.to_string()),
+                Err(GraphqlClientError::SchemaValidation { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn cache_retention_is_bounded_without_weakening_overflow_contracts() {
+        let cache = SchemaCache::default();
+        let first = cache.get_or_compile(r#"{"const":0}"#).unwrap();
+        for index in 1..MAX_CACHED_SCHEMAS {
+            cache
+                .get_or_compile(&format!(r#"{{"const":{index}}}"#))
+                .unwrap();
+        }
+        let overflow = r#"{"type":"string","const":"overflow"}"#;
+        let validator = cache.get_or_compile(overflow).unwrap();
+        assert_eq!(cache.inner.lock().unwrap().len(), MAX_CACHED_SCHEMAS);
+        assert!(!cache.inner.lock().unwrap().contains_key(overflow));
+        assert!(validate_compiled(&validator, &json!("overflow")).is_ok());
+        assert!(cache.validate(overflow, &json!("wrong-value")).is_err());
+        assert!(Arc::ptr_eq(
+            &first,
+            &cache.get_or_compile(r#"{"const":0}"#).unwrap()
+        ));
+    }
+
+    #[test]
+    fn schema_diagnostics_are_bounded_and_do_not_echo_values_paths_or_constants() {
+        let cache = SchemaCache::default();
+        let schema = r#"{"type":"array","items":{"const":"schema-secret-canary"}}"#;
+        let error = cache
+            .validate(schema, &json!(vec!["instance-secret-canary"; 64]))
+            .unwrap_err();
+        let GraphqlClientError::SchemaValidation { errors, .. } = &error else {
+            panic!("expected validation failure");
+        };
+        assert_eq!(errors.len(), fcp_manifest::MAX_SCHEMA_VALIDATION_ERRORS);
+        let diagnostic = format!("{error:?} {error} {cache:?}");
+        assert!(diagnostic.len() < 1024);
+        assert!(!diagnostic.contains("schema-secret-canary"));
+        assert!(!diagnostic.contains("instance-secret-canary"));
+
+        let error = cache.validate(
+            r#"{"type":"object","required":["required-property-secret-canary"],"additionalProperties":false}"#,
+            &json!({"extra-property-secret-canary":"value-secret-canary"}),
+        ).unwrap_err();
+        let diagnostic = format!("{error:?} {error} {cache:?}");
+        for secret in [
+            "required-property-secret-canary",
+            "extra-property-secret-canary",
+            "value-secret-canary",
+        ] {
+            assert!(!diagnostic.contains(secret));
+        }
+    }
 
     // ---- get_or_compile ----
 

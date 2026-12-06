@@ -21,11 +21,12 @@ use wiremock::matchers::{body_json, method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use fcp_graphql::{
-    CursorPage, CursorPageInfo, GraphqlClientBuilder, GraphqlClientError, GraphqlErrorLocation,
-    GraphqlIntrospectionPolicy, GraphqlLimitExceeded, GraphqlOperation, GraphqlPathSegment,
-    GraphqlQuery, GraphqlQueryLimits, GraphqlRequest, GraphqlSubscriptionClient,
-    GraphqlSubscriptionConfig, OffsetPage, PageLimit, PaginationError, RetryDecision, RetryPolicy,
-    RetryStrategy, SchemaValidationMode, paginate_cursor, paginate_offset,
+    CursorPage, CursorPageInfo, GraphqlBatchItem, GraphqlClientBuilder, GraphqlClientError,
+    GraphqlErrorLocation, GraphqlIntrospectionPolicy, GraphqlLimitExceeded, GraphqlOperation,
+    GraphqlPathSegment, GraphqlQuery, GraphqlQueryLimits, GraphqlRequest,
+    GraphqlSubscriptionClient, GraphqlSubscriptionConfig, OffsetPage, PageLimit, PaginationError,
+    RetryDecision, RetryPolicy, RetryStrategy, SchemaValidationMode, paginate_cursor,
+    paginate_offset,
 };
 use fcp_streaming::WsConfig;
 
@@ -1234,6 +1235,68 @@ async fn execute_query_with_variables() {
 }
 
 #[fcp_async_core::runtime::test]
+async fn response_contract_admission_prevents_single_and_batch_mutation_dispatch() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/graphql", listener.local_addr().unwrap());
+
+    for mode in [
+        SchemaValidationMode::ResponseOnly,
+        SchemaValidationMode::VariablesAndResponse,
+    ] {
+        let client = GraphqlClientBuilder::new(&endpoint)
+            .with_validation_mode(mode)
+            .with_timeout(Duration::from_millis(100))
+            .with_retry_policy(RetryPolicy {
+                max_attempts: 1,
+                ..RetryPolicy::default()
+            })
+            .build()
+            .unwrap();
+
+        for schema in [
+            r#"{"type":"not-a-json-type"}"#,
+            r#"{"$ref":"file:///schema-admission-canary"}"#,
+            r#"{"$ref":"https://example.invalid/schema-admission-canary"}"#,
+            r#"{"type":"string","pattern":"(a)\\1"}"#,
+        ] {
+            let query = GraphqlQuery::from_static("mutation { create { id } }");
+            let error = client
+                .execute_request::<_, serde_json::Value>(
+                    GraphqlRequest::new(query.clone(), serde_json::json!({})),
+                    Some(r#"{"type":"object"}"#),
+                    Some(schema),
+                    false,
+                )
+                .await
+                .expect_err("invalid output contracts must fail before a mutation");
+            assert!(matches!(error, GraphqlClientError::SchemaValidation { .. }));
+
+            let error = client
+                .execute_batch_request::<_, serde_json::Value>(
+                    vec![
+                        GraphqlBatchItem::new(query.clone(), serde_json::json!({})),
+                        GraphqlBatchItem::new(query, serde_json::json!({})),
+                    ],
+                    Some(r#"{"type":"object"}"#),
+                    Some(schema),
+                    false,
+                )
+                .await
+                .expect_err("invalid output contracts must fail before a mutation batch");
+            assert!(matches!(error, GraphqlClientError::SchemaValidation { .. }));
+        }
+        assert_eq!(client.metrics().requests_total, 0);
+    }
+
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "rejected contracts must not connect to the provider"
+    );
+}
+
+#[fcp_async_core::runtime::test]
 async fn execute_query_rejects_invalid_variables() {
     let mut ctx = TestContext::new("execute_query_rejects_invalid_variables");
     let server = MockServer::start().await;
@@ -1883,6 +1946,44 @@ async fn mutation_distinguishes_local_validation_from_unusable_success() {
         assert!(wire.retry_after_ms.is_none());
         assert!(!wire.message.contains("incomplete provider result"));
     }
+}
+
+#[fcp_async_core::runtime::test]
+async fn mutation_response_schema_violation_does_not_authorize_replay() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": {"ok": "provider-secret-canary"}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = GraphqlClientBuilder::new(server.uri())
+        .with_validation_mode(SchemaValidationMode::ResponseOnly)
+        .with_timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let error = client
+        .execute_request::<_, serde_json::Value>(
+            GraphqlRequest::new(
+                GraphqlQuery::from_static("mutation { create { ok } }"),
+                serde_json::json!({}),
+            ),
+            None,
+            Some(r#"{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}"#),
+            false,
+        )
+        .await
+        .expect_err("a contract violation cannot prove the mutation had no effect");
+    let wire = error.to_fcp_error("provider").to_response();
+    assert!(matches!(
+        error,
+        GraphqlClientError::OutcomeUnknown { status_code: None }
+    ));
+    assert!(!wire.retryable);
+    assert!(wire.retry_after_ms.is_none());
+    assert!(!wire.message.contains("provider-secret-canary"));
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
 #[fcp_async_core::runtime::test]
@@ -2808,6 +2909,7 @@ async fn subscription_reconnects_after_disconnect() {
             init_payload: None,
             ack_timeout: Duration::from_secs(2),
             query_limits: GraphqlQueryLimits::default(),
+            validation: SchemaValidationMode::VariablesAndResponse,
         });
 
     let mut stream = client
@@ -2862,6 +2964,7 @@ async fn subscription_disconnect_without_reconnect_emits_error() {
             init_payload: None,
             ack_timeout: Duration::from_secs(2),
             query_limits: GraphqlQueryLimits::default(),
+            validation: SchemaValidationMode::VariablesAndResponse,
         });
 
     let mut stream = client
@@ -2929,6 +3032,7 @@ async fn subscription_drop_sends_complete_frame() {
             init_payload: None,
             ack_timeout: Duration::from_secs(2),
             query_limits: GraphqlQueryLimits::default(),
+            validation: SchemaValidationMode::VariablesAndResponse,
         });
 
     let stream = client
@@ -3587,6 +3691,7 @@ async fn subscription_with_init_payload() {
         init_payload: Some(serde_json::json!({"token": "my-auth-token"})),
         ack_timeout: Duration::from_secs(2),
         query_limits: GraphqlQueryLimits::default(),
+        validation: SchemaValidationMode::VariablesAndResponse,
     };
     let client = GraphqlSubscriptionClient::new(url, "test").with_config(config);
 

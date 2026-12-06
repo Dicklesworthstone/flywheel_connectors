@@ -21,7 +21,7 @@ use crate::operation::{
     GraphqlQueryLimits, GraphqlRequest, GraphqlResponse,
 };
 use crate::retry::{RetryDecision, RetryPolicy};
-use crate::schema::SchemaCache;
+use crate::schema::{SchemaCache, validate_compiled};
 
 /// Schema validation policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -767,6 +767,10 @@ impl GraphqlClient {
             self.schema_cache.validate(schema, &value)?;
         }
 
+        // Admit the output contract before any provider effect. Keep this
+        // exact validator through decoding instead of compiling after dispatch.
+        let response_validator = self.compile_response_schema(response_schema)?;
+
         let mut body_map = serde_json::Map::new();
         body_map.insert(
             "query".to_string(),
@@ -785,8 +789,7 @@ impl GraphqlClient {
         let body = serde_json::Value::Object(body_map);
 
         let bytes = self.execute_bytes(body, idempotent).await?;
-        let response = self
-            .decode_response(&bytes, response_schema)
+        let response = Self::decode_response(&bytes, response_validator.as_deref())
             .map_err(|error| error.with_unknown_outcome(!idempotent))?;
 
         if response.errors.is_empty() {
@@ -800,27 +803,34 @@ impl GraphqlClient {
         Ok(response)
     }
 
-    fn decode_response<R>(
+    fn compile_response_schema(
         &self,
+        response_schema: Option<&str>,
+    ) -> Result<Option<Arc<jsonschema::Validator>>, GraphqlClientError> {
+        match (self.config.validation, response_schema) {
+            (SchemaValidationMode::Off, _) | (_, None) => Ok(None),
+            (_, Some(schema)) => self.schema_cache.get_or_compile(schema).map(Some),
+        }
+    }
+
+    fn decode_response<R>(
         bytes: &[u8],
-        response_schema: Option<&'static str>,
+        response_validator: Option<&jsonschema::Validator>,
     ) -> Result<GraphqlResponse<R>, GraphqlClientError>
     where
         R: DeserializeOwned + Serialize,
     {
-        let response: GraphqlResponse<R> = serde_json::from_slice(bytes)?;
-        if let (
-            SchemaValidationMode::VariablesAndResponse | SchemaValidationMode::ResponseOnly,
-            Some(schema),
-        ) = (self.config.validation, response_schema)
-        {
-            if let Some(ref data) = response.data {
-                let value = serde_json::to_value(data)?;
-                self.schema_cache.validate(schema, &value)?;
+        if let Some(validator) = response_validator {
+            let raw: Value = serde_json::from_slice(bytes)?;
+            if let Some(data) = raw.get("data").filter(|data| !data.is_null()) {
+                validate_compiled(validator, data)?;
             }
         }
 
-        Ok(response)
+        // Deserialize the original envelope after checking raw data. Typed
+        // serde may discard fields, and converting the parsed Value back would
+        // silently erase duplicate envelope fields that serde rejects here.
+        Ok(serde_json::from_slice(bytes)?)
     }
 
     /// Execute a batch of identical typed operations.
@@ -883,18 +893,20 @@ impl GraphqlClient {
         if let (SchemaValidationMode::VariablesAndResponse, Some(schema)) =
             (self.config.validation, variables_schema)
         {
+            let validator = self.schema_cache.get_or_compile(schema)?;
             for item in &items {
                 let value = serde_json::to_value(&item.variables)?;
-                self.schema_cache.validate(schema, &value)?;
+                validate_compiled(&validator, &value)?;
             }
         }
 
+        let response_validator = self.compile_response_schema(response_schema)?;
         let expected_responses = items.len();
         let body = batch_body_with_correlations(&items)?;
         let bytes = self.execute_bytes(body, idempotent).await?;
-        let response = self
-            .decode_batch_response(&bytes, expected_responses, response_schema)
-            .map_err(|error| error.with_unknown_outcome(!idempotent))?;
+        let response =
+            Self::decode_batch_response(&bytes, expected_responses, response_validator.as_deref())
+                .map_err(|error| error.with_unknown_outcome(!idempotent))?;
 
         if response.iter().all(|item| item.errors.is_empty()) {
             self.metrics
@@ -908,14 +920,21 @@ impl GraphqlClient {
     }
 
     fn decode_batch_response<R>(
-        &self,
         bytes: &[u8],
         expected_responses: usize,
-        response_schema: Option<&'static str>,
+        response_validator: Option<&jsonschema::Validator>,
     ) -> Result<Vec<GraphqlResponse<R>>, GraphqlClientError>
     where
         R: DeserializeOwned + Serialize,
     {
+        if let Some(validator) = response_validator {
+            let raw: Vec<Value> = serde_json::from_slice(bytes)?;
+            for item in &raw {
+                if let Some(data) = item.get("data").filter(|data| !data.is_null()) {
+                    validate_compiled(validator, data)?;
+                }
+            }
+        }
         let mut response: Vec<GraphqlResponse<R>> = serde_json::from_slice(bytes)?;
         if response.len() != expected_responses {
             return Err(GraphqlClientError::Protocol {
@@ -927,19 +946,6 @@ impl GraphqlClient {
         }
         validate_batch_response_correlations(&response)?;
         strip_batch_response_correlations(&mut response);
-
-        if let (
-            SchemaValidationMode::VariablesAndResponse | SchemaValidationMode::ResponseOnly,
-            Some(schema),
-        ) = (self.config.validation, response_schema)
-        {
-            for item in &response {
-                if let Some(ref data) = item.data {
-                    let value = serde_json::to_value(data)?;
-                    self.schema_cache.validate(schema, &value)?;
-                }
-            }
-        }
 
         Ok(response)
     }
@@ -1151,6 +1157,85 @@ impl GraphqlClient {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    const RAW_RESPONSE_SCHEMA: &str = r##"{
+        "$defs": {"flag": {"type": "boolean"}},
+        "type": "object",
+        "properties": {"ok": {"$ref": "#/$defs/flag"}},
+        "required": ["ok"],
+        "additionalProperties": false
+    }"##;
+
+    #[derive(Debug, serde::Deserialize, serde::Serialize)]
+    struct KnownResponseFields {
+        ok: bool,
+    }
+
+    #[test]
+    fn decode_response_validates_raw_data_before_typed_deserialization() {
+        let validator = SchemaCache::default()
+            .get_or_compile(RAW_RESPONSE_SCHEMA)
+            .unwrap();
+        let single = br#"{"data":{"ok":true,"unexpected":"provider-secret-canary"}}"#;
+        assert!(serde_json::from_slice::<GraphqlResponse<KnownResponseFields>>(single).is_ok());
+        let error = GraphqlClient::decode_response::<KnownResponseFields>(single, Some(&validator))
+            .expect_err("raw unknown fields must be checked before typed serde discards them");
+        assert!(matches!(error, GraphqlClientError::SchemaValidation { .. }));
+        assert!(!format!("{error:?}").contains("provider-secret-canary"));
+
+        let batch = br#"[{"data":{"ok":true,"unexpected":"provider-secret-canary"}}]"#;
+        assert!(serde_json::from_slice::<Vec<GraphqlResponse<KnownResponseFields>>>(batch).is_ok());
+        assert!(matches!(
+            GraphqlClient::decode_batch_response::<KnownResponseFields>(batch, 1, Some(&validator)),
+            Err(GraphqlClientError::SchemaValidation { .. })
+        ));
+
+        let response = GraphqlClient::decode_response::<KnownResponseFields>(
+            br#"{"data":{"ok":true}}"#,
+            Some(&validator),
+        )
+        .unwrap();
+        assert!(response.data.unwrap().ok);
+        let responses = GraphqlClient::decode_batch_response::<KnownResponseFields>(
+            br#"[{"data":{"ok":true}}]"#,
+            1,
+            Some(&validator),
+        )
+        .unwrap();
+        assert!(responses[0].data.as_ref().unwrap().ok);
+    }
+
+    #[test]
+    fn decode_response_preserves_error_envelopes_and_duplicate_field_rejection() {
+        let validator = SchemaCache::default()
+            .get_or_compile(RAW_RESPONSE_SCHEMA)
+            .unwrap();
+        for bytes in [
+            br#"{"errors":[{"message":"operation rejected"}]}"#.as_slice(),
+            br#"{"data":null,"errors":[{"message":"operation rejected"}]}"#.as_slice(),
+        ] {
+            let response =
+                GraphqlClient::decode_response::<KnownResponseFields>(bytes, Some(&validator))
+                    .unwrap();
+            assert!(response.data.is_none());
+            assert_eq!(response.errors.len(), 1);
+        }
+        assert!(matches!(
+            GraphqlClient::decode_response::<KnownResponseFields>(
+                br#"{"data":{"ok":true},"data":{"ok":false}}"#,
+                Some(&validator),
+            ),
+            Err(GraphqlClientError::Json(_))
+        ));
+        assert!(matches!(
+            GraphqlClient::decode_batch_response::<KnownResponseFields>(
+                br#"[{"data":{"ok":true},"data":{"ok":false}}]"#,
+                1,
+                Some(&validator),
+            ),
+            Err(GraphqlClientError::Json(_))
+        ));
+    }
 
     /// Real HTTP peer: every connection is closed so a retry necessarily
     /// reaches a new accepted socket. The idle bound also catches unwanted
@@ -2589,7 +2674,6 @@ mod tests {
 
     #[test]
     fn decode_batch_response_accepts_matching_count() {
-        let client = GraphqlClient::new("https://api.test.com/graphql");
         let bytes = serde_json::to_vec(&serde_json::json!([
             {
                 "data": {"viewer": {"id": "user-1"}},
@@ -2602,8 +2686,7 @@ mod tests {
         ]))
         .expect("serialize response");
 
-        let response = client
-            .decode_batch_response::<serde_json::Value>(&bytes, 2, None)
+        let response = GraphqlClient::decode_batch_response::<serde_json::Value>(&bytes, 2, None)
             .expect("matching batch response should parse");
 
         assert_eq!(response.len(), 2);
@@ -2612,14 +2695,12 @@ mod tests {
 
     #[test]
     fn decode_batch_response_rejects_response_count_mismatch() {
-        let client = GraphqlClient::new("https://api.test.com/graphql");
         let bytes = serde_json::to_vec(&serde_json::json!([
             {"data": {"viewer": {"id": "user-1"}}}
         ]))
         .expect("serialize response");
 
-        let err = client
-            .decode_batch_response::<serde_json::Value>(&bytes, 2, None)
+        let err = GraphqlClient::decode_batch_response::<serde_json::Value>(&bytes, 2, None)
             .expect_err("short batch response should fail closed");
 
         match err {
@@ -2632,15 +2713,13 @@ mod tests {
 
     #[test]
     fn decode_batch_response_rejects_missing_correlation_for_multi_item_batch() {
-        let client = GraphqlClient::new("https://api.test.com/graphql");
         let bytes = serde_json::to_vec(&serde_json::json!([
             {"data": {"viewer": {"id": "user-1"}}},
             {"data": {"viewer": {"id": "user-2"}}}
         ]))
         .expect("serialize response");
 
-        let err = client
-            .decode_batch_response::<serde_json::Value>(&bytes, 2, None)
+        let err = GraphqlClient::decode_batch_response::<serde_json::Value>(&bytes, 2, None)
             .expect_err("uncorrelated multi-item batch should fail closed");
 
         match err {
@@ -2653,7 +2732,6 @@ mod tests {
 
     #[test]
     fn decode_batch_response_rejects_reordered_equal_count_response() {
-        let client = GraphqlClient::new("https://api.test.com/graphql");
         let bytes = serde_json::to_vec(&serde_json::json!([
             {
                 "data": {"viewer": {"id": "user-2"}},
@@ -2666,8 +2744,7 @@ mod tests {
         ]))
         .expect("serialize response");
 
-        let err = client
-            .decode_batch_response::<serde_json::Value>(&bytes, 2, None)
+        let err = GraphqlClient::decode_batch_response::<serde_json::Value>(&bytes, 2, None)
             .expect_err("reordered equal-count batch response should fail closed");
 
         match err {
@@ -2683,7 +2760,6 @@ mod tests {
 
     #[test]
     fn decode_batch_response_rejects_duplicated_equal_count_response() {
-        let client = GraphqlClient::new("https://api.test.com/graphql");
         let bytes = serde_json::to_vec(&serde_json::json!([
             {
                 "data": {"viewer": {"id": "user-1"}},
@@ -2696,8 +2772,7 @@ mod tests {
         ]))
         .expect("serialize response");
 
-        let err = client
-            .decode_batch_response::<serde_json::Value>(&bytes, 2, None)
+        let err = GraphqlClient::decode_batch_response::<serde_json::Value>(&bytes, 2, None)
             .expect_err("duplicated equal-count batch response should fail closed");
 
         match err {

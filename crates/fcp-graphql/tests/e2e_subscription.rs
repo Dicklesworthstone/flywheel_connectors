@@ -9,7 +9,9 @@ use asupersync::net::websocket::{CloseReason, Message, ServerWebSocket, WebSocke
 use fcp_async_core::io::{AsyncRead, ReadBuf};
 use fcp_async_core::net::{TcpListener, TcpStream};
 use fcp_async_core::task;
-use fcp_graphql::{GraphqlOperation, GraphqlSubscriptionClient};
+use fcp_graphql::{
+    GraphqlClientError, GraphqlOperation, GraphqlSubscriptionClient, SchemaValidationMode,
+};
 use futures_util::StreamExt as _;
 use serde::{Deserialize, Serialize};
 use tracing::Level;
@@ -38,6 +40,260 @@ impl GraphqlOperation for ViewerSubscription {
 
     const QUERY: &'static str = "subscription ViewerEvents { viewer { id } }";
     const OPERATION_NAME: &'static str = "ViewerEvents";
+}
+
+struct ContractSubscription;
+
+impl GraphqlOperation for ContractSubscription {
+    type Variables = serde_json::Value;
+    type ResponseData = ViewerResponse;
+    const QUERY: &'static str = "subscription ContractEvents($id: ID!) { viewer { id } }";
+    const OPERATION_NAME: &'static str = "ContractEvents";
+
+    fn variables_schema() -> Option<&'static str> {
+        Some(
+            r#"{"type":"object","required":["id"],"additionalProperties":false,"properties":{"id":{"type":"string","minLength":1}}}"#,
+        )
+    }
+
+    fn response_schema() -> Option<&'static str> {
+        Some(
+            r#"{"type":"object","required":["viewer"],"additionalProperties":false,"properties":{"viewer":{"type":"object","required":["id"],"additionalProperties":false,"properties":{"id":{"type":"string"}}}}}"#,
+        )
+    }
+}
+
+struct InvalidContractSubscription;
+
+impl GraphqlOperation for InvalidContractSubscription {
+    type Variables = serde_json::Value;
+    type ResponseData = ViewerResponse;
+    const QUERY: &'static str = ContractSubscription::QUERY;
+    const OPERATION_NAME: &'static str = ContractSubscription::OPERATION_NAME;
+
+    fn response_schema() -> Option<&'static str> {
+        Some(r#"{"$ref":"https://schema.example.invalid/secret-schema"}"#)
+    }
+}
+
+struct ContractMutation;
+
+impl GraphqlOperation for ContractMutation {
+    type Variables = serde_json::Value;
+    type ResponseData = ViewerResponse;
+    const QUERY: &'static str = "mutation UpdateViewer($id: ID!) { viewer { id } }";
+    const OPERATION_NAME: &'static str = "UpdateViewer";
+
+    fn variables_schema() -> Option<&'static str> {
+        ContractSubscription::variables_schema()
+    }
+
+    fn response_schema() -> Option<&'static str> {
+        ContractSubscription::response_schema()
+    }
+}
+
+#[fcp_async_core::runtime::test]
+async fn declared_contracts_are_admitted_before_any_websocket_connection() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let error = GraphqlSubscriptionClient::new(&url, "contract-preflight")
+        .subscribe::<ContractSubscription>(serde_json::json!({"id": 42}))
+        .await
+        .err()
+        .expect("invalid variables must be refused before connecting");
+    assert!(matches!(error, GraphqlClientError::SchemaValidation { .. }));
+    for mode in [
+        SchemaValidationMode::ResponseOnly,
+        SchemaValidationMode::VariablesAndResponse,
+    ] {
+        let error = GraphqlSubscriptionClient::new(&url, "contract-preflight")
+            .with_validation_mode(mode)
+            .subscribe::<InvalidContractSubscription>(serde_json::json!({"id": "viewer"}))
+            .await
+            .err()
+            .expect("invalid response contract must be refused before connecting");
+        assert!(matches!(error, GraphqlClientError::SchemaValidation { .. }));
+        assert!(!format!("{error:?}").contains("secret-schema"));
+    }
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+async fn assert_contract_violation_is_terminal<O>()
+where
+    O: GraphqlOperation<Variables = serde_json::Value, ResponseData = ViewerResponse>,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = task::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_websocket(stream).await;
+        let _ = recv_text(&mut ws, "connection init").await;
+        send_json(
+            &mut ws,
+            serde_json::json!({"type": "connection_ack"}),
+            "ack",
+        )
+        .await;
+        let subscribe: serde_json::Value =
+            serde_json::from_str(&recv_text(&mut ws, "subscribe").await).unwrap();
+        assert_eq!(
+            subscribe["payload"]["variables"],
+            serde_json::json!({"id": "viewer"})
+        );
+        send_json(
+            &mut ws,
+            serde_json::json!({
+                "type": "next", "id": "1", "payload": {
+                    "data": {"viewer": {"id": "first"}}, "errors": [{"message": "partial"}]
+                }
+            }),
+            "valid partial data",
+        )
+        .await;
+        send_json(
+            &mut ws,
+            serde_json::json!({
+                "type": "next", "id": "1", "payload": {
+                    "data": {"viewer": {"id": "second", "secret-property": "secret-value"}}
+                }
+            }),
+            "invalid raw data",
+        )
+        .await;
+        let complete = fcp_async_core::time::timeout(
+            Duration::from_secs(5),
+            recv_text(&mut ws, "complete after invalid data"),
+        )
+        .await
+        .unwrap();
+        let complete: serde_json::Value = serde_json::from_str(&complete).unwrap();
+        assert_eq!(complete["type"], "complete");
+        assert_eq!(complete["id"], "1");
+        close_websocket(&mut ws).await;
+        assert!(
+            fcp_async_core::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err(),
+            "contract refusal must not reconnect"
+        );
+    });
+    let mut stream = GraphqlSubscriptionClient::new(format!("ws://{addr}"), "contract-events")
+        .subscribe::<O>(serde_json::json!({"id": "viewer"}))
+        .await
+        .unwrap();
+    let first = fcp_async_core::time::timeout(Duration::from_secs(5), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.data.unwrap().viewer.id, "first");
+    assert_eq!(first.errors.len(), 1);
+    let error = fcp_async_core::time::timeout(Duration::from_secs(5), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    if O::is_idempotent() {
+        assert!(matches!(error, GraphqlClientError::SchemaValidation { .. }));
+    } else {
+        assert!(matches!(error, GraphqlClientError::OutcomeUnknown { .. }));
+    }
+    assert!(!error.is_retryable());
+    assert!(!format!("{error:?}").contains("secret"));
+    assert!(
+        fcp_async_core::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    server.await.unwrap();
+}
+
+#[fcp_async_core::runtime::test]
+async fn subscription_contract_failure_completes_without_reconnect() {
+    assert_contract_violation_is_terminal::<ContractSubscription>().await;
+}
+
+#[fcp_async_core::runtime::test]
+async fn mutation_contract_failure_preserves_unknown_outcome() {
+    assert_contract_violation_is_terminal::<ContractMutation>().await;
+}
+
+#[fcp_async_core::runtime::test]
+async fn subscription_validation_modes_preserve_explicit_opt_outs() {
+    for mode in [
+        SchemaValidationMode::Off,
+        SchemaValidationMode::ResponseOnly,
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = task::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_websocket(stream).await;
+            let _ = recv_text(&mut ws, "connection init").await;
+            send_json(
+                &mut ws,
+                serde_json::json!({"type": "connection_ack"}),
+                "ack",
+            )
+            .await;
+            let subscribe: serde_json::Value =
+                serde_json::from_str(&recv_text(&mut ws, "subscribe").await).unwrap();
+            assert_eq!(subscribe["payload"]["variables"]["id"], 42);
+            send_json(&mut ws, serde_json::json!({
+                "type": "next", "id": "1", "payload": {"data": {"viewer": {"id": "kept", "extra": true}}}
+            }), "next").await;
+            if mode == SchemaValidationMode::Off {
+                send_json(
+                    &mut ws,
+                    serde_json::json!({"type": "complete", "id": "1"}),
+                    "server complete",
+                )
+                .await;
+            } else {
+                let complete = fcp_async_core::time::timeout(
+                    Duration::from_secs(5),
+                    recv_text(&mut ws, "client complete"),
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&complete).unwrap()["type"],
+                    "complete"
+                );
+            }
+            close_websocket(&mut ws).await;
+        });
+        let mut stream = GraphqlSubscriptionClient::new(format!("ws://{addr}"), "contract-mode")
+            .with_validation_mode(mode)
+            .subscribe::<ContractSubscription>(serde_json::json!({"id": 42}))
+            .await
+            .unwrap();
+        let result = fcp_async_core::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .unwrap()
+            .unwrap();
+        if mode == SchemaValidationMode::Off {
+            assert_eq!(result.unwrap().data.unwrap().viewer.id, "kept");
+        } else {
+            assert!(matches!(
+                result,
+                Err(GraphqlClientError::SchemaValidation { .. })
+            ));
+        }
+        assert!(
+            fcp_async_core::time::timeout(Duration::from_secs(5), stream.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        server.await.unwrap();
+    }
 }
 
 fn record_step(steps: &TraceSteps, step: &'static str) {

@@ -19,8 +19,10 @@ use fcp_streaming::{
     ReconnectConfig, ReconnectHandler, StreamError, WsClient, WsConfig, WsConnection, WsMessage,
 };
 
+use crate::client::SchemaValidationMode;
 use crate::error::{GraphqlClientError, GraphqlError};
 use crate::operation::{GraphqlOperation, GraphqlQueryLimits, GraphqlResponse};
+use crate::schema::{SchemaCache, validate_compiled};
 
 /// GraphQL WebSocket message types (graphql-transport-ws).
 #[derive(Debug, Serialize, Deserialize)]
@@ -67,7 +69,19 @@ impl From<StreamError> for SubscriptionFailure {
                 }
                 StreamError::ConnectionClosed { code, .. } => !matches!(
                     code,
-                    Some(1002 | 1003 | 1007 | 1008 | 1009 | 1010 | 4400 | 4401 | 4403 | 4406 | 4409 | 4429)
+                    Some(
+                        1002 | 1003
+                            | 1007
+                            | 1008
+                            | 1009
+                            | 1010
+                            | 4400
+                            | 4401
+                            | 4403
+                            | 4406
+                            | 4409
+                            | 4429
+                    )
                 ),
                 StreamError::ConnectionFailed(_)
                 | StreamError::WebSocketError(_)
@@ -94,6 +108,9 @@ pub struct GraphqlSubscriptionConfig {
     pub ack_timeout: Duration,
     /// Query resource limits enforced before WebSocket connection setup.
     pub query_limits: GraphqlQueryLimits,
+    /// Optional operation schemas enforced before connection and on raw data.
+    /// Defaults to validating both variables and responses when declared.
+    pub validation: SchemaValidationMode,
 }
 
 impl Default for GraphqlSubscriptionConfig {
@@ -103,6 +120,7 @@ impl Default for GraphqlSubscriptionConfig {
             init_payload: None,
             ack_timeout: Duration::from_secs(10),
             query_limits: GraphqlQueryLimits::default(),
+            validation: SchemaValidationMode::VariablesAndResponse,
         }
     }
 }
@@ -118,6 +136,7 @@ pub struct GraphqlSubscriptionClient {
     service_name: String,
     config: GraphqlSubscriptionConfig,
     headers: HashMap<String, String>,
+    schema_cache: Arc<SchemaCache>,
 }
 
 impl GraphqlSubscriptionClient {
@@ -129,6 +148,7 @@ impl GraphqlSubscriptionClient {
             service_name: service_name.into(),
             config: GraphqlSubscriptionConfig::default(),
             headers: HashMap::new(),
+            schema_cache: Arc::new(SchemaCache::default()),
         }
     }
 
@@ -136,6 +156,13 @@ impl GraphqlSubscriptionClient {
     #[must_use]
     pub fn with_config(mut self, config: GraphqlSubscriptionConfig) -> Self {
         self.config = config;
+        self
+    }
+
+    /// Select which declared operation schemas to enforce.
+    #[must_use]
+    pub const fn with_validation_mode(mut self, mode: SchemaValidationMode) -> Self {
+        self.config.validation = mode;
         self
     }
 
@@ -155,6 +182,23 @@ impl GraphqlSubscriptionClient {
         O::ResponseData: 'static,
     {
         self.config.query_limits.validate(O::QUERY)?;
+
+        // Admit both contracts before connecting or disclosing handshake
+        // credentials. Reuse this exact serialized value for every subscribe.
+        let variables = serde_json::to_value(variables)?;
+        if self.config.validation == SchemaValidationMode::VariablesAndResponse {
+            if let Some(schema) = O::variables_schema() {
+                self.schema_cache.validate(schema, &variables)?;
+            }
+        }
+        let response_contract = match self.config.validation {
+            SchemaValidationMode::Off => None,
+            SchemaValidationMode::ResponseOnly | SchemaValidationMode::VariablesAndResponse => {
+                O::response_schema()
+                    .map(|schema| self.schema_cache.get_or_compile(schema))
+                    .transpose()?
+            }
+        };
 
         let mut ws_config = self.config.ws.clone();
         if ws_config
@@ -308,7 +352,10 @@ impl GraphqlSubscriptionClient {
                                 .await;
                                 break;
                             }
-                            match parse_next_payload::<O::ResponseData>(ws_msg.payload) {
+                            match parse_next_payload::<O::ResponseData>(
+                                ws_msg.payload,
+                                response_contract.as_deref(),
+                            ) {
                                 Ok(response) => {
                                     if !deliver_subscription_item(
                                         &tx,
@@ -332,6 +379,7 @@ impl GraphqlSubscriptionClient {
                                         Err(err),
                                     )
                                     .await;
+                                    send_complete_and_close(&mut conn).await;
                                     break;
                                 }
                             }
@@ -562,7 +610,10 @@ async fn establish_subscription(
     if let Err(error) = connection.send_json(&subscribe).await {
         // Serialization and a locally closed connection precede any frame write.
         let uncertain = !replay_safe
-            && !matches!(error, StreamError::ParseError(_) | StreamError::InvalidState(_));
+            && !matches!(
+                error,
+                StreamError::ParseError(_) | StreamError::InvalidState(_)
+            );
         if uncertain {
             return Err(GraphqlClientError::OutcomeUnknown { status_code: None }.into());
         }
@@ -692,7 +743,8 @@ async fn reconnect_connection<T>(
             return Err(GraphqlClientError::Protocol {
                 message: format!(
                     "{service_name} subscription disconnected; reconnect exhausted after {} attempts: {}",
-                    reconnect_handler.attempts(), failure.error
+                    reconnect_handler.attempts(),
+                    failure.error
                 ),
             });
         }
@@ -758,12 +810,20 @@ async fn send_complete_and_close(connection: &mut WsConnection) {
 
 fn parse_next_payload<T: serde::de::DeserializeOwned>(
     payload: Option<serde_json::Value>,
+    response_contract: Option<&jsonschema::Validator>,
 ) -> Result<GraphqlResponse<T>, GraphqlClientError> {
-    let payload = payload.filter(serde_json::Value::is_object).ok_or_else(|| {
-        GraphqlClientError::Protocol {
+    let payload = payload
+        .filter(serde_json::Value::is_object)
+        .ok_or_else(|| GraphqlClientError::Protocol {
             message: "subscription next frame requires an object payload".to_owned(),
+        })?;
+    if let (Some(contract), Some(data)) = (response_contract, payload.get("data")) {
+        // GraphQL permits error-only and null-data execution results. Validate
+        // non-null raw data before serde can discard undeclared fields.
+        if !data.is_null() {
+            validate_compiled(contract, data)?;
         }
-    })?;
+    }
     serde_json::from_value(payload).map_err(|err| GraphqlClientError::Json(err.to_string()))
 }
 
@@ -773,7 +833,9 @@ fn parse_error_payload(
     let invalid = || GraphqlClientError::Protocol {
         message: "subscription error frame requires a non-empty GraphQL error array".to_owned(),
     };
-    let payload = payload.filter(serde_json::Value::is_array).ok_or_else(invalid)?;
+    let payload = payload
+        .filter(serde_json::Value::is_array)
+        .ok_or_else(invalid)?;
     let errors: Vec<GraphqlError> = serde_json::from_value(payload).map_err(|_| invalid())?;
     if errors.is_empty() {
         return Err(invalid());
@@ -921,14 +983,23 @@ mod tests {
 
     #[test]
     fn subscription_close_codes_distinguish_refusal_from_restart() {
-        for code in [1002, 1003, 1007, 1008, 1009, 1010, 4400, 4401, 4403, 4406, 4409, 4429] {
+        for code in [
+            1002, 1003, 1007, 1008, 1009, 1010, 4400, 4401, 4403, 4406, 4409, 4429,
+        ] {
             let failure = SubscriptionFailure::from(StreamError::ConnectionClosed {
                 code: Some(code),
                 reason: "refused".to_owned(),
             });
             assert!(!failure.retryable, "close code {code} must be terminal");
         }
-        for code in [None, Some(1000), Some(1001), Some(1012), Some(1013), Some(4408)] {
+        for code in [
+            None,
+            Some(1000),
+            Some(1001),
+            Some(1012),
+            Some(1013),
+            Some(4408),
+        ] {
             let failure = SubscriptionFailure::from(StreamError::ConnectionClosed {
                 code,
                 reason: "restart".to_owned(),
@@ -939,12 +1010,20 @@ mod tests {
 
     #[test]
     fn subscription_payloads_require_valid_protocol_shapes() {
-        for payload in [None, Some(serde_json::Value::Null), Some(serde_json::json!([])), Some(serde_json::json!(false))] {
-            assert!(parse_next_payload::<serde_json::Value>(payload).is_err());
+        for payload in [
+            None,
+            Some(serde_json::Value::Null),
+            Some(serde_json::json!([])),
+            Some(serde_json::json!(false)),
+        ] {
+            assert!(parse_next_payload::<serde_json::Value>(payload, None).is_err());
         }
-        let response = parse_next_payload::<serde_json::Value>(Some(serde_json::json!({
-            "errors": [{"message": "field unavailable"}]
-        })))
+        let response = parse_next_payload::<serde_json::Value>(
+            Some(serde_json::json!({
+                "errors": [{"message": "field unavailable"}]
+            })),
+            None,
+        )
         .expect("GraphQL error-only execution result is valid next payload");
         assert_eq!(response.errors.len(), 1);
 
@@ -962,6 +1041,50 @@ mod tests {
         let errors = parse_error_payload(Some(serde_json::json!([{"message": "denied"}])))
             .expect("valid GraphQL error array");
         assert_eq!(errors[0].message, "denied");
+    }
+
+    #[test]
+    fn next_payload_validates_raw_data_before_typed_deserialization() {
+        #[derive(Debug, Deserialize)]
+        struct Event {
+            value: u64,
+        }
+        let cache = SchemaCache::default();
+        let contract = cache
+            .get_or_compile(
+                r#"{
+            "type": "object", "required": ["value"], "additionalProperties": false,
+            "properties": {"value": {"type": "integer", "minimum": 1}}
+        }"#,
+            )
+            .unwrap();
+        let valid = parse_next_payload::<Event>(
+            Some(serde_json::json!({"data": {"value": 1}, "errors": [{"message": "partial"}]})),
+            Some(&contract),
+        )
+        .unwrap();
+        assert_eq!(valid.data.unwrap().value, 1);
+        assert_eq!(valid.errors.len(), 1);
+        for data in [
+            serde_json::json!({"value": 0}),
+            serde_json::json!({"value": 1, "secret-property": "secret-value"}),
+        ] {
+            let error = parse_next_payload::<Event>(
+                Some(serde_json::json!({"data": data})),
+                Some(&contract),
+            )
+            .unwrap_err();
+            assert!(matches!(error, GraphqlClientError::SchemaValidation { .. }));
+            assert!(!format!("{error:?}").contains("secret"));
+        }
+        for payload in [
+            serde_json::json!({"errors": [{"message": "unavailable"}]}),
+            serde_json::json!({"data": null, "errors": [{"message": "unavailable"}]}),
+        ] {
+            let response = parse_next_payload::<Event>(Some(payload), Some(&contract)).unwrap();
+            assert!(response.data.is_none());
+            assert_eq!(response.errors.len(), 1);
+        }
     }
 
     #[fcp_async_core::runtime::test]
@@ -1295,6 +1418,10 @@ mod tests {
         let config = GraphqlSubscriptionConfig::default();
         assert!(config.init_payload.is_none());
         assert_eq!(config.ack_timeout, Duration::from_secs(10));
+        assert_eq!(
+            config.validation,
+            SchemaValidationMode::VariablesAndResponse
+        );
     }
 
     #[test]
@@ -1992,9 +2119,11 @@ mod tests {
             init_payload: Some(serde_json::json!({"token": "xyz"})),
             ack_timeout: Duration::from_secs(15),
             query_limits: GraphqlQueryLimits::default(),
+            validation: SchemaValidationMode::ResponseOnly,
         };
         let cloned = config.clone();
         assert_eq!(cloned.ack_timeout, Duration::from_secs(15));
+        assert_eq!(cloned.validation, SchemaValidationMode::ResponseOnly);
         assert!(cloned.init_payload.is_some());
         assert!(config.ws.auto_reconnect);
     }
