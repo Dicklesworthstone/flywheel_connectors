@@ -1008,42 +1008,82 @@ async fn invoke_get_database_through_connector() {
 /// Invoke `notion.create_database` through the connector.
 #[fcp_async_core::runtime::test]
 async fn invoke_create_database_through_connector() {
-    let mock_server = MockServer::start().await;
+    let properties = json!({"Name": {"title": {}}});
+    let title = json!([{"text":{"content":"New DB"}}]);
+    for version in ["2022-06-28", "2026-03-11"] {
+        let server = MockServer::start().await;
+        let mut connector = NotionConnector::new();
+        connector
+            .handle_configure(json!({
+                "token":"ntn_example",
+                "api_url":format!("{}/v1",server.uri()),
+                "notion_version":version
+            }))
+            .await
+            .unwrap();
+        let key = setup_handshake(&mut connector, &["notion.create_database"]).await;
+        let mut input = json!({"parent":{"page_id":"pg-1"},"title":title,"is_inline":true});
+        let mut expected = input.clone();
+        expected["parent"]["type"] = json!("page_id");
+        let response = if version == "2022-06-28" {
+            input["initial_data_source"] = json!({"properties":properties});
+            expected["properties"] = properties.clone();
+            json!({"object":"database","id":"db-new","properties":properties})
+        } else {
+            input["properties"] = properties.clone();
+            expected["initial_data_source"] = json!({"properties":properties});
+            json!({"object":"database","id":"db-new","data_sources":[{"id":"source","name":"New DB"}]})
+        };
+        Mock::given(method("POST"))
+            .and(path("/v1/databases"))
+            .and(header("notion-version", version))
+            .and(body_json(expected))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response.clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let token = generate_valid_token(&key, "notion.create_database", &connector);
+        let result = connector
+            .handle_invoke(json!({
+                "type":"invoke", "id":"create-database", "connector_id":"fcp.notion",
+                "zone_id":"z:work","operation":"notion.create_database",
+                "input":input,"capability_token":token
+            }))
+            .await
+            .unwrap();
+        assert_eq!(result["database"], response);
+        server.verify().await;
+    }
+}
 
+#[fcp_async_core::runtime::test]
+async fn create_database_with_default_source_does_not_replay_an_uncertain_write() {
+    let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/databases"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "id": "db-new",
-            "object": "database",
-            "title": [{"text": {"content": "New DB"}, "plain_text": "New DB"}],
-            "properties": { "Name": {"type": "title", "title": {}} }
-        })))
-        .mount(&mock_server)
+        .and(body_json(json!({"parent":{"type":"page_id","page_id":"p"}})))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&server)
         .await;
-
-    let mut connector = NotionConnector::new();
-    setup_configure(&mut connector, &format!("{}/v1", mock_server.uri())).await;
-    let signing_key = setup_handshake(&mut connector, &["notion.create_database"]).await;
-    let token = generate_valid_token(&signing_key, "notion.create_database", &connector);
-
-    let result = connector
-        .handle_invoke(json!({
-            "type": "invoke",
-            "id": "create-database",
-            "connector_id": "fcp.notion",
-            "zone_id": "z:work",
-            "operation": "notion.create_database",
-            "input": {
-                "parent": { "page_id": "pg-1" },
-                "title": [{ "text": { "content": "New DB" } }],
-                "properties": { "Name": { "title": {} } }
-            },
-            "capability_token": token
-        }))
+    let client =
+        NotionClient::new_with_version(NotionAuth::Token("ntn_test".into()), Some("2026-03-11"))
+            .unwrap()
+            .with_api_url(&format!("{}/v1", server.uri()))
+            .with_retry_config(3);
+    let error = client
+        .create_database(json!({"parent":{"page_id":"p"}}))
         .await
-        .unwrap();
-
-    assert_eq!(result["database"]["id"], "db-new");
+        .unwrap_err();
+    assert!(matches!(
+        error.to_fcp_error(),
+        FcpError::External {
+            retryable: false,
+            status_code: Some(503),
+            ..
+        }
+    ));
+    server.verify().await;
 }
 
 /// Invoke `notion.update_database` through the connector.

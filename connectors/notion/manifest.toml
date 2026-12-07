@@ -5,7 +5,7 @@ min_mesh_version = "2.0.0"
 min_protocol = "fcp2-sym/2.0"
 protocol_features = []
 max_datagram_bytes = 65000
-interface_hash = "blake3-256:fcp.interface.v2:c683eb3948fff61366958c5939b361373f6525906b27bb5dc3652d53bfd81c48"
+interface_hash = "blake3-256:fcp.interface.v2:0c9f589f773ee6971ff6e3ee6dda26630524e76507ff6becf19e256ae7432730"
 
 [connector]
 id = "fcp.notion"
@@ -265,7 +265,7 @@ related = ["notion.get_data_source", "notion.query_data_source", "notion.query_d
 # ────────────────────────────────────────────────────────────────
 
 [provides.operations."notion.create_database"]
-description = "Create a new database in a page"
+description = "Create a Notion database with an optional initial data source schema"
 capability = "notion.write"
 risk_level = "medium"
 safety_tier = "risky"
@@ -273,13 +273,23 @@ requires_approval = "policy"
 idempotency = "none"
 
 [provides.operations."notion.create_database".input_schema]
-required = ["parent", "title", "properties"]
+required = ["parent"]
+not = { required = ["properties", "initial_data_source"] }
 type = "object"
 [provides.operations."notion.create_database".input_schema.properties.parent]
 type = "object"
+oneOf = [
+    { required = ["page_id"], properties = { page_id = { type = "string", minLength = 1 }, type = { const = "page_id" } }, additionalProperties = false },
+    { required = ["workspace"], properties = { workspace = { const = true }, type = { const = "workspace" } }, additionalProperties = false },
+    { required = ["database_id"], properties = { database_id = { type = "string", minLength = 1 }, type = { const = "database_id" } }, additionalProperties = false },
+]
 [provides.operations."notion.create_database".input_schema.properties.title]
 type = "array"
 [provides.operations."notion.create_database".input_schema.properties.properties]
+type = "object"
+[provides.operations."notion.create_database".input_schema.properties.initial_data_source]
+type = "object"
+[provides.operations."notion.create_database".input_schema.properties.initial_data_source.properties.properties]
 type = "object"
 
 [provides.operations."notion.create_database".output_schema]
@@ -304,8 +314,8 @@ total_timeout_ms = 30000
 max_response_bytes = 1048576
 
 [provides.operations."notion.create_database".ai_hints]
-when_to_use = "Create a new inline database within a page."
-common_mistakes = ["Not specifying at least one property definition"]
+when_to_use = "Create a database with its first data source. Supply initial_data_source.properties to define the schema."
+common_mistakes = ["Supplying both properties and initial_data_source", "Using a database ID as a relation target on API versions from 2025-09-03 onward"]
 examples = ['{"parent": {"page_id": "abc123"}, "title": [{"text": {"content": "Tasks"}}], "properties": {"Name": {"title": {}}}}']
 related = ["notion.get_database", "notion.query_database"]
 

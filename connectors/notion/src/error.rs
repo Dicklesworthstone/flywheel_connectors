@@ -12,6 +12,9 @@ pub enum NotionError {
     #[error("Host egress did not confirm the Notion request outcome")]
     HostEgress,
 
+    #[error("Notion may have applied this write; its outcome could not be confirmed")]
+    UnconfirmedWrite { status_code: Option<u16> },
+
     #[error("Notion rejected the write with HTTP 429; retry after {retry_after_ms}ms")]
     HostWriteRateLimited { retry_after_ms: u64 },
 
@@ -50,12 +53,32 @@ impl NotionError {
             Self::Http(_) | Self::RateLimited { .. } => true,
             Self::Api { status_code, .. } => matches!(status_code, Some(500..=599 | 429)),
             Self::HostEgress
+            | Self::UnconfirmedWrite { .. }
             | Self::HostWriteRateLimited { .. }
             | Self::Json(_)
             | Self::Unauthorized
             | Self::NotFound { .. }
             | Self::Validation { .. } => false,
         }
+    }
+
+    /// Keep an ambiguous mutation terminal when exporting the error to an FCP caller.
+    pub(crate) fn for_replay_safety(self, replay_safe: bool) -> Self {
+        if replay_safe {
+            return self;
+        }
+        let status_code = match self {
+            Self::Api {
+                status_code: Some(code @ 500..=599),
+                ..
+            } => Some(code),
+            Self::Http(ref error) if fcp_sdk::migration::transport_error_reached_service(error) => {
+                error.status().map(|status| status.as_u16())
+            }
+            Self::Json(_) => None,
+            other => return other,
+        };
+        Self::UnconfirmedWrite { status_code }
     }
 
     /// Get the suggested retry delay.
@@ -78,6 +101,13 @@ impl NotionError {
                 service: "notion".into(),
                 message: self.to_string(),
                 status_code: None,
+                retryable: false,
+                retry_after: None,
+            },
+            Self::UnconfirmedWrite { status_code } => FcpError::External {
+                service: "notion".into(),
+                message: self.to_string(),
+                status_code: *status_code,
                 retryable: false,
                 retry_after: None,
             },

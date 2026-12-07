@@ -91,7 +91,7 @@ The runtime uses these request shapes:
 | `notion.update_page` | `PATCH /pages/{page_id}` with `{ "properties": ... }` | `page_id`, `properties` | Returns `{ "page": ... }`. |
 | `notion.delete_page` | `PATCH /pages/{page_id}` with `{ "archived": true }` | `page_id` | Soft archives the page and returns `{ "page": ... }`. |
 | `notion.get_database` | `GET /databases/{database_id}` | `database_id` | Returns `{ "database": ... }`. |
-| `notion.create_database` | `POST /databases` | `parent`, `title`, `properties` | Returns `{ "database": ... }`. |
+| `notion.create_database` | `POST /databases` | `parent` | Accepts an optional rich-text `title` and either `initial_data_source.properties` or top-level `properties`. Returns `{ "database": ... }`. |
 | `notion.update_database` | `PATCH /databases/{database_id}` | `database_id` | Forwards optional `title`, `properties`, and `description`. |
 | `notion.query_database` | `POST /databases/{database_id}/query` | `database_id` | Legacy database query for older Notion API versions. |
 | `notion.get_data_source` | `GET /data_sources/{data_source_id}` | `data_source_id` | Returns the selected source and its property schema under `data_source`. |
@@ -114,12 +114,14 @@ Identifier and cursor handling is deliberately restrictive:
 
 For API versions from `2025-09-03` onward, call `notion.get_database`, select an ID from `database.data_sources`, and use it as `data_source_id`. Both source operations require access to `notion://data_source/{id}`. To continue a query, send the returned `next_cursor` as `start_cursor` with the same data source, filter and sort order.
 
+Creating a database under a page works with compact `{"page_id":"..."}` and explicitly typed parents. From API version `2025-09-03`, the connector sends schema definitions under `initial_data_source.properties` and accepts an explicit workspace parent for credentials that support private databases. You can omit the schema to use Notion’s default. Earlier API versions require properties, accept a page or database parent, and receive schema definitions at the top level. Top-level database metadata such as `title`, `icon`, and `is_inline` stays with the database. For relations on current versions, use the related source’s `data_source_id`.
+
 ## Drift Visible In This Checkout
 
 This README documents runtime truth and keeps current drift visible:
 
 - Current Notion docs describe the API base URL as `https://api.notion.com` and require a `Notion-Version` header on REST API requests. Runtime appends `/v1` in its base URL and sends `Notion-Version: 2026-03-11`.
-- Data source reads and queries support the database/data-source split. Data source creation and schema updates still require additional operations.
+- Data source reads and queries support the database/data-source split. Adding a second source to an existing database and updating a source schema still require additional operations.
 - Current Notion docs describe cursor values as opaque. Runtime validates cursor byte length and control characters before forwarding them.
 - Current Notion docs describe append-block limits, including a maximum of 100 block children in one request. Runtime documents this in hints but does not enforce the 100-child limit before sending.
 - Manifest rate-limit pools exist for read, write, delete, and search at 3 requests per 1000 ms with burst 3. Runtime introspection reports no rate-limit metadata.

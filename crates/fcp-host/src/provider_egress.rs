@@ -316,7 +316,12 @@ fn notion(operation: &str, input: &Value, version: &str) -> HostResult<Projectio
                     CreationParent::Workspace => "notion://workspace".into(),
                     CreationParent::Object { kind, id } => notion_resource(kind, id)?,
                 },
-                Some(input.clone()),
+                Some(if operation == "notion.create_database" {
+                    fcp_manifest::notion_database::database_creation_body(input.clone(), version)
+                        .map_err(|_| refused())?
+                } else {
+                    input.clone()
+                }),
             )
         }
         "notion.search" => (
@@ -715,6 +720,65 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn notion_database_creation_binds_the_versioned_schema_and_parent() {
+        let props = json!({"Name":{"title":{}}});
+        let input = json!({"parent":{"page_id":"p"},"title":[],"properties":props});
+        let binding = ProviderHttpBinding(Provider::Notion(input.clone()));
+        let config = json!({"credential_id":CREDENTIAL});
+        let expected = json!({
+            "parent":{"type":"page_id","page_id":"p"},"title":[],
+            "initial_data_source":{"properties":props}
+        });
+        let mut request = callback(
+            "notion",
+            "notion.create_database",
+            "https://api.notion.com/v1/databases",
+            "POST",
+            Some(&expected),
+        );
+        assert_eq!(
+            binding
+                .resource_uris(&request, Some(&config), None)
+                .unwrap(),
+            ["notion://page/p"]
+        );
+        for altered in [
+            input,
+            json!({"parent":expected["parent"],"title":[],"initial_data_source":{"properties":{}}}),
+        ] {
+            request.body = Some(fcp_manifest::Base64Bytes::from_vec(
+                serde_json::to_vec(&altered).unwrap(),
+            ));
+            assert!(
+                binding
+                    .resource_uris(&request, Some(&config), None)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn notion_default_database_creation_preserves_absence_of_source() {
+        let input = json!({"parent":{"type":"page_id","page_id":"p"},"is_inline":true});
+        let binding = ProviderHttpBinding(Provider::Notion(input.clone()));
+        let config = json!({"credential_id":CREDENTIAL});
+        let mut request = callback(
+            "notion",
+            "notion.create_database",
+            "https://api.notion.com/v1/databases",
+            "POST",
+            Some(&input),
+        );
+        assert!(binding.resource_uris(&request, Some(&config), None).is_ok());
+        let mut altered = input;
+        altered["initial_data_source"] = json!({});
+        request.body = Some(fcp_manifest::Base64Bytes::from_vec(
+            serde_json::to_vec(&altered).unwrap(),
+        ));
+        assert!(binding.resource_uris(&request, Some(&config), None).is_err());
     }
 
     #[test]

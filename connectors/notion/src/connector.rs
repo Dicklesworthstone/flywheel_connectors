@@ -676,6 +676,17 @@ impl NotionConnector {
                 operation: operation.as_str().to_owned(),
             })?;
         operation_contracts()?.validate_input(operation, input)?;
+        if operation.as_str() == "notion.create_database" {
+            let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
+            fcp_manifest::notion_database::validate_database_creation(
+                input,
+                client.notion_version(),
+            )
+            .map_err(|message| FcpError::InvalidRequest {
+                code: 1003,
+                message: message.into(),
+            })?;
+        }
         if matches!(
             operation.as_str(),
             "notion.get_data_source" | "notion.query_data_source"
@@ -863,25 +874,6 @@ impl NotionClient {
         &self,
         input: serde_json::Value,
     ) -> FcpResult<serde_json::Value> {
-        if input.get("parent").is_none() {
-            return Err(FcpError::InvalidRequest {
-                code: 1003,
-                message: "Missing required field: parent".into(),
-            });
-        }
-        if input.get("title").is_none() {
-            return Err(FcpError::InvalidRequest {
-                code: 1003,
-                message: "Missing required field: title".into(),
-            });
-        }
-        if input.get("properties").is_none() {
-            return Err(FcpError::InvalidRequest {
-                code: 1003,
-                message: "Missing required field: properties".into(),
-            });
-        }
-
         let db = self
             .create_database(input)
             .await
@@ -2213,7 +2205,7 @@ mod tests {
     }
 
     #[fcp_async_core::runtime::test]
-    async fn test_invoke_create_database_missing_fields() {
+    async fn test_invoke_create_database_invalid_inputs() {
         let mut connector = NotionConnector::new();
         connector
             .handle_configure(json!({
@@ -2264,7 +2256,7 @@ mod tests {
             e => panic!("Expected InvalidRequest for parent, got: {e:?}"),
         }
 
-        // Missing title
+        // Invalid title type
         let token2 = generate_valid_token(
             &signing_key,
             "notion.write",
@@ -2274,11 +2266,11 @@ mod tests {
         let result2 = connector
             .handle_invoke(json!({
                 "type": "invoke",
-                "id": "create-database-missing-title",
+                "id": "create-database-invalid-title",
                 "connector_id": "fcp.notion",
                 "zone_id": "z:work",
                 "operation": "notion.create_database",
-                "input": {"parent": {"page_id": "p1"}, "properties": {}},
+                "input": {"parent": {"page_id": "p1"}, "title":"invalid", "properties": {}},
                 "capability_token": token2
             }))
             .await;
@@ -2290,7 +2282,7 @@ mod tests {
             e => panic!("Expected InvalidRequest for title, got: {e:?}"),
         }
 
-        // Missing properties
+        // Competing schema representations
         let token3 = generate_valid_token(
             &signing_key,
             "notion.write",
@@ -2300,11 +2292,11 @@ mod tests {
         let result3 = connector
             .handle_invoke(json!({
                 "type": "invoke",
-                "id": "create-database-missing-properties",
+                "id": "create-database-conflicting-schemas",
                 "connector_id": "fcp.notion",
                 "zone_id": "z:work",
                 "operation": "notion.create_database",
-                "input": {"parent": {"page_id": "p1"}, "title": []},
+                "input": {"parent": {"page_id": "p1"}, "properties": {}, "initial_data_source": {}},
                 "capability_token": token3
             }))
             .await;

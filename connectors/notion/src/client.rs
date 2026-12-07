@@ -539,6 +539,11 @@ impl NotionClient {
         body: serde_json::Value,
     ) -> NotionResult<serde_json::Value> {
         let url = format!("{}/databases", self.api_url);
+        let body =
+            fcp_manifest::notion_database::database_creation_body(body, self.notion_version())
+                .map_err(|message| NotionError::Validation {
+                    message: message.into(),
+                })?;
         // NOT replay-safe: POST /databases creates a database.
         self.post(&url, Some(body), false).await
     }
@@ -749,7 +754,8 @@ impl NotionClient {
         if let Some(credential_id) = &self.credential_id {
             return self
                 .host_request(credential_id, build_request().build()?, replay_safe)
-                .await;
+                .await
+                .map_err(|error| error.for_replay_safety(replay_safe));
         }
         let ctx = self
             .invocation_context
@@ -857,6 +863,7 @@ impl NotionClient {
             }
         })
         .await
+        .map_err(|error| error.for_replay_safety(replay_safe))
     }
 
     async fn host_request(
