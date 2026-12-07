@@ -23,6 +23,7 @@ The current crate exposes these invoke operations:
 - `slack.update_progress_draft`
 - `slack.get_channel_history`
 - `slack.get_thread_replies`
+- `slack.edit_message`
 - `slack.search_messages`
 - `slack.list_channels`
 - `slack.get_user_info`
@@ -193,6 +194,7 @@ The host's durable journal protects events it has actually received. It does not
 | `slack.update_progress_draft` | `chat.postMessage`, `chat.update`, `chat.delete` | `slack.write` | `slack.write` | `Risky` | `Medium` | `BestEffort` | `draft_id`, `channel`; update requires `text` or `progress_lines` |
 | `slack.get_channel_history` | `conversations.history` | `slack.read` | `slack.read` | `Safe` | `Low` | `Strict` | `channel`; optional `limit` |
 | `slack.get_thread_replies` | `conversations.replies` | `slack.read` | `slack.read` | `Safe` | `Low` | `Strict` | `channel`, parent `thread_ts`, optional `limit` and `cursor` |
+| `slack.edit_message` | `chat.update` | `slack.write` | `slack.write` | `Risky` | `Medium` | `None` | `channel`, exact `message_ts`, replacement `text` |
 | `slack.search_messages` | `search.messages` | `slack.read` | `slack.read` | `Safe` | `Low` | `Strict` | `query` |
 | `slack.list_channels` | `conversations.list` | `slack.read` | `slack.read` | `Safe` | `Low` | `Strict` | optional `types` |
 | `slack.get_user_info` | `users.info` | `slack.read` | `slack.read` | `Safe` | `Low` | `Strict` | `user` |
@@ -207,6 +209,12 @@ The host's durable journal protects events it has actually received. It does not
 Use the conversation ID and the parent message's `ts` as `thread_ts`. A scoped token must allow both `slack:channel:<channel>` and `slack:thread:<channel>:<thread_ts>`. The provider credential also needs the history scope for that conversation type.
 
 The `messages` array preserves Slack's fields and order, including the parent when Slack returns it. A parent with zero replies can be the only result. Pass a returned `next_cursor` unchanged with the same channel and parent to read the following page. A continuation page can contain only replies. [Slack API reference](https://docs.slack.dev/reference/methods/conversations.replies/)
+
+### Editing a posted message
+
+Use `slack.edit_message` with the conversation ID and the timestamp of the message to change. For a reply, use that reply's own `ts`. A scoped token must allow both `slack:channel:<channel>` and `slack:message:<channel>:<message_ts>`. Slack requires `chat:write` and ownership of the message by the authenticated user or bot.
+
+The operation replaces the message with text. Slack removes previous Block Kit blocks and retains attachments. A successful result includes Slack's returned text and a receipt for the confirmed conversation and timestamp. If an edit may have reached Slack and its result is uncertain, read the message before submitting another edit. [Slack API reference](https://docs.slack.dev/reference/methods/chat.update/)
 
 ### File Upload Contract
 
@@ -280,7 +288,7 @@ The deterministic integration evidence is anchored on connector-local tests cove
 
 - local non-mock loopback acceptance for production `handle_invoke()` paths across `slack.post_message`, `slack.list_channels`, and `slack.set_channel_topic`
 - configuration, base URL policy, handshake, capability verification, simulate, introspection, health, doctor, self-check, shutdown, and counters
-- all thirteen invoke operations and required-input validation
+- all fourteen invoke operations and required-input validation
 - operation metadata, safety tier, risk, idempotency, capability metadata, and manifest drift checks
 - Socket Mode topic parsing, topic filtering, reconnect/start gating, event topic derivation, monitor-policy gating, and event envelope construction
 - native authority, stable provider identities, one-event credit, exact ACK matching, token expiry, failed lifecycle attempts, and delivery refusal without a real consumer

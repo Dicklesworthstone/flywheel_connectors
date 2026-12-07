@@ -176,15 +176,15 @@ impl SlackError {
         }
     }
 
-    pub(crate) fn after_message_post(self) -> Self {
+    pub(crate) fn after_message_write(self, method: &'static str) -> Self {
         let status_code = match &self {
             Self::Http { reached_service: true, status_code, .. }
-                if status_code.is_none_or(|code| !(400..500).contains(&code) || code == 408) => *status_code,
+                if status_code.is_none_or(|code| !(400..500).contains(&code) || matches!(code, 408 | 499)) => *status_code,
             Self::Json(_) | Self::Api { ok: true, .. } => None,
             Self::Api { .. } if self.is_retryable() => None,
             _ => return self,
         };
-        Self::MessageOutcomeUnknown { method: "chat.postMessage", status_code }
+        Self::MessageOutcomeUnknown { method, status_code }
     }
 
     /// Get the suggested retry delay.

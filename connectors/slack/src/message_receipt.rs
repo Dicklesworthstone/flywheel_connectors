@@ -66,6 +66,15 @@ pub(crate) fn message(
         None if target_ts.is_some() => serde_json::Map::new(),
         None => return None,
     };
+    if fields.get("channel").is_some_and(|channel| channel.as_str() != Some(actual_channel)) {
+        return None;
+    }
+    if target_ts.is_some()
+        && let (Some(outer), Some(inner)) = (data.get("text"), fields.get("text"))
+        && outer != inner
+    {
+        return None;
+    }
     match fields.get("ts") {
         Some(value) if value.as_str() != Some(ts) => return None,
         None if target_ts.is_none() => return None,
@@ -139,6 +148,12 @@ mod tests {
         let data = json!({"channel":"C1","ts":"2.0","text":"edited"});
         assert_eq!(message(&data, "C1", Some("2.0"), None).unwrap().message.text, "edited");
         assert!(message(&data, "C1", Some("3.0"), None).is_none());
+        let mut inconsistent = json!({"channel":"C1","ts":"2.0","text":"edited",
+            "message":{"channel":"C2","ts":"2.0","text":"edited"}});
+        assert!(message(&inconsistent, "C1", Some("2.0"), None).is_none());
+        inconsistent["message"]["channel"] = json!("C1");
+        inconsistent["message"]["text"] = json!("unrelated");
+        assert!(message(&inconsistent, "C1", Some("2.0"), None).is_none());
         assert!(message(&data, "C1", None, None).is_none());
         assert!(deletion(&data, "C1", "2.0"));
         assert!(!deletion(&data, "C2", "2.0"));

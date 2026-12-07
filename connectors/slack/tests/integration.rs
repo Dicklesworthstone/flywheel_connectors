@@ -2140,6 +2140,59 @@ async fn thread_reads_bind_signed_resources_and_follow_reply_only_pages() {
 }
 
 #[fcp_async_core::runtime::test]
+async fn edit_message_checks_exact_scope_receipts_and_ambiguous_writes() {
+    let _ctx = AsyncTestContext::for_scenario("slack.message.edit");
+    const OP: &str = "slack.edit_message";
+    const CHANNEL: &str = "C01234567";
+    const TS: &str = "1234567890.222222";
+    let target = json!({"channel":CHANNEL,"message_ts":TS,"text":"Corrected!"});
+    let server = StructuredFakeHttpServer::spawn(4, |index, request| {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/chat.update");
+        assert_eq!(request.headers["x-fcp-credential-id"], TEST_BOT_CREDENTIAL_ID);
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body, json!({"channel":CHANNEL,"ts":TS,"text":"Corrected!"}));
+        match index {
+            0 => StructuredHttpResponse::json(200, &json!({"ok":true,"channel":CHANNEL,"ts":TS,
+                "message":{"ts":TS,"thread_ts":"1234567890.100000","text":"Corrected!"}})),
+            1 => StructuredHttpResponse::json(200, &json!({"ok":true,"channel":"COTHER","ts":TS,"text":"Corrected!"})),
+            2 => StructuredHttpResponse::json(503, &json!({"ok":false,"error":"service_unavailable"})),
+            _ => StructuredHttpResponse::json(200, &json!({"ok":false,"error":"cant_update_message"})),
+        }
+    });
+    let mut connector = SlackConnector::new();
+    setup_configure(&mut connector, server.url()).await;
+    let key = setup_handshake(&mut connector, &["slack.write"]).await;
+    let token = || token_with_resource_constraints(&key, "slack.write", OP, "user:test",
+        CapabilityConstraints {
+            resource_allow: vec![format!("slack:channel:{CHANNEL}"), format!("slack:message:{CHANNEL}:{TS}")],
+            ..Default::default()
+        });
+    let invoke = |input: serde_json::Value| invoke_request!({
+        "operation": OP, "input":input, "capability_token":token()
+    });
+    let other = json!({"channel":CHANNEL,"message_ts":"1234567890.100000","text":"Corrected!"});
+    assert!(matches!(connector.handle_invoke(invoke(other)).await,
+        Err(fcp_core::FcpError::ResourceNotAllowed { .. })));
+    let mut ambiguous_target = target.clone();
+    ambiguous_target["thread_ts"] = json!("1234567890.100000");
+    assert!(matches!(connector.handle_invoke(invoke(ambiguous_target)).await,
+        Err(fcp_core::FcpError::InvalidRequest { .. })));
+    let result = connector.handle_invoke(invoke(target.clone())).await.unwrap();
+    assert_eq!(result["message"]["ts"], TS);
+    assert_eq!(result["channel"], CHANNEL);
+    assert_eq!(result["receipt"]["resource"], format!("slack:message:{CHANNEL}:{TS}"));
+    for _ in 0..2 {
+        let error = connector.handle_invoke(invoke(target.clone())).await.unwrap_err();
+        assert!(matches!(error, fcp_core::FcpError::External { retryable:false, message, .. }
+            if message.contains("outcome is unknown")));
+    }
+    let refused = connector.handle_invoke(invoke(target)).await.unwrap_err();
+    assert!(refused.to_string().contains("cant_update_message"));
+    assert_eq!(server.requests().len(), 4);
+}
+
+#[fcp_async_core::runtime::test]
 async fn list_channels_happy_path() {
     let _ctx = AsyncTestContext::for_scenario("slack.list_channels.happy_path");
     let fake_server = StructuredFakeHttpServer::spawn(1, |_idx, request| {
@@ -4669,6 +4722,7 @@ async fn every_manifest_operation_accepts_its_declared_capability_in_simulation(
         ),
         ("slack.get_channel_history", json!({"channel": "C01234567"})),
         ("slack.get_thread_replies", json!({"channel":"C01234567", "thread_ts":"123.456"})),
+        ("slack.edit_message", json!({"channel":"C01234567", "message_ts":"123.456", "text":"corrected"})),
         ("slack.search_messages", json!({"query": "status"})),
         ("slack.list_channels", json!({})),
         ("slack.get_user_info", json!({"user": "U01234567"})),
@@ -4690,7 +4744,7 @@ async fn every_manifest_operation_accepts_its_declared_capability_in_simulation(
             json!({"payload": {"type": "url_verification", "challenge": "manifest-parity"}, "signature_result": "verified"}),
         ),
     ];
-    assert_eq!(fixtures.len(), 13);
+    assert_eq!(fixtures.len(), 14);
     assert_eq!(fixtures.len(), manifest.provides.operations.len());
     let server = MockServer::start().await;
     let mut connector = SlackConnector::new();
@@ -4999,7 +5053,7 @@ async fn lifecycle_introspect_lists_all_operations() {
     let result = connector.handle_introspect().await.unwrap();
 
     let ops = result["operations"].as_array().unwrap();
-    assert_eq!(ops.len(), 13);
+    assert_eq!(ops.len(), 14);
 
     let op_ids: Vec<&str> = ops.iter().map(|o| o["id"].as_str().unwrap()).collect();
     for expected in &[

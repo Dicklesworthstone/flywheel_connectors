@@ -5,7 +5,7 @@ min_mesh_version = "2.0.0"
 min_protocol = "fcp2-sym/2.0"
 protocol_features = ["streaming"]
 max_datagram_bytes = 65000
-interface_hash = "blake3-256:fcp.interface.v2:dc607ca195de0850006c068d1912fe8d2000bf8383dbf76b69fb321a5d3270ba"
+interface_hash = "blake3-256:fcp.interface.v2:955ea2472001924f78423a424353be7257d79679cdbd4739d1844578b86c7bc7"
 
 [connector]
 id = "fcp.slack"
@@ -642,6 +642,61 @@ related = ["slack.post_message"]
 
 # ────────────────────────────────────────────────────────────────
 
+[provides.operations."slack.edit_message"]
+description = "Replace the text of a Slack message by channel and message timestamp"
+capability = "slack.write"
+risk_level = "medium"
+safety_tier = "risky"
+requires_approval = "policy"
+idempotency = "none"
+revocation_freshness = "risky"
+
+[provides.operations."slack.edit_message".input_schema]
+type = "object"
+required = ["channel", "message_ts", "text"]
+additionalProperties = false
+[provides.operations."slack.edit_message".input_schema.properties.channel]
+type = "string"
+pattern = "^[CGD][A-Z0-9]+$"
+[provides.operations."slack.edit_message".input_schema.properties.message_ts]
+type = "string"
+description = "Timestamp of the exact message to edit"
+[provides.operations."slack.edit_message".input_schema.properties.text]
+type = "string"
+minLength = 1
+maxLength = 40000
+
+[provides.operations."slack.edit_message".output_schema]
+type = "object"
+required = ["channel", "message", "receipt"]
+[provides.operations."slack.edit_message".output_schema.properties.channel]
+type = "string"
+[provides.operations."slack.edit_message".output_schema.properties.message]
+type = "object"
+[provides.operations."slack.edit_message".output_schema.properties.receipt]
+type = "object"
+
+[provides.operations."slack.edit_message".network_constraints]
+host_allow = ["slack.com", "*.slack.com"]
+port_allow = [443]
+deny_localhost = true
+deny_private_ranges = true
+deny_tailnet_ranges = true
+require_sni = true
+deny_ip_literals = true
+require_host_canonicalization = true
+dns_max_ips = 16
+max_redirects = 0
+connect_timeout_ms = 10000
+total_timeout_ms = 30000
+max_response_bytes = 1048576
+
+[provides.operations."slack.edit_message".ai_hints]
+when_to_use = "Correct a message posted by the authenticated Slack user or bot."
+common_mistakes = ["Using the parent timestamp when editing a reply"]
+examples = ['{"channel":"C01234567","message_ts":"1234567890.222222","text":"Updated ETA: 5 pm."}']
+related = ["slack.get_thread_replies", "slack.post_message"]
+
 [provides.operations."slack.add_reaction"]
 description = "Add an emoji reaction to a message"
 capability = "slack.write"
@@ -925,5 +980,6 @@ scope = "instance"
 "slack.get_user_info" = ["slack.read"]
 "slack.upload_file" = ["slack.file"]
 "slack.add_reaction" = ["slack.write"]
+"slack.edit_message" = ["slack.write"]
 "slack.set_channel_topic" = ["slack.write"]
 "slack.download_file" = ["slack.file"]

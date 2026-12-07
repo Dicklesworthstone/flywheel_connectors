@@ -1143,6 +1143,36 @@ impl SlackConnector {
                     },
                 ),
                 op_info(
+                    "slack.edit_message",
+                    "Replace the text of a Slack message by channel and message timestamp",
+                    json!({
+                        "type": "object", "required": ["channel", "message_ts", "text"],
+                        "additionalProperties": false,
+                        "properties": {
+                            "channel": { "type": "string", "pattern": "^[CGD][A-Z0-9]+$" },
+                            "message_ts": { "type": "string", "description": "Timestamp of the exact message to edit" },
+                            "text": { "type": "string", "minLength": 1, "maxLength": 40000 }
+                        }
+                    }),
+                    json!({
+                        "type": "object", "required": ["channel", "message", "receipt"],
+                        "properties": {
+                            "channel": { "type": "string" }, "message": { "type": "object" },
+                            "receipt": { "type": "object" }
+                        }
+                    }),
+                    "slack.write",
+                    RiskLevel::Medium,
+                    SafetyTier::Risky,
+                    IdempotencyClass::None,
+                    AgentHint {
+                        when_to_use: "Correct a message posted by the authenticated Slack user or bot.".into(),
+                        common_mistakes: vec!["Using the parent timestamp when editing a reply".into()],
+                        examples: vec![r#"{"channel":"C01234567","message_ts":"1234567890.222222","text":"Updated ETA: 5 pm."}"#.into()],
+                        related: vec![CapabilityId::from_static("slack.get_thread_replies"), CapabilityId::from_static("slack.post_message")],
+                    },
+                ),
+                op_info(
                     "slack.add_reaction",
                     "Add an emoji reaction to a message",
                     json!({
@@ -1818,6 +1848,7 @@ impl SlackConnector {
             }
             "slack.download_file" => self.invoke_download_file(input).await,
             "slack.add_reaction" => self.invoke_add_reaction(input).await,
+            "slack.edit_message" => self.invoke_edit_message(input).await,
             "slack.set_channel_topic" => self.invoke_set_channel_topic(input).await,
             _ => Err(FcpError::OperationNotGranted {
                 operation: operation.into(),
@@ -2487,6 +2518,20 @@ impl SlackConnector {
             "content_length": content.len(),
             "content_sha256": file_content_sha256(&content)
         }))
+    }
+
+    async fn invoke_edit_message(&self, input: Value) -> FcpResult<Value> {
+        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
+        let (channel, ts, text) = edit_parameters(&input)?;
+        let updated = client.edit_message(channel, ts, text).await
+            .map_err(|error| error.to_fcp_error())?;
+        let receipt = OperationReceipt {
+            operation: "slack.edit_message".into(),
+            effect: "message_edited".into(),
+            resource: format!("slack:message:{}:{}", updated.channel, updated.ts),
+            timestamp: updated.ts,
+        };
+        Ok(json!({"channel":updated.channel, "message":updated.message, "receipt":receipt}))
     }
 
     async fn invoke_add_reaction(&self, input: serde_json::Value) -> FcpResult<serde_json::Value> {
@@ -3880,6 +3925,7 @@ fn required_capability_for_operation(operation: &str) -> Option<&'static str> {
         | "slack.list_channels"
         | "slack.get_user_info" => Some("slack.read"),
         "slack.post_message"
+        | "slack.edit_message"
         | "slack.reply_thread"
         | "slack.update_progress_draft"
         | "slack.add_reaction"
@@ -3940,6 +3986,9 @@ fn validate_simulate_input(operation: &str, input: &serde_json::Value) -> FcpRes
         }
         "slack.get_thread_replies" => {
             thread_read_parameters(input)?;
+        }
+        "slack.edit_message" => {
+            edit_parameters(input)?;
         }
         "slack.set_channel_topic" => {
             require_str(input, "channel")?;
@@ -4036,6 +4085,11 @@ fn resource_uris_for_operation(
             let channel = require_str(input, "channel")?;
             push_unique(format!("slack:channel:{channel}"));
         }
+        "slack.edit_message" => {
+            let (channel, ts, _) = edit_parameters(input)?;
+            push_unique(format!("slack:channel:{channel}"));
+            push_unique(format!("slack:message:{channel}:{ts}"));
+        }
         "slack.get_user_info" => {
             let user = require_str(input, "user")?;
             push_unique(format!("slack:user:{user}"));
@@ -4090,14 +4144,39 @@ fn search_page_parameter(input: &Value, field: &str) -> FcpResult<Option<u8>> {
         .transpose()
 }
 
-fn thread_read_parameters(input: &Value) -> FcpResult<(&str, &str, Option<u32>, Option<&str>)> {
+fn require_conversation_id(input: &Value) -> FcpResult<&str> {
     let channel = require_str(input, "channel")?;
-    if !crate::message_receipt::is_conversation_id(channel) {
-        return Err(FcpError::InvalidRequest {
+    if crate::message_receipt::is_conversation_id(channel) {
+        Ok(channel)
+    } else {
+        Err(FcpError::InvalidRequest {
             code: 1003,
             message: "channel must be a Slack conversation ID".into(),
+        })
+    }
+}
+
+fn edit_parameters(input: &Value) -> FcpResult<(&str, &str, &str)> {
+    let channel = require_conversation_id(input)?;
+    let ts = require_slack_thread_ts(input, "message_ts")?;
+    let text = require_str(input, "text")?;
+    if input.as_object().is_some_and(|fields| fields.len() != 3) {
+        return Err(FcpError::InvalidRequest {
+            code: 1003,
+            message: "Edit accepts only channel, message_ts and text".into(),
         });
     }
+    if text.is_empty() || text.chars().count() > 40_000 {
+        return Err(FcpError::InvalidRequest {
+            code: 1003,
+            message: "text must contain between 1 and 40000 characters".into(),
+        });
+    }
+    Ok((channel, ts, text))
+}
+
+fn thread_read_parameters(input: &Value) -> FcpResult<(&str, &str, Option<u32>, Option<&str>)> {
+    let channel = require_conversation_id(input)?;
     let thread_ts = require_slack_thread_ts(input, "thread_ts")?;
     let (limit, cursor) = page_parameters(input)?;
     if limit.is_some_and(|limit| limit > 1000) {
@@ -6112,7 +6191,8 @@ mod tests {
         assert!(op_ids.contains(&"slack.add_reaction"));
         assert!(op_ids.contains(&"slack.set_channel_topic"));
         assert!(op_ids.contains(&"slack.get_thread_replies"));
-        assert_eq!(ops.len(), 13);
+        assert!(op_ids.contains(&"slack.edit_message"));
+        assert_eq!(ops.len(), 14);
     }
 
     // ── Doctor / Provisioning tests ──────────────────────────────
@@ -6704,6 +6784,7 @@ mod tests {
             ("slack.update_progress_draft", &["draft_id", "channel"]),
             ("slack.get_channel_history", &["channel"]),
             ("slack.get_thread_replies", &["channel", "thread_ts"]),
+            ("slack.edit_message", &["channel", "message_ts", "text"]),
             ("slack.search_messages", &["query"]),
             ("slack.get_user_info", &["user"]),
             (SLACK_EVENTS_API_OPERATION, &["payload", "signature_result"]),

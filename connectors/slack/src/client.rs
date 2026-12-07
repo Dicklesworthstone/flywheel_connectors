@@ -317,8 +317,8 @@ impl SlackClient {
 
         let resp: SlackApiResponse<Value> = self.post_json("chat.postMessage", &body)
             .await
-            .map_err(SlackError::after_message_post)?;
-        Self::check_response(&resp).map_err(SlackError::after_message_post)?;
+            .map_err(|e| e.after_message_write("chat.postMessage"))?;
+        Self::check_response(&resp).map_err(|e| e.after_message_write("chat.postMessage"))?;
         resp.data.as_ref()
             .and_then(|data| crate::message_receipt::message(data, channel, None, thread_ts))
             .ok_or(SlackError::MessageOutcomeUnknown { method: "chat.postMessage", status_code: None })
@@ -333,6 +333,32 @@ impl SlackClient {
         text: &str,
         blocks: Option<&[Value]>,
     ) -> SlackResult<Message> {
+        self.update_confirmed(channel, timestamp, text, blocks, true)
+            .await
+            .map(|receipt| receipt.message)
+    }
+
+    /// Edit an independently selected message. An ambiguous write must not be
+    /// replayed over another edit that may already have occurred.
+    pub(crate) async fn edit_message(
+        &self,
+        channel: &str,
+        timestamp: &str,
+        text: &str,
+    ) -> SlackResult<PostMessageData> {
+        self.update_confirmed(channel, timestamp, text, None, false)
+            .await
+            .map_err(|e| e.after_message_write("chat.update"))
+    }
+
+    async fn update_confirmed(
+        &self,
+        channel: &str,
+        timestamp: &str,
+        text: &str,
+        blocks: Option<&[Value]>,
+        replay_safe: bool,
+    ) -> SlackResult<PostMessageData> {
         let mut body = serde_json::json!({
             "channel": channel,
             "ts": timestamp,
@@ -342,11 +368,12 @@ impl SlackClient {
             body["blocks"] = serde_json::Value::Array(blocks.to_vec());
         }
 
-        let resp: SlackApiResponse<Value> = self.post_json("chat.update", &body).await?;
+        let resp: SlackApiResponse<Value> = self
+            .post_json_with_replay_policy("chat.update", &body, replay_safe)
+            .await?;
         Self::check_response(&resp)?;
         resp.data.as_ref()
             .and_then(|data| crate::message_receipt::message(data, channel, Some(timestamp), None))
-            .map(|receipt| receipt.message)
             .ok_or(SlackError::MessageOutcomeUnknown { method: "chat.update", status_code: None })
     }
 
@@ -852,13 +879,22 @@ impl SlackClient {
         method: &str,
         body: &serde_json::Value,
     ) -> SlackResult<T> {
+        self.post_json_with_replay_policy(method, body, post_replay_is_safe(method)).await
+    }
+
+    async fn post_json_with_replay_policy<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        body: &Value,
+        replay_safe: bool,
+    ) -> SlackResult<T> {
         let url = format!("{}/{method}", self.base_url);
         self.total_requests.fetch_add(1, Ordering::Relaxed);
         let ctx = self.runtime.request_context();
         let policy = self.retry_config.to_retry_policy();
-        let replay_safe = post_replay_is_safe(method);
-        let client = match method {
-            "files.getUploadURLExternal" | "files.completeUploadExternal" => &self.upload_client,
+        let client = match (method, replay_safe) {
+            ("files.getUploadURLExternal" | "files.completeUploadExternal", _)
+            | ("chat.update", false) => &self.upload_client,
             _ => &self.client,
         };
 
