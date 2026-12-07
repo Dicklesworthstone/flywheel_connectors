@@ -54,6 +54,10 @@ Important runtime truths the contract preserves:
 - Introspection derives all ten operation schemas and policy fields, including write approvals, from the validated embedded manifest. Approval admission remains a host responsibility.
 - Each configuration or handshake attempt invalidates prior session authority and rotates the actual instance identity. Failed attempts leave prior grants unusable. Shutdown clears configuration and authority, closes the client runtime, and terminates the native JSONL loop after its acknowledgment.
 
+## Paging through collections
+
+`linear.search_issues`, `linear.list_teams`, `linear.list_cycles` and `linear.list_projects` return one page per invocation. The named item array is accompanied by `has_more` and `next_cursor`. To continue, send the cursor unchanged as `start_cursor` with the same operation, search text or team ID. When `has_more` is false, `next_cursor` is null. The optional `page_size` accepts 1–250. Omitting it preserves Linear's default.
+
 ## Remaining Runtime Limits
 
 The implemented host contract preserves these limits:

@@ -347,7 +347,7 @@ fn native_binary_preserves_host_contract_and_denies_before_graphql_effects() {
     let server = LoopbackGraphqlServer::start(vec![
         HttpResponse::json(
             "200 OK",
-            r#"{"data":{"teams":{"nodes":[{"id":"team-eng","name":"Engineering","key":"ENG"}]}}}"#,
+            r#"{"data":{"teams":{"pageInfo": {"hasNextPage": false, "endCursor": null},"nodes":[{"id":"team-eng","name":"Engineering","key":"ENG"}]}}}"#,
         ),
         HttpResponse::json(
             "200 OK",
@@ -721,6 +721,7 @@ async fn local_non_mock_list_teams_posts_expected_graphql_and_maps_output() {
         r#"{
             "data": {
                 "teams": {
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
                     "nodes": [
                         {
                             "id": "team-eng",
@@ -832,6 +833,7 @@ async fn local_non_mock_search_issues_posts_query_variables_and_maps_output() {
         r##"{
             "data": {
                 "searchIssues": {
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
                     "nodes": [
                         {
                             "id": "issue-1",

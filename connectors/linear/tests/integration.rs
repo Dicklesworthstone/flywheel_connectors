@@ -348,10 +348,10 @@ async fn client_with_graphql_data(data: serde_json::Value) -> (MockServer, Linea
 #[fcp_async_core::runtime::test]
 async fn malformed_collections_never_return_partial_results() {
     let (_server, client) = client_with_graphql_data(json!({
-        "searchIssues": {"nodes": [issue_json("one", "ENG-1", "first"), null]},
-        "teams": {"nodes": [{"id":"one", "name":"Engineering", "key":"ENG"}, {}]},
-        "team": {"cycles": {"nodes": [{"id":"one", "number":1}, {"id":"two", "number":"bad"}]}},
-        "projects": {"nodes": [{"id":"one", "name":"first"}, {"id":"two"}]}
+        "searchIssues": {"pageInfo": {"hasNextPage": false, "endCursor": null},"nodes": [issue_json("one", "ENG-1", "first"), null]},
+        "teams": {"pageInfo": {"hasNextPage": false, "endCursor": null},"nodes": [{"id":"one", "name":"Engineering", "key":"ENG"}, {}]},
+        "team": {"cycles": {"pageInfo": {"hasNextPage": false, "endCursor": null},"nodes": [{"id":"one", "number":1}, {"id":"two", "number":"bad"}]}},
+        "projects": {"pageInfo": {"hasNextPage": false, "endCursor": null},"nodes": [{"id":"one", "name":"first"}, {"id":"two"}]}
     }))
     .await;
 
@@ -364,7 +364,7 @@ async fn malformed_collections_never_return_partial_results() {
 #[fcp_async_core::runtime::test]
 async fn missing_connection_fields_are_errors_and_null_team_is_not_found() {
     let (_server, client) = client_with_graphql_data(json!({
-        "searchIssues": null, "teams": {}, "projects": {"nodes": {}}
+        "searchIssues": null, "teams": {}, "projects": {"pageInfo": {"hasNextPage": false, "endCursor": null},"nodes": {}}
     }))
     .await;
     assert!(client.search_issues("query").await.is_err());
@@ -479,7 +479,7 @@ async fn api_key_sent_as_raw_authorization() {
         .and(path("/graphql"))
         .and(header("authorization", "test-api-key"))
         .respond_with(graphql_success(&json!({
-            "teams": { "nodes": [] }
+            "teams": { "pageInfo": {"hasNextPage": false, "endCursor": null}, "nodes": [] }
         })))
         .mount(&mock_server)
         .await;
@@ -583,6 +583,7 @@ async fn search_issues_success() {
         .and(path("/graphql"))
         .respond_with(graphql_success(&json!({
             "searchIssues": {
+                "pageInfo": {"hasNextPage": false, "endCursor": null},
                 "nodes": [
                     issue_json("i1", "LIN-1", "Login bug"),
                     issue_json("i2", "LIN-2", "Logout bug")
@@ -609,6 +610,7 @@ async fn list_teams_success() {
         .and(path("/graphql"))
         .respond_with(graphql_success(&json!({
             "teams": {
+                "pageInfo": {"hasNextPage": false, "endCursor": null},
                 "nodes": [
                     { "id": "t1", "name": "Engineering", "key": "ENG" },
                     { "id": "t2", "name": "Design", "key": "DES" }
@@ -637,6 +639,7 @@ async fn list_cycles_success() {
         .respond_with(graphql_success(&json!({
             "team": {
                 "cycles": {
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
                     "nodes": [
                         { "id": "c1", "number": 1, "name": "Sprint 1" }
                     ]
@@ -696,6 +699,7 @@ async fn list_projects_success() {
         .and(path("/graphql"))
         .respond_with(graphql_success(&json!({
             "projects": {
+                "pageInfo": {"hasNextPage": false, "endCursor": null},
                 "nodes": [
                     { "id": "p1", "name": "Q1 Goals" }
                 ]
@@ -726,6 +730,7 @@ async fn invoke_list_teams_through_connector() {
         .and(path("/graphql"))
         .respond_with(graphql_success(&json!({
             "teams": {
+                "pageInfo": {"hasNextPage": false, "endCursor": null},
                 "nodes": [
                     { "id": "t1", "name": "Engineering", "key": "ENG" }
                 ]
@@ -1247,7 +1252,7 @@ async fn list_teams_query_is_still_retried_after_a_5xx() {
     Mock::given(method("POST"))
         .and(path("/graphql"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "data": { "teams": { "nodes": [] } }
+            "data": { "teams": { "pageInfo": {"hasNextPage": false, "endCursor": null}, "nodes": [] } }
         })))
         .mount(&mock_server)
         .await;
@@ -1412,4 +1417,133 @@ async fn unbound_credential_client_never_contacts_provider() {
     assert!(client.list_teams().await.is_err());
     assert!(client.health_check().await.is_err());
     assert!(provider.received_requests().await.unwrap().is_empty());
+}
+
+#[fcp_async_core::runtime::test]
+async fn collection_invocations_page_with_original_scope_and_opaque_cursor() {
+    const CURSOR: &str = "page/+==? snow ☃";
+    for (operation, input, key, node, connection, required_vars) in [
+        (
+            "linear.search_issues",
+            json!({"query": "login"}),
+            "issues",
+            issue_json("one", "ENG-1", "test"),
+            "searchIssues",
+            json!({"query":"login"}),
+        ),
+        (
+            "linear.list_teams",
+            json!({}),
+            "teams",
+            json!({"id":"one","name":"Engineering","key":"ENG"}),
+            "teams",
+            json!({}),
+        ),
+        (
+            "linear.list_cycles",
+            json!({"team_id":"my-team"}),
+            "cycles",
+            json!({"id":"one","number":1}),
+            "cycles",
+            json!({"teamId":"my-team"}),
+        ),
+        (
+            "linear.list_projects",
+            json!({}),
+            "projects",
+            json!({"id":"one","name":"launch"}),
+            "projects",
+            json!({}),
+        ),
+    ] {
+        let provider = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(move |request: &wiremock::Request| {
+                let document: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let second = document["variables"]["after"] == CURSOR;
+                let page = json!({"nodes": [node], "pageInfo": {
+                    "hasNextPage": !second,
+                    "endCursor": if second { "final-page" } else { CURSOR },
+                }});
+                let data = if connection == "cycles" {
+                    json!({"team": {"cycles":page}})
+                } else {
+                    json!({(connection):page})
+                };
+                graphql_success(&data)
+            })
+            .expect(2)
+            .mount(&provider)
+            .await;
+        let mut connector = LinearConnector::new();
+        setup_configure(&mut connector, &format!("{}/graphql", provider.uri())).await;
+        let keypair = setup_handshake(&mut connector, &[operation]).await;
+        let token = generate_valid_token(&keypair, operation, connector.instance_id());
+        let mut request = json!({
+            "type":"invoke", "id":"first", "connector_id":"fcp.linear", "zone_id":"z:work",
+            "operation":operation, "input":input, "capability_token":token
+        });
+        request["input"]["page_size"] = json!(1);
+        for (key, bad) in [
+            ("page_size", json!(0)),
+            ("page_size", json!(251)),
+            ("start_cursor", json!("bad\ncursor")),
+            ("start_cursor", json!("é".repeat(2049))),
+        ] {
+            let mut invalid = request.clone();
+            invalid["input"][key] = bad;
+            assert!(
+                connector.handle_invoke(invalid).await.is_err(),
+                "{operation}"
+            );
+        }
+        let first = connector.handle_invoke(request.clone()).await.unwrap();
+        assert_eq!(first["has_more"], true);
+        assert_eq!(first["next_cursor"], CURSOR);
+        assert_eq!(first[key][0]["id"], "one");
+        request["id"] = json!("second");
+        request["input"]["start_cursor"] = first["next_cursor"].clone();
+        let last = connector.handle_invoke(request).await.unwrap();
+        assert_eq!(last["has_more"], false);
+        assert!(last["next_cursor"].is_null());
+        let http = provider.received_requests().await.unwrap();
+        for (index, request) in http.iter().enumerate() {
+            let actual: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let mut expected = required_vars.clone();
+            expected["first"] = json!(1);
+            if index == 1 {
+                expected["after"] = json!(CURSOR);
+            }
+            assert_eq!(actual["variables"], expected);
+            assert!(
+                actual["query"]
+                    .as_str()
+                    .unwrap()
+                    .contains("pageInfo { hasNextPage endCursor }")
+            );
+            if operation == "linear.search_issues" {
+                // Linear names the required GraphQL argument `term`; callers name it `query`.
+                assert!(actual["query"].as_str().unwrap().contains("searchIssues(term: $query,"));
+            }
+        }
+    }
+}
+
+#[fcp_async_core::runtime::test]
+async fn impossible_continuations_never_become_successful_final_pages() {
+    use fcp_linear::client::PageRequest;
+    for info in [
+        json!({}),
+        json!({"hasNextPage":true}),
+        json!({"hasNextPage":true, "endCursor":""}),
+        json!({"hasNextPage":true, "endCursor":"same"}),
+    ] {
+        let (_server, client) = client_with_graphql_data(json!({"teams": {
+            "nodes": [], "pageInfo": info
+        }}))
+        .await;
+        let page = PageRequest::new(Some(1), Some("same")).unwrap();
+        assert!(client.list_teams_page(page).await.is_err());
+    }
 }

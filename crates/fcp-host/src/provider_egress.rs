@@ -192,6 +192,11 @@ fn fields(input: &Value, keys: &[&str]) -> Value {
 
 fn linear(operation: &str, input: &Value, permit: &str) -> HostResult<Projection> {
     let id = |key| required(input, key);
+    let page_variables = |argument| {
+        gql::PageRequest::from_input(input)
+            .map(|page| page.variables(argument))
+            .map_err(|_| refused())
+    };
     let (query, variables, resource) = match operation {
         "linear.create_issue" => {
             let team = id("team_id")?;
@@ -230,16 +235,16 @@ fn linear(operation: &str, input: &Value, permit: &str) -> HostResult<Projection
         }
         "linear.search_issues" => (
             gql::SEARCH_ISSUES,
-            Some(json!({"query": id("query")?})),
+            page_variables(Some(("query", id("query")?)))?,
             None,
         ),
-        "linear.list_projects" => (gql::LIST_PROJECTS, None, None),
-        "linear.list_teams" => (gql::LIST_TEAMS, None, None),
+        "linear.list_projects" => (gql::LIST_PROJECTS, page_variables(None)?, None),
+        "linear.list_teams" => (gql::LIST_TEAMS, page_variables(None)?, None),
         "linear.list_cycles" => {
             let team = id("team_id")?;
             (
                 gql::LIST_CYCLES,
-                Some(json!({"teamId": team})),
+                page_variables(Some(("teamId", team)))?,
                 Some(format!("linear://team/{team}/cycles")),
             )
         }
@@ -479,6 +484,43 @@ mod tests {
             headers,
             credential_id: Some(CREDENTIAL.into()),
             body: body.map(|b| fcp_manifest::Base64Bytes::from_vec(serde_json::to_vec(b).unwrap())),
+        }
+    }
+
+    #[test]
+    fn linear_query_binds_page_size_and_cursor_to_the_admitted_request() {
+        let input = json!({"query":"foo", "page_size":2, "start_cursor":"opaque/+=="});
+        let binding = ProviderHttpBinding(Provider::Linear(input));
+        let config = json!({"credential_id": CREDENTIAL});
+        let body = json!({"query":gql::SEARCH_ISSUES, "variables":{
+            "query":"foo", "first":2, "after":"opaque/+=="
+        }});
+        let callback_for = |body: &Value| {
+            callback(
+                "linear",
+                "linear.search_issues",
+                "https://api.linear.app/graphql",
+                "POST",
+                Some(body),
+            )
+        };
+        assert!(
+            binding
+                .resource_uris(&callback_for(&body), Some(&config), None)
+                .is_ok()
+        );
+        for (key, value) in [
+            ("first", json!(3)),
+            ("after", json!("other")),
+            ("query", json!("other")),
+        ] {
+            let mut changed = body.clone();
+            changed["variables"][key] = value;
+            assert!(
+                binding
+                    .resource_uris(&callback_for(&changed), Some(&config), None)
+                    .is_err()
+            );
         }
     }
 

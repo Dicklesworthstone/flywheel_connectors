@@ -5,7 +5,7 @@ min_mesh_version = "2.0.0"
 min_protocol = "fcp2-sym/2.0"
 protocol_features = []
 max_datagram_bytes = 65000
-interface_hash = "blake3-256:fcp.interface.v2:9b9fb4db5a63d80d8b8d6a8c8506fb4939d4bfc60ca86235659c5144f2e514d6"
+interface_hash = "blake3-256:fcp.interface.v2:df5e4622078e000967e8d391817072a806ede088afe183c591371a0675c6af57"
 
 [connector]
 id = "fcp.linear"
@@ -184,11 +184,27 @@ type = "object"
 [provides.operations."linear.search_issues".input_schema.properties.query]
 type = "string"
 
+[provides.operations."linear.search_issues".input_schema.properties.page_size]
+type = "integer"
+minimum = 1
+maximum = 250
+description = "Maximum number of nodes requested from Linear in this page"
+[provides.operations."linear.search_issues".input_schema.properties.start_cursor]
+type = "string"
+minLength = 1
+maxLength = 4096
+description = "Opaque next_cursor from the previous page of this operation"
+
 [provides.operations."linear.search_issues".output_schema]
-required = ["issues"]
+required = ["issues", "has_more", "next_cursor"]
 type = "object"
 [provides.operations."linear.search_issues".output_schema.properties.issues]
 type = "array"
+
+[provides.operations."linear.search_issues".output_schema.properties.has_more]
+type = "boolean"
+[provides.operations."linear.search_issues".output_schema.properties.next_cursor]
+type = ["string", "null"]
 
 [provides.operations."linear.search_issues".network_constraints]
 host_allow = ["api.linear.app"]
@@ -225,11 +241,27 @@ idempotency = "strict"
 required = []
 type = "object"
 
+[provides.operations."linear.list_teams".input_schema.properties.page_size]
+type = "integer"
+minimum = 1
+maximum = 250
+description = "Maximum number of nodes requested from Linear in this page"
+[provides.operations."linear.list_teams".input_schema.properties.start_cursor]
+type = "string"
+minLength = 1
+maxLength = 4096
+description = "Opaque next_cursor from the previous page of this operation"
+
 [provides.operations."linear.list_teams".output_schema]
-required = ["teams"]
+required = ["teams", "has_more", "next_cursor"]
 type = "object"
 [provides.operations."linear.list_teams".output_schema.properties.teams]
 type = "array"
+
+[provides.operations."linear.list_teams".output_schema.properties.has_more]
+type = "boolean"
+[provides.operations."linear.list_teams".output_schema.properties.next_cursor]
+type = ["string", "null"]
 
 [provides.operations."linear.list_teams".network_constraints]
 host_allow = ["api.linear.app"]
@@ -268,11 +300,27 @@ type = "object"
 [provides.operations."linear.list_cycles".input_schema.properties.team_id]
 type = "string"
 
+[provides.operations."linear.list_cycles".input_schema.properties.page_size]
+type = "integer"
+minimum = 1
+maximum = 250
+description = "Maximum number of nodes requested from Linear in this page"
+[provides.operations."linear.list_cycles".input_schema.properties.start_cursor]
+type = "string"
+minLength = 1
+maxLength = 4096
+description = "Opaque next_cursor from the previous page of this operation"
+
 [provides.operations."linear.list_cycles".output_schema]
-required = ["cycles"]
+required = ["cycles", "has_more", "next_cursor"]
 type = "object"
 [provides.operations."linear.list_cycles".output_schema.properties.cycles]
 type = "array"
+
+[provides.operations."linear.list_cycles".output_schema.properties.has_more]
+type = "boolean"
+[provides.operations."linear.list_cycles".output_schema.properties.next_cursor]
+type = ["string", "null"]
 
 [provides.operations."linear.list_cycles".network_constraints]
 host_allow = ["api.linear.app"]
@@ -354,11 +402,27 @@ idempotency = "strict"
 required = []
 type = "object"
 
+[provides.operations."linear.list_projects".input_schema.properties.page_size]
+type = "integer"
+minimum = 1
+maximum = 250
+description = "Maximum number of nodes requested from Linear in this page"
+[provides.operations."linear.list_projects".input_schema.properties.start_cursor]
+type = "string"
+minLength = 1
+maxLength = 4096
+description = "Opaque next_cursor from the previous page of this operation"
+
 [provides.operations."linear.list_projects".output_schema]
-required = ["projects"]
+required = ["projects", "has_more", "next_cursor"]
 type = "object"
 [provides.operations."linear.list_projects".output_schema.properties.projects]
 type = "array"
+
+[provides.operations."linear.list_projects".output_schema.properties.has_more]
+type = "boolean"
+[provides.operations."linear.list_projects".output_schema.properties.next_cursor]
+type = ["string", "null"]
 
 [provides.operations."linear.list_projects".network_constraints]
 host_allow = ["api.linear.app"]

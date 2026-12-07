@@ -3,6 +3,8 @@
 use std::fmt;
 use std::time::Duration;
 
+pub use fcp_manifest::linear_graphql::PageRequest;
+
 use fcp_async_core::ExecutionContext;
 use fcp_core::{FcpError, FcpResult, InvokeRequest};
 use fcp_manifest::{
@@ -319,37 +321,67 @@ impl LinearClient {
 
     /// Search issues by text query.
     pub async fn search_issues(&self, query_text: &str) -> LinearResult<Vec<Issue>> {
-        let query = fcp_manifest::linear_graphql::SEARCH_ISSUES;
+        Ok(self
+            .search_issues_page(query_text, PageRequest::default())
+            .await?
+            .nodes)
+    }
 
-        let variables = serde_json::json!({ "query": query_text });
-        let data = self.execute_graphql(query, Some(variables), true).await?;
-
-        connection_nodes(&data["searchIssues"])
+    /// Fetch one page and return the cursor for the next invocation.
+    pub async fn search_issues_page(
+        &self,
+        query_text: &str,
+        page: PageRequest<'_>,
+    ) -> LinearResult<CollectionPage<Issue>> {
+        let variables = page.variables(Some(("query", query_text)));
+        let data = self
+            .execute_graphql(linear_graphql::SEARCH_ISSUES, variables, true)
+            .await?;
+        connection_page(&data["searchIssues"], page)
     }
 
     /// List all teams.
     pub async fn list_teams(&self) -> LinearResult<Vec<Team>> {
-        let query = fcp_manifest::linear_graphql::LIST_TEAMS;
+        Ok(self.list_teams_page(PageRequest::default()).await?.nodes)
+    }
 
-        let data = self.execute_graphql(query, None, true).await?;
-
-        connection_nodes(&data["teams"])
+    /// Fetch one page and return the cursor for the next invocation.
+    pub async fn list_teams_page(
+        &self,
+        page: PageRequest<'_>,
+    ) -> LinearResult<CollectionPage<Team>> {
+        let variables = page.variables(None);
+        let data = self
+            .execute_graphql(linear_graphql::LIST_TEAMS, variables, true)
+            .await?;
+        connection_page(&data["teams"], page)
     }
 
     /// List cycles for a team.
     pub async fn list_cycles(&self, team_id: &str) -> LinearResult<Vec<Cycle>> {
-        let query = fcp_manifest::linear_graphql::LIST_CYCLES;
+        Ok(self
+            .list_cycles_page(team_id, PageRequest::default())
+            .await?
+            .nodes)
+    }
 
-        let variables = serde_json::json!({ "teamId": team_id });
-        let data = self.execute_graphql(query, Some(variables), true).await?;
-
+    /// Fetch one page and return the cursor for the next invocation.
+    pub async fn list_cycles_page(
+        &self,
+        team_id: &str,
+        page: PageRequest<'_>,
+    ) -> LinearResult<CollectionPage<Cycle>> {
+        let variables = page.variables(Some(("teamId", team_id)));
+        let data = self
+            .execute_graphql(linear_graphql::LIST_CYCLES, variables, true)
+            .await?;
         if data.get("team").is_some_and(serde_json::Value::is_null) {
             return Err(LinearError::NotFound {
                 resource: format!("team:{team_id}"),
             });
         }
 
-        connection_nodes(&data["team"]["cycles"])
+        connection_page(&data["team"]["cycles"], page)
     }
 
     /// Add a comment to an issue.
@@ -379,11 +411,19 @@ impl LinearClient {
 
     /// List projects.
     pub async fn list_projects(&self) -> LinearResult<Vec<Project>> {
-        let query = fcp_manifest::linear_graphql::LIST_PROJECTS;
+        Ok(self.list_projects_page(PageRequest::default()).await?.nodes)
+    }
 
-        let data = self.execute_graphql(query, None, true).await?;
-
-        connection_nodes(&data["projects"])
+    /// Fetch one page and return the cursor for the next invocation.
+    pub async fn list_projects_page(
+        &self,
+        page: PageRequest<'_>,
+    ) -> LinearResult<CollectionPage<Project>> {
+        let variables = page.variables(None);
+        let data = self
+            .execute_graphql(linear_graphql::LIST_PROJECTS, variables, true)
+            .await?;
+        connection_page(&data["projects"], page)
     }
 
     // ── Internal GraphQL helpers ─────────────────────────────────
@@ -587,14 +627,52 @@ impl LinearClient {
     }
 }
 
-// A malformed connection must not become a successful empty or partial result.
-fn connection_nodes<T: serde::de::DeserializeOwned>(
+/// One Linear connection page. A continuation is present only when Linear has
+/// more results and returned a usable cursor for them.
+#[derive(Debug)]
+pub struct CollectionPage<T> {
+    pub nodes: Vec<T>,
+    pub next_cursor: Option<String>,
+}
+
+fn connection_page<T: serde::de::DeserializeOwned>(
     connection: &serde_json::Value,
-) -> LinearResult<Vec<T>> {
-    serde::Deserialize::deserialize(&connection["nodes"]).map_err(|_| LinearError::Api {
-        message: "Invalid Linear connection nodes".into(),
+    request: PageRequest<'_>,
+) -> LinearResult<CollectionPage<T>> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Connection<T> {
+        nodes: Vec<T>,
+        page_info: PageInfo,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PageInfo {
+        has_next_page: bool,
+        end_cursor: Option<String>,
+    }
+    let invalid = || LinearError::Api {
+        message: "Linear returned an invalid connection page".into(),
         status_code: None,
-    })
+    };
+    let Connection { nodes, page_info }: Connection<T> =
+        serde::Deserialize::deserialize(connection).map_err(|_| invalid())?;
+    if request
+        .page_size()
+        .is_some_and(|max| nodes.len() as u64 > max)
+    {
+        return Err(invalid());
+    }
+    let next_cursor = if page_info.has_next_page {
+        let cursor = page_info.end_cursor.ok_or_else(invalid)?;
+        if !PageRequest::valid_cursor(&cursor) || Some(cursor.as_str()) == request.start_cursor() {
+            return Err(invalid());
+        }
+        Some(cursor)
+    } else {
+        None
+    };
+    Ok(CollectionPage { nodes, next_cursor })
 }
 
 fn mutation_result<T>(success: bool, entity: Option<T>, operation: &str) -> LinearResult<T> {

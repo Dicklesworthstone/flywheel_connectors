@@ -21,7 +21,7 @@ use tracing::{info, instrument};
 use uuid::Uuid;
 
 use crate::{
-    client::{DEFAULT_API_URL, LinearAuth, LinearClient},
+    client::{DEFAULT_API_URL, LinearAuth, LinearClient, PageRequest},
     error::LinearError,
     types::{BeadSyncSnapshot, LinearSyncSnapshot, SyncConflictPolicy, SyncOperationIntent},
 };
@@ -988,7 +988,17 @@ impl LinearConnector {
             .as_ref()
             .ok_or(FcpError::NotHandshaken)?
             .verify_bound(token, &metadata.capability, operation, &resources)?;
-        fcp_sdk::validate_input(&metadata.input_schema, input)
+        fcp_sdk::validate_input(&metadata.input_schema, input)?;
+        if matches!(
+            operation.as_str(),
+            "linear.search_issues"
+                | "linear.list_teams"
+                | "linear.list_cycles"
+                | "linear.list_projects"
+        ) {
+            page_request(input)?;
+        }
+        Ok(())
     }
 
     /// Handle invoke method.
@@ -1089,10 +1099,10 @@ impl LinearConnector {
             "linear.get_issue" => Self::invoke_get_issue(client, input).await,
             "linear.update_issue" => Self::invoke_update_issue(client, input).await,
             "linear.search_issues" => Self::invoke_search_issues(client, input).await,
-            "linear.list_teams" => Self::invoke_list_teams(client).await,
+            "linear.list_teams" => Self::invoke_list_teams(client, input).await,
             "linear.list_cycles" => Self::invoke_list_cycles(client, input).await,
             "linear.add_comment" => Self::invoke_add_comment(client, input).await,
-            "linear.list_projects" => Self::invoke_list_projects(client).await,
+            "linear.list_projects" => Self::invoke_list_projects(client, input).await,
             _ => Err(FcpError::OperationNotGranted {
                 operation: operation.into(),
             }),
@@ -1154,21 +1164,32 @@ impl LinearConnector {
     ) -> FcpResult<serde_json::Value> {
         let query = require_str(&input, "query")?;
 
-        let issues = client
-            .search_issues(query)
+        let page = client
+            .search_issues_page(query, page_request(&input)?)
             .await
             .map_err(|e: LinearError| e.to_fcp_error())?;
 
-        Ok(json!({ "issues": issues }))
+        Ok(json!({
+            "issues": page.nodes,
+            "has_more": page.next_cursor.is_some(),
+            "next_cursor": page.next_cursor,
+        }))
     }
 
-    async fn invoke_list_teams(client: &LinearClient) -> FcpResult<serde_json::Value> {
-        let teams = client
-            .list_teams()
+    async fn invoke_list_teams(
+        client: &LinearClient,
+        input: serde_json::Value,
+    ) -> FcpResult<serde_json::Value> {
+        let page = client
+            .list_teams_page(page_request(&input)?)
             .await
             .map_err(|e: LinearError| e.to_fcp_error())?;
 
-        Ok(json!({ "teams": teams }))
+        Ok(json!({
+            "teams": page.nodes,
+            "has_more": page.next_cursor.is_some(),
+            "next_cursor": page.next_cursor,
+        }))
     }
 
     async fn invoke_list_cycles(
@@ -1177,12 +1198,16 @@ impl LinearConnector {
     ) -> FcpResult<serde_json::Value> {
         let team_id = require_str(&input, "team_id")?;
 
-        let cycles = client
-            .list_cycles(team_id)
+        let page = client
+            .list_cycles_page(team_id, page_request(&input)?)
             .await
             .map_err(|e: LinearError| e.to_fcp_error())?;
 
-        Ok(json!({ "cycles": cycles }))
+        Ok(json!({
+            "cycles": page.nodes,
+            "has_more": page.next_cursor.is_some(),
+            "next_cursor": page.next_cursor,
+        }))
     }
 
     async fn invoke_add_comment(
@@ -1200,13 +1225,20 @@ impl LinearConnector {
         Ok(json!({ "comment": comment }))
     }
 
-    async fn invoke_list_projects(client: &LinearClient) -> FcpResult<serde_json::Value> {
-        let projects = client
-            .list_projects()
+    async fn invoke_list_projects(
+        client: &LinearClient,
+        input: serde_json::Value,
+    ) -> FcpResult<serde_json::Value> {
+        let page = client
+            .list_projects_page(page_request(&input)?)
             .await
             .map_err(|e: LinearError| e.to_fcp_error())?;
 
-        Ok(json!({ "projects": projects }))
+        Ok(json!({
+            "projects": page.nodes,
+            "has_more": page.next_cursor.is_some(),
+            "next_cursor": page.next_cursor,
+        }))
     }
 
     async fn invoke_plan_sync(&self, input: serde_json::Value) -> FcpResult<serde_json::Value> {
@@ -1367,6 +1399,13 @@ impl Default for LinearConnector {
 }
 
 // ── Helper functions ──────────────────────────────────────────────
+
+fn page_request(input: &serde_json::Value) -> FcpResult<PageRequest<'_>> {
+    PageRequest::from_input(input).map_err(|message| FcpError::InvalidRequest {
+        code: 1003,
+        message: message.into(),
+    })
+}
 
 fn require_str<'a>(input: &'a serde_json::Value, field: &str) -> FcpResult<&'a str> {
     input
