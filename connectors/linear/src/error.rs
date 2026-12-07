@@ -14,6 +14,10 @@ pub enum LinearError {
     #[error("HTTP error: {0}")]
     Http(#[from] reqwest::Error),
 
+    /// Terminal host callback or authority failure.
+    #[error("{0}")]
+    HostEgress(&'static str),
+
     /// JSON serialization/deserialization failed
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
@@ -63,6 +67,13 @@ impl LinearError {
     #[must_use]
     pub fn to_fcp_error(&self) -> FcpError {
         match self {
+            Self::HostEgress(message) => FcpError::External {
+                service: "linear".into(),
+                message: (*message).into(),
+                status_code: None,
+                retryable: false,
+                retry_after: None,
+            },
             Self::Http(e) => FcpError::External {
                 service: "linear".into(),
                 message: e.to_string(),

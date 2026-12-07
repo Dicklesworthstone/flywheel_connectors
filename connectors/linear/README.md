@@ -39,15 +39,13 @@ Important runtime truths the contract preserves:
   - `credential_id`
 - `credential_id` must be a valid UUID.
 - Direct `api_key` mode sends `Authorization: <API_KEY>`, following Linear's personal API-key contract.
-- `credential_id` mode sends no auth header; it assumes host or egress-proxy credential injection.
+- With `credential_id`, the connector sends each provider operation to the host callback at `host_egress_proxy_url` or `FCP_HOST_EGRESS_PROXY_URL`. The host checks the signed operation, dispatch permit, GraphQL document and credential before injection. The connector requires an attributed response confirming injection.
 - Default GraphQL URL is `https://api.linear.app/graphql`.
 - Direct `api_key` mode accepts only `https://api.linear.app` or local loopback test URLs.
 - `credential_id` mode accepts any parseable absolute URL after rejecting userinfo, query strings, fragments, and missing hosts.
-- Runtime reqwest timeout is `30 seconds`.
-- Runtime request-context timeout is `30 seconds`.
-- Runtime retry config sets `max_retries = 2` and routes GraphQL execution through the shared retry loop.
+- Direct API-key requests use a 30-second request budget and up to two retries. Credential-backed requests issue one callback under the shorter of the invoke deadline and manifest network timeout. An uncertain write is terminal.
 - `health_check` performs `query { viewer { id } }`.
-- `self_check` performs the live viewer query only for direct-auth mode; credential-id mode reports `credential_injection_required`.
+- `self_check` runs the viewer query with a direct API key. With a credential reference it reports `invocation_authority_required` when the callback is configured and `credential_injection_required` when it is missing.
 - `health` returns a canonical `HealthSnapshot` with configuration, handshake, actual instance identity, and request metrics. It becomes ready only after configuration and handshake; live provider reachability is checked separately by `self_check`.
 - `doctor` checks configuration, client initialization, API URL, auth mode, a string-based host policy, and credential-injection status.
 - `handshake` requires configuration and FCP protocol `2.0` or `2.0.0`, constructs a `CapabilityVerifier`, records a new session, grants only supported requested operation capabilities, and returns a SHA-256 hash of the bundled `manifest.toml`.
@@ -59,6 +57,8 @@ Important runtime truths the contract preserves:
 ## Remaining Runtime Limits
 
 The implemented host contract preserves these limits:
+
+- Strict native host-proxy deployment requires sandboxed callback socket handoff. The stock host currently refuses this launch mode because its platform support probe cannot establish that isolation. The connector supports credential-backed calls from runtimes that supply an admitted callback.
 
 - Direct `api_key` configuration is for personal API keys. OAuth bearer-token issuance, refresh, revocation, PKCE, and actor authorization are not implemented.
 - Simulation validates local authorization and schema prerequisites; it does not promise provider availability or reserve a webhook delivery receipt.
@@ -123,9 +123,8 @@ restarts.
 - Runtime direct API-key mode allows `https://api.linear.app` plus local loopback test hosts.
 - Runtime credential-id mode currently accepts arbitrary parsed absolute URLs after URL component checks.
 - Runtime rejects configured URLs with userinfo, query strings, fragments, or no host.
-- Runtime reqwest timeout: `30 seconds`.
-- Runtime request-context timeout: `30 seconds`.
-- Runtime retry loop retries transport timeouts/connect errors, 429 responses within retry budget, and 5xx GraphQL HTTP responses.
+- Direct API-key requests have a 30-second transport and execution budget.
+- Direct API-key requests use the shared retry loop for eligible transport errors, 429 responses and 5xx responses. Host callbacks make one attempt. Host-mediated issue and comment creation use a provider UUID derived from the dispatch permit.
 - Manifest live-operation network policy requires TLS/SNI, denies localhost, private ranges, tailnet ranges, and IP literals, and allows only `api.linear.app` on port 443.
 - Sandbox profile is `strict`, with `256 MB` memory, `50%` CPU, `120000 ms` wall-clock timeout, no exec, no ptrace, read-only `/usr` and `/lib`, and writable `$CONNECTOR_STATE`.
 - The connector does not open inbound sockets.

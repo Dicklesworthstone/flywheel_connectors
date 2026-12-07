@@ -3,10 +3,17 @@
 use std::fmt;
 use std::time::Duration;
 
+use fcp_async_core::ExecutionContext;
+use fcp_core::{FcpError, FcpResult, InvokeRequest};
+use fcp_manifest::{
+    Base64Bytes, HostEgressContext, HostEgressHttpHeader, HostEgressHttpRequest,
+    NetworkConstraints, linear_graphql,
+};
 use fcp_prelude::CredentialId;
 use fcp_prelude::log_redaction::redact_url;
 use fcp_sdk::migration::{
-    AttemptOutcome, HttpRetryConfig, RetryLoop, transport_error_reached_service,
+    AttemptOutcome, HostEgressProxyClient, HttpRetryConfig, RetryLoop, host_egress_context,
+    transport_error_reached_service,
 };
 use fcp_sdk::{ConnectorRuntime, ConnectorRuntimeConfig};
 use reqwest::{Client, StatusCode, header};
@@ -59,12 +66,22 @@ impl fmt::Debug for LinearAuth {
 }
 
 /// Linear GraphQL API client.
+#[derive(Clone)]
 pub struct LinearClient {
     http: Client,
     auth: LinearAuth,
     api_url: String,
     runtime: ConnectorRuntime,
     retry_config: HttpRetryConfig,
+    proxy: Option<HostEgressProxyClient>,
+    invocation: Option<HostInvocation>,
+}
+
+#[derive(Clone)]
+struct HostInvocation {
+    authority: HostEgressContext,
+    deadline: ExecutionContext,
+    response_limit: usize,
 }
 
 impl LinearClient {
@@ -88,11 +105,74 @@ impl LinearClient {
             runtime: ConnectorRuntime::new(
                 ConnectorRuntimeConfig::default().with_request_timeout(Duration::from_secs(30)),
             ),
+            proxy: None,
+            invocation: None,
             retry_config: HttpRetryConfig {
                 max_retries: 2,
                 ..HttpRetryConfig::default()
             },
         })
+    }
+
+    pub(crate) fn with_host_proxy(mut self, proxy: HostEgressProxyClient) -> Self {
+        self.proxy = Some(proxy);
+        self
+    }
+
+    pub(crate) fn has_host_proxy(&self) -> bool {
+        self.proxy.is_some()
+    }
+
+    /// Only this private clone carries the admitted request's authority.
+    pub(crate) fn for_host_invocation(
+        &self,
+        request: &InvokeRequest,
+        constraints: &NetworkConstraints,
+    ) -> FcpResult<Self> {
+        let authority = host_egress_context(request)?;
+        let proxy = self
+            .proxy
+            .as_ref()
+            .ok_or_else(|| FcpError::InvalidRequest {
+                code: 1003,
+                message: "Linear credential_id requires a configured host egress callback".into(),
+            })?;
+        let timeout_ms = u64::from(constraints.total_timeout_ms);
+        let timeout =
+            Duration::from_millis(request.deadline_ms.unwrap_or(timeout_ms).min(timeout_ms));
+        let response_limit =
+            usize::try_from(constraints.max_response_bytes).map_err(|_| FcpError::Internal {
+                message: "Linear manifest response limit cannot be represented".into(),
+            })?;
+        let mut client = self.clone();
+        client.proxy = Some(
+            proxy
+                .clone()
+                .with_timeout(timeout)
+                .and_then(|proxy| {
+                    proxy.with_max_response_bytes(response_limit.div_ceil(3) * 4 + 64 * 1024)
+                })
+                .map_err(|_| FcpError::InvalidRequest {
+                    code: 1003,
+                    message: "Invalid Linear host egress bounds".into(),
+                })?,
+        );
+        client.invocation = Some(HostInvocation {
+            authority,
+            deadline: self.runtime.request_context_with_timeout(timeout),
+            response_limit,
+        });
+        Ok(client)
+    }
+
+    fn new_entity_id(&self) -> String {
+        self.invocation
+            .as_ref()
+            .and_then(|invoke| invoke.authority.invocation_permit.as_deref())
+            .map_or_else(
+                || uuid::Uuid::new_v4().to_string(),
+                linear_graphql::mutation_id,
+            )
     }
 
     /// Set a custom API URL (for testing).
@@ -136,19 +216,6 @@ impl LinearClient {
         Ok(())
     }
 
-    /// Apply authentication headers to a request builder.
-    fn apply_auth(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        match &self.auth {
-            // Personal API keys use a raw Authorization value. Bearer is
-            // reserved for OAuth access tokens by the Linear GraphQL API.
-            LinearAuth::ApiKey(key) => builder.header(header::AUTHORIZATION, key),
-            LinearAuth::CredentialId(_) => {
-                // Secretless: egress proxy injects credentials. Send without auth header.
-                builder
-            }
-        }
-    }
-
     fn parse_retry_after(headers: &header::HeaderMap) -> Option<Duration> {
         headers
             .get(header::RETRY_AFTER)
@@ -172,7 +239,7 @@ impl LinearClient {
         team_id: &str,
         description: Option<&str>,
     ) -> LinearResult<Issue> {
-        let issue_id = uuid::Uuid::new_v4().to_string();
+        let issue_id = self.new_entity_id();
         let mut variables = serde_json::json!({
             "id": issue_id,
             "title": title,
@@ -185,21 +252,7 @@ impl LinearClient {
             );
         }
 
-        let query = r"
-            mutation IssueCreate($id: String, $title: String!, $teamId: String!, $description: String) {
-                issueCreate(input: { id: $id, title: $title, teamId: $teamId, description: $description }) {
-                    success
-                    issue {
-                        id identifier title description priority priorityLabel
-                        state { id name color type }
-                        assignee { id name displayName email }
-                        team { id name key }
-                        labels { nodes { id name color } }
-                        createdAt updatedAt url
-                    }
-                }
-            }
-        ";
+        let query = fcp_manifest::linear_graphql::CREATE_ISSUE;
 
         match self.execute_graphql(query, Some(variables), true).await {
             Ok(data) => {
@@ -210,25 +263,16 @@ impl LinearClient {
                     status_code: None,
                 })
             }
-            Err(err) if is_duplicate_entity_conflict(&err) => self.get_issue(&issue_id).await,
+            Err(err) if !self.auth.is_secretless() && is_duplicate_entity_conflict(&err) => {
+                self.get_issue(&issue_id).await
+            }
             Err(err) => Err(err),
         }
     }
 
     /// Get an issue by ID.
     pub async fn get_issue(&self, issue_id: &str) -> LinearResult<Issue> {
-        let query = r"
-            query GetIssue($id: String!) {
-                issue(id: $id) {
-                    id identifier title description priority priorityLabel
-                    state { id name color type }
-                    assignee { id name displayName email }
-                    team { id name key }
-                    labels { nodes { id name color } }
-                    createdAt updatedAt url
-                }
-            }
-        ";
+        let query = fcp_manifest::linear_graphql::GET_ISSUE;
 
         let variables = serde_json::json!({ "id": issue_id });
         let data = self.execute_graphql(query, Some(variables), true).await?;
@@ -261,21 +305,7 @@ impl LinearClient {
             input.insert("description".into(), serde_json::Value::String(d.into()));
         }
 
-        let query = r"
-            mutation IssueUpdate($id: String!, $input: IssueUpdateInput!) {
-                issueUpdate(id: $id, input: $input) {
-                    success
-                    issue {
-                        id identifier title description priority priorityLabel
-                        state { id name color type }
-                        assignee { id name displayName email }
-                        team { id name key }
-                        labels { nodes { id name color } }
-                        createdAt updatedAt url
-                    }
-                }
-            }
-        ";
+        let query = fcp_manifest::linear_graphql::UPDATE_ISSUE;
 
         let variables = serde_json::json!({
             "id": issue_id,
@@ -295,20 +325,7 @@ impl LinearClient {
 
     /// Search issues by text query.
     pub async fn search_issues(&self, query_text: &str) -> LinearResult<Vec<Issue>> {
-        let query = r"
-            query SearchIssues($query: String!) {
-                searchIssues(query: $query) {
-                    nodes {
-                        id identifier title description priority priorityLabel
-                        state { id name color type }
-                        assignee { id name displayName email }
-                        team { id name key }
-                        labels { nodes { id name color } }
-                        createdAt updatedAt url
-                    }
-                }
-            }
-        ";
+        let query = fcp_manifest::linear_graphql::SEARCH_ISSUES;
 
         let variables = serde_json::json!({ "query": query_text });
         let data = self.execute_graphql(query, Some(variables), true).await?;
@@ -328,15 +345,7 @@ impl LinearClient {
 
     /// List all teams.
     pub async fn list_teams(&self) -> LinearResult<Vec<Team>> {
-        let query = r"
-            query ListTeams {
-                teams {
-                    nodes {
-                        id name key description
-                    }
-                }
-            }
-        ";
+        let query = fcp_manifest::linear_graphql::LIST_TEAMS;
 
         let data = self.execute_graphql(query, None, true).await?;
 
@@ -355,17 +364,7 @@ impl LinearClient {
 
     /// List cycles for a team.
     pub async fn list_cycles(&self, team_id: &str) -> LinearResult<Vec<Cycle>> {
-        let query = r"
-            query ListCycles($teamId: String!) {
-                team(id: $teamId) {
-                    cycles {
-                        nodes {
-                            id number name startsAt endsAt completedAt
-                        }
-                    }
-                }
-            }
-        ";
+        let query = fcp_manifest::linear_graphql::LIST_CYCLES;
 
         let variables = serde_json::json!({ "teamId": team_id });
         let data = self.execute_graphql(query, Some(variables), true).await?;
@@ -399,19 +398,8 @@ impl LinearClient {
         issue_id: &str,
         body: &str,
     ) -> LinearResult<crate::types::IssueComment> {
-        let comment_id = uuid::Uuid::new_v4().to_string();
-        let query = r"
-            mutation CommentCreate($id: String, $issueId: String!, $body: String!) {
-                commentCreate(input: { id: $id, issueId: $issueId, body: $body }) {
-                    success
-                    comment {
-                        id body
-                        user { id name displayName email }
-                        createdAt updatedAt
-                    }
-                }
-            }
-        ";
+        let comment_id = self.new_entity_id();
+        let query = fcp_manifest::linear_graphql::ADD_COMMENT;
 
         let variables = serde_json::json!({
             "id": comment_id,
@@ -430,15 +418,7 @@ impl LinearClient {
 
     /// List projects.
     pub async fn list_projects(&self) -> LinearResult<Vec<Project>> {
-        let query = r"
-            query ListProjects {
-                projects {
-                    nodes {
-                        id name description state progress createdAt updatedAt url
-                    }
-                }
-            }
-        ";
+        let query = fcp_manifest::linear_graphql::LIST_PROJECTS;
 
         let data = self.execute_graphql(query, None, true).await?;
 
@@ -474,6 +454,9 @@ impl LinearClient {
             query: query.to_string(),
             variables,
         };
+        let LinearAuth::ApiKey(api_key) = &self.auth else {
+            return self.host_graphql(&request).await;
+        };
         let ctx = self.runtime.request_context();
         let retry_ctx = ctx.clone();
         let policy = self.retry_config.to_retry_policy();
@@ -487,8 +470,8 @@ impl LinearClient {
                 let builder = self
                     .http
                     .post(&self.api_url)
-                    .header(header::CONTENT_TYPE, "application/json");
-                let builder = self.apply_auth(builder);
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, api_key);
 
                 match builder.json(request).send().await {
                     Ok(response) => {
@@ -547,28 +530,9 @@ impl LinearClient {
                                     status_code: Some(status.as_u16()),
                                 })
                             }
-                            Ok(body) => match serde_json::from_str::<GraphQLResponse>(&body) {
-                                Ok(gql_response) => {
-                                    if let Some(errors) = gql_response.errors {
-                                        if !errors.is_empty() {
-                                            let messages: Vec<&str> =
-                                                errors.iter().map(|e| e.message.as_str()).collect();
-                                            return AttemptOutcome::Terminal(LinearError::Api {
-                                                message: messages.join("; "),
-                                                status_code: None,
-                                            });
-                                        }
-                                    }
-
-                                    match gql_response.data {
-                                        Some(data) => AttemptOutcome::Success(data),
-                                        None => AttemptOutcome::Terminal(LinearError::Api {
-                                            message: "Empty response data".into(),
-                                            status_code: None,
-                                        }),
-                                    }
-                                }
-                                Err(error) => AttemptOutcome::Terminal(LinearError::Json(error)),
+                            Ok(body) => match graphql_data(body.as_bytes()) {
+                                Ok(data) => AttemptOutcome::Success(data),
+                                Err(error) => AttemptOutcome::Terminal(error),
                             },
                             // A body-read failure happens AFTER the request was
                             // fully sent, so it can never be proof of
@@ -596,6 +560,98 @@ impl LinearClient {
         })
         .await
     }
+
+    async fn host_graphql(&self, document: &GraphQLRequest) -> LinearResult<serde_json::Value> {
+        let (Some(proxy), Some(invocation), LinearAuth::CredentialId(id)) =
+            (&self.proxy, &self.invocation, &self.auth)
+        else {
+            return Err(LinearError::HostEgress(
+                "Linear requires an admitted host egress invocation",
+            ));
+        };
+        let mutation = matches!(
+            invocation.authority.operation_id.as_str(),
+            "linear.create_issue" | "linear.update_issue" | "linear.add_comment"
+        );
+        let uncertain = || {
+            if mutation {
+                LinearError::HostEgress("Linear mutation outcome is unknown")
+            } else {
+                LinearError::HostEgress("Linear host egress response could not be verified")
+            }
+        };
+        let request = HostEgressHttpRequest {
+            context: invocation.authority.clone(),
+            method: "POST".into(),
+            url: self.api_url.clone(),
+            headers: vec![HostEgressHttpHeader {
+                name: "content-type".into(),
+                value: "application/json".into(),
+            }],
+            body: Some(Base64Bytes::from_vec(serde_json::to_vec(document)?)),
+            credential_id: Some(id.to_string()),
+        };
+        // A failed callback can conceal a completed mutation. Send exactly
+        // once, discard untrusted host error text, and never fall back to HTTP.
+        let response = invocation
+            .deadline
+            .run(proxy.http(&request))
+            .await
+            .map_err(|_| uncertain())?
+            .map_err(|_| uncertain())?;
+        let body = response.body.as_bytes();
+        if body.len() > invocation.response_limit {
+            return Err(uncertain());
+        }
+        match response.status {
+            200..=299 => {
+                graphql_data(body).map_err(|error| if mutation { uncertain() } else { error })
+            }
+            401 | 403 => Err(LinearError::Unauthorized),
+            429 if !mutation => {
+                let mut retry_after_ms = None;
+                for header in &response.headers {
+                    if header.name.eq_ignore_ascii_case("retry-after") {
+                        let delay = header
+                            .value
+                            .trim()
+                            .parse::<u64>()
+                            .map_err(|_| {
+                                LinearError::HostEgress("Unusable Linear Retry-After header")
+                            })?
+                            .saturating_mul(1000);
+                        retry_after_ms = Some(delay.max(retry_after_ms.unwrap_or(0)));
+                    }
+                }
+                Err(LinearError::RateLimited {
+                    retry_after_ms: retry_after_ms.unwrap_or(60_000),
+                })
+            }
+            _ if mutation => Err(uncertain()),
+            status => Err(LinearError::Api {
+                message: format!("Linear returned HTTP {status}"),
+                status_code: Some(status),
+            }),
+        }
+    }
+}
+
+fn graphql_data(body: &[u8]) -> LinearResult<serde_json::Value> {
+    let response: GraphQLResponse = serde_json::from_slice(body)?;
+    if let Some(errors) = response.errors.filter(|errors| !errors.is_empty()) {
+        return Err(LinearError::Api {
+            message: errors
+                .iter()
+                .map(|error| error.message.as_str())
+                .collect::<Vec<_>>()
+                .join("; "),
+            status_code: None,
+        });
+    }
+    response.data.ok_or_else(|| LinearError::Api {
+        message: "Empty response data".into(),
+        status_code: None,
+    })
 }
 
 fn is_duplicate_entity_conflict(err: &LinearError) -> bool {

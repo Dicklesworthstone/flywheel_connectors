@@ -5,6 +5,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration as StdDuration, Instant};
 
 use chrono::Utc;
+use fcp_core::InvokeRequest;
 use fcp_manifest::ConnectorManifest;
 use fcp_prelude::{
     ApprovalMode, BaseConnector, CapabilityGrant, CapabilityToken, CapabilityVerifier, ConnectorId,
@@ -12,6 +13,7 @@ use fcp_prelude::{
     HealthSnapshot, InstanceId, Introspection, OperationId, OperationInfo, SelfCheckReport,
     SessionId, SimulateRequest, SimulateResponse, ZoneId,
 };
+use fcp_sdk::{ConnectorRuntime, ConnectorRuntimeConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -420,7 +422,32 @@ impl LinearConnector {
             LinearClient::new_with_auth(config.auth.clone()).map_err(|e| FcpError::Internal {
                 message: format!("Failed to create HTTP client: {e}"),
             })?;
-        let client = client.with_api_url(&config.api_url);
+        let mut client = client.with_api_url(&config.api_url);
+        if config.auth.is_secretless() {
+            let mut runtime_config =
+                ConnectorRuntimeConfig::default().with_host_egress_proxy_url_from_env();
+            if let Some(value) = params.get("host_egress_proxy_url") {
+                let endpoint = value.as_str().ok_or_else(|| FcpError::InvalidRequest {
+                    code: 1003,
+                    message: "host_egress_proxy_url must be a callback endpoint".into(),
+                })?;
+                runtime_config = runtime_config.with_host_egress_proxy_url(endpoint);
+            }
+            if let Some(proxy) = ConnectorRuntime::new(runtime_config)
+                .host_egress_proxy_client()
+                .map_err(|_| FcpError::InvalidRequest {
+                    code: 1003,
+                    message: "Invalid Linear host egress callback".into(),
+                })?
+            {
+                client = client.with_host_proxy(proxy);
+            }
+        } else if params.get("host_egress_proxy_url").is_some() {
+            return Err(FcpError::InvalidRequest {
+                code: 1003,
+                message: "Host egress requires credential_id authentication".into(),
+            });
+        }
 
         self.config = Some(config);
         self.client = Some(client);
@@ -520,12 +547,24 @@ impl LinearConnector {
         let secretless = config.auth.is_secretless();
         checks.push(DoctorCheck {
             name: "credential_injection".into(),
-            passed: !secretless,
-            message: Some(if secretless {
-                "Credential injection required via egress proxy".into()
-            } else {
-                "Direct API key configured".into()
-            }),
+            passed: !secretless
+                || self
+                    .client
+                    .as_ref()
+                    .is_some_and(LinearClient::has_host_proxy),
+            message: Some(
+                if self
+                    .client
+                    .as_ref()
+                    .is_some_and(LinearClient::has_host_proxy)
+                {
+                    "Host egress callback configured for admitted invocations".into()
+                } else if secretless {
+                    "Credential injection required via egress proxy".into()
+                } else {
+                    "Direct API key configured".into()
+                },
+            ),
             critical: false,
         });
 
@@ -548,8 +587,16 @@ impl LinearConnector {
         if let Some(config) = &self.config {
             if config.auth.is_secretless() {
                 let report = SelfCheckReport::degraded(
-                    "credential_injection_required",
-                    "Configured with credential_id; egress proxy injection required for checks",
+                    if client.has_host_proxy() {
+                        "invocation_authority_required"
+                    } else {
+                        "credential_injection_required"
+                    },
+                    if client.has_host_proxy() {
+                        "Provider connectivity requires an admitted invocation"
+                    } else {
+                        "Configure a host egress callback before invoking provider operations"
+                    },
                 );
                 return serde_json::to_value(report).map_err(|e| FcpError::Internal {
                     message: format!("Failed to serialize self-check report: {e}"),
@@ -651,7 +698,13 @@ impl LinearConnector {
         let configured = self.client.is_some() && self.config.is_some();
         let handshaken = configured && self.verifier.is_some() && self.session_id.is_some();
         let metrics = self.base.metrics();
-        let mut health = if handshaken {
+        let proxy_missing = self
+            .client
+            .as_ref()
+            .is_some_and(|client| client.auth().is_secretless() && !client.has_host_proxy());
+        let mut health = if handshaken && proxy_missing {
+            HealthSnapshot::degraded("host egress callback required for Linear provider operations")
+        } else if handshaken {
             HealthSnapshot::ready()
         } else if configured {
             HealthSnapshot::degraded("handshake required")
@@ -1003,17 +1056,43 @@ impl LinearConnector {
             zone_id.as_ref(),
         )?;
 
+        // These operations are local and never consume an HTTP dispatch permit.
         match operation {
-            "linear.create_issue" => self.invoke_create_issue(input).await,
-            "linear.get_issue" => self.invoke_get_issue(input).await,
-            "linear.update_issue" => self.invoke_update_issue(input).await,
-            "linear.search_issues" => self.invoke_search_issues(input).await,
-            "linear.list_teams" => self.invoke_list_teams().await,
-            "linear.list_cycles" => self.invoke_list_cycles(input).await,
-            "linear.add_comment" => self.invoke_add_comment(input).await,
-            "linear.list_projects" => self.invoke_list_projects().await,
-            "linear.plan_sync" => self.invoke_plan_sync(input).await,
-            "linear.process_webhook" => self.invoke_process_webhook(input).await,
+            "linear.plan_sync" => return self.invoke_plan_sync(input).await,
+            "linear.process_webhook" => return self.invoke_process_webhook(input).await,
+            _ => {}
+        }
+        let configured = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
+        let bound;
+        let client = if configured.auth().is_secretless() {
+            let request: InvokeRequest =
+                serde_json::from_value(params.clone()).map_err(|_| FcpError::InvalidRequest {
+                    code: 1003,
+                    message: "Linear host egress requires a canonical invoke envelope".into(),
+                })?;
+            let constraints = linear_manifest()?
+                .provides
+                .operations
+                .get(operation)
+                .and_then(|operation| operation.network_constraints.as_ref())
+                .ok_or_else(|| FcpError::Internal {
+                    message: "Linear provider operation missing network constraints".into(),
+                })?;
+            bound = configured.for_host_invocation(&request, constraints)?;
+            &bound
+        } else {
+            configured
+        };
+
+        match operation {
+            "linear.create_issue" => Self::invoke_create_issue(client, input).await,
+            "linear.get_issue" => Self::invoke_get_issue(client, input).await,
+            "linear.update_issue" => Self::invoke_update_issue(client, input).await,
+            "linear.search_issues" => Self::invoke_search_issues(client, input).await,
+            "linear.list_teams" => Self::invoke_list_teams(client).await,
+            "linear.list_cycles" => Self::invoke_list_cycles(client, input).await,
+            "linear.add_comment" => Self::invoke_add_comment(client, input).await,
+            "linear.list_projects" => Self::invoke_list_projects(client).await,
             _ => Err(FcpError::OperationNotGranted {
                 operation: operation.into(),
             }),
@@ -1022,8 +1101,10 @@ impl LinearConnector {
 
     // ── Operation implementations ─────────────────────────────────
 
-    async fn invoke_create_issue(&self, input: serde_json::Value) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
+    async fn invoke_create_issue(
+        client: &LinearClient,
+        input: serde_json::Value,
+    ) -> FcpResult<serde_json::Value> {
         let title = require_str(&input, "title")?;
         let team_id = require_str(&input, "team_id")?;
         let description = input.get("description").and_then(|v| v.as_str());
@@ -1036,8 +1117,10 @@ impl LinearConnector {
         Ok(json!({ "issue": issue }))
     }
 
-    async fn invoke_get_issue(&self, input: serde_json::Value) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
+    async fn invoke_get_issue(
+        client: &LinearClient,
+        input: serde_json::Value,
+    ) -> FcpResult<serde_json::Value> {
         let issue_id = require_str(&input, "issue_id")?;
 
         let issue = client
@@ -1048,8 +1131,10 @@ impl LinearConnector {
         Ok(json!({ "issue": issue }))
     }
 
-    async fn invoke_update_issue(&self, input: serde_json::Value) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
+    async fn invoke_update_issue(
+        client: &LinearClient,
+        input: serde_json::Value,
+    ) -> FcpResult<serde_json::Value> {
         let issue_id = require_str(&input, "issue_id")?;
         let title = input.get("title").and_then(|v| v.as_str());
         let state_id = input.get("state_id").and_then(|v| v.as_str());
@@ -1063,8 +1148,10 @@ impl LinearConnector {
         Ok(json!({ "issue": issue }))
     }
 
-    async fn invoke_search_issues(&self, input: serde_json::Value) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
+    async fn invoke_search_issues(
+        client: &LinearClient,
+        input: serde_json::Value,
+    ) -> FcpResult<serde_json::Value> {
         let query = require_str(&input, "query")?;
 
         let issues = client
@@ -1075,9 +1162,7 @@ impl LinearConnector {
         Ok(json!({ "issues": issues }))
     }
 
-    async fn invoke_list_teams(&self) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
-
+    async fn invoke_list_teams(client: &LinearClient) -> FcpResult<serde_json::Value> {
         let teams = client
             .list_teams()
             .await
@@ -1086,8 +1171,10 @@ impl LinearConnector {
         Ok(json!({ "teams": teams }))
     }
 
-    async fn invoke_list_cycles(&self, input: serde_json::Value) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
+    async fn invoke_list_cycles(
+        client: &LinearClient,
+        input: serde_json::Value,
+    ) -> FcpResult<serde_json::Value> {
         let team_id = require_str(&input, "team_id")?;
 
         let cycles = client
@@ -1098,8 +1185,10 @@ impl LinearConnector {
         Ok(json!({ "cycles": cycles }))
     }
 
-    async fn invoke_add_comment(&self, input: serde_json::Value) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
+    async fn invoke_add_comment(
+        client: &LinearClient,
+        input: serde_json::Value,
+    ) -> FcpResult<serde_json::Value> {
         let issue_id = require_str(&input, "issue_id")?;
         let body = require_str(&input, "body")?;
 
@@ -1111,9 +1200,7 @@ impl LinearConnector {
         Ok(json!({ "comment": comment }))
     }
 
-    async fn invoke_list_projects(&self) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
-
+    async fn invoke_list_projects(client: &LinearClient) -> FcpResult<serde_json::Value> {
         let projects = client
             .list_projects()
             .await
@@ -1351,11 +1438,22 @@ fn resource_uri_for_webhook_payload(payload: &crate::types::WebhookPayload) -> S
     }
 }
 
+fn linear_manifest() -> FcpResult<&'static ConnectorManifest> {
+    static MANIFEST: OnceLock<Result<ConnectorManifest, String>> = OnceLock::new();
+    MANIFEST
+        .get_or_init(|| {
+            ConnectorManifest::parse_str(MANIFEST_TOML).map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|error| FcpError::Internal {
+            message: format!("Embedded Linear manifest is invalid: {error}"),
+        })
+}
+
 fn operations_info() -> FcpResult<&'static [OperationInfo]> {
     static OPERATIONS: OnceLock<Result<Vec<OperationInfo>, String>> = OnceLock::new();
     let operations = OPERATIONS.get_or_init(|| {
-        let manifest =
-            ConnectorManifest::parse_str(MANIFEST_TOML).map_err(|error| error.to_string())?;
+        let manifest = linear_manifest().map_err(|error| error.to_string())?;
         if manifest.provides.operations.len() != OPERATION_IDS.len() {
             return Err("Linear manifest does not match the implemented operation set".into());
         }

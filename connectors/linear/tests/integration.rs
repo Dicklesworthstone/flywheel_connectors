@@ -31,6 +31,15 @@ fn generate_valid_token(
     operation: &str,
     instance_id: &InstanceId,
 ) -> CapabilityToken {
+    generate_token(signing_key, operation, instance_id, Vec::new())
+}
+
+fn generate_token(
+    signing_key: &Ed25519SigningKey,
+    operation: &str,
+    instance_id: &InstanceId,
+    credential_allow: Vec<fcp_core::CredentialId>,
+) -> CapabilityToken {
     let capability = match operation {
         "linear.create_issue" | "linear.update_issue" | "linear.add_comment" => "linear.write",
         "linear.process_webhook" => "linear.process_webhook",
@@ -40,6 +49,7 @@ fn generate_valid_token(
     // C3.4: tokens MUST include constraints (default-deny)
     let constraints = CapabilityConstraints {
         resource_allow: vec!["*".into()],
+        credential_allow,
         ..Default::default()
     };
     let mut cbor = Vec::new();
@@ -1174,4 +1184,149 @@ async fn list_teams_query_is_still_retried_after_a_5xx() {
         "the SAME endpoint and the SAME 503 — only the GraphQL document \
          differs, which is why the gate has to live at the operation"
     );
+}
+
+const TEST_CREDENTIAL_ID: &str = "550e8400-e29b-41d4-a716-446655440000";
+
+async fn configure_host_invocation(
+    host: &MockServer,
+    provider: &MockServer,
+    operation: &str,
+    input: serde_json::Value,
+) -> (LinearConnector, serde_json::Value) {
+    let mut connector = LinearConnector::new();
+    connector
+        .handle_configure(json!({
+            "credential_id": TEST_CREDENTIAL_ID,
+            "host_egress_proxy_url": host.uri(),
+            "api_url": format!("{}/graphql", provider.uri()),
+        }))
+        .await
+        .unwrap();
+    let key = setup_handshake(&mut connector, &[operation]).await;
+    let token = generate_token(
+        &key,
+        operation,
+        connector.instance_id(),
+        vec![fcp_core::CredentialId::parse(TEST_CREDENTIAL_ID).unwrap()],
+    );
+    (
+        connector,
+        json!({
+            "type": "invoke", "id": "linear-host-test", "operation": operation,
+            "connector_id": "fcp.linear", "zone_id": "z:work", "input": input,
+            "capability_token": token, "idempotency_key": "admitted-request",
+            "context": { "request_tags": { (fcp_manifest::HOST_EGRESS_PERMIT_TAG): "test-linear-permit" } }
+        }),
+    )
+}
+
+#[fcp_async_core::runtime::test]
+async fn credential_reference_propagates_exact_authority_and_consumes_attributed_response() {
+    use fcp_manifest::{Base64Bytes, HostEgressHttpRequest};
+    let host = MockServer::start().await;
+    let provider = MockServer::start().await;
+    let operation = "linear.get_issue";
+    let (connector, request) =
+        configure_host_invocation(&host, &provider, operation, json!({"issue_id": "LIN-12"})).await;
+    let body = json!({"data": {"issue": issue_json("issue-12", "LIN-12", "through host")}});
+    Mock::given(method("POST"))
+        .and(path("/rpc/egress/http"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": 200, "headers": [],
+            "body": Base64Bytes::from_vec(serde_json::to_vec(&body).unwrap()),
+            "egress": {
+                "connector_id": "fcp.linear", "operation_id": operation,
+                "zone_id": "z:work", "request_id": "linear-host-test",
+                "execution_mode": "host_egress_proxy", "constraint_source": "manifest",
+                "decision": "allow", "resolved_host": "api.linear.app", "resolved_port": 443,
+                "credential_injected": true, "elapsed_ms": 1
+            }
+        })))
+        .expect(1)
+        .mount(&host)
+        .await;
+
+    let mut missing_permit = request.clone();
+    missing_permit.as_object_mut().unwrap().remove("context");
+    assert!(connector.handle_invoke(missing_permit).await.is_err());
+    let result = connector.handle_invoke(request).await.unwrap();
+    assert_eq!(result["issue"]["title"], "through host");
+    let received = host.received_requests().await.unwrap();
+    assert_eq!(received.len(), 1);
+    let rpc: HostEgressHttpRequest = serde_json::from_slice(&received[0].body).unwrap();
+    assert_eq!(rpc.context.operation_id, operation);
+    assert_eq!(
+        rpc.context.invocation_permit.as_deref(),
+        Some("test-linear-permit")
+    );
+    assert!(!rpc.context.capability_token_cbor_b64.is_empty());
+    assert_eq!(rpc.credential_id.as_deref(), Some(TEST_CREDENTIAL_ID));
+    assert_eq!(rpc.method, "POST");
+    assert_eq!(rpc.url, format!("{}/graphql", provider.uri()));
+    assert_eq!(rpc.headers.len(), 1);
+    assert_eq!(rpc.headers[0].name, "content-type");
+    let document: serde_json::Value = serde_json::from_slice(rpc.body.unwrap().as_bytes()).unwrap();
+    assert_eq!(document["query"], fcp_manifest::linear_graphql::GET_ISSUE);
+    assert_eq!(document["variables"], json!({"id":"LIN-12"}));
+    assert!(provider.received_requests().await.unwrap().is_empty());
+}
+
+#[fcp_async_core::runtime::test]
+async fn uncertain_host_mutation_is_terminal_and_preserves_permit_bound_entity_id() {
+    use fcp_manifest::HostEgressHttpRequest;
+    let host = MockServer::start().await;
+    let provider = MockServer::start().await;
+    let (connector, request) = configure_host_invocation(
+        &host,
+        &provider,
+        "linear.add_comment",
+        json!({
+            "issue_id": "LIN-12", "body": "comment"
+        }),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/rpc/egress/http"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("private-rejection-sentinel"))
+        .expect(1)
+        .mount(&host)
+        .await;
+    let error = connector.handle_invoke(request).await.unwrap_err();
+    assert!(matches!(
+        &error,
+        FcpError::External {
+            retryable: false,
+            ..
+        }
+    ));
+    assert!(error.to_string().contains("outcome is unknown"));
+    assert!(!error.to_string().contains("private-rejection-sentinel"));
+    let received = host.received_requests().await.unwrap();
+    assert_eq!(received.len(), 1);
+    let rpc: HostEgressHttpRequest = serde_json::from_slice(&received[0].body).unwrap();
+    let document: serde_json::Value = serde_json::from_slice(rpc.body.unwrap().as_bytes()).unwrap();
+    assert_eq!(document["query"], fcp_manifest::linear_graphql::ADD_COMMENT);
+    assert_eq!(
+        document["variables"],
+        json!({
+            "id": fcp_manifest::linear_graphql::mutation_id("test-linear-permit"),
+            "issueId": "LIN-12", "body":"comment"
+        })
+    );
+    assert!(provider.received_requests().await.unwrap().is_empty());
+}
+
+#[fcp_async_core::runtime::test]
+async fn unbound_credential_client_never_contacts_provider() {
+    use fcp_linear::client::LinearAuth;
+    let provider = MockServer::start().await;
+    let client = LinearClient::new_with_auth(LinearAuth::CredentialId(
+        fcp_core::CredentialId::parse(TEST_CREDENTIAL_ID).unwrap(),
+    ))
+    .unwrap()
+    .with_api_url(&format!("{}/graphql", provider.uri()));
+    assert!(client.list_teams().await.is_err());
+    assert!(client.health_check().await.is_err());
+    assert!(provider.received_requests().await.unwrap().is_empty());
 }
