@@ -26,6 +26,7 @@ serde.workspace = true
 serde_json.workspace = true
 toml = "1.0"
 thiserror.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 chrono.workspace = true
@@ -33,4 +34,3 @@ ciborium.workspace = true
 insta = { workspace = true, features = ["json"] }
 proptest.workspace = true
 tracing.workspace = true
-uuid.workspace = true

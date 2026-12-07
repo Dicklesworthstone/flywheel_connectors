@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod linear_graphql;
 mod operation_contracts;
 pub use operation_contracts::{
     MAX_DYNAMIC_SCHEMA_BYTES, MAX_SCHEMA_VALIDATION_ERRORS, OperationContractSet,

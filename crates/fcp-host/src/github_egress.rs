@@ -244,7 +244,7 @@ impl GitHubHttpResourceBinding {
     }
 }
 
-fn encode(value: &str) -> String {
+pub(crate) fn encode(value: &str) -> String {
     utf8_percent_encode(value, URI_COMPONENT).to_string()
 }
 
@@ -340,7 +340,7 @@ fn mutation_body(operation: &str, input: &Value) -> HostResult<Option<Value>> {
 // Comparing semantic JSON ignores harmless object ordering, but ordinary Value
 // deserialization discards duplicate properties. Refuse them recursively before
 // comparing so the host and provider cannot disagree about an approved payload.
-struct UniqueJson(Value);
+pub(crate) struct UniqueJson(pub(crate) Value);
 
 impl<'de> Deserialize<'de> for UniqueJson {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {

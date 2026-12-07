@@ -3689,6 +3689,7 @@ struct RuntimeNetworkPolicySnapshot {
     enforcement: RuntimeNetworkEnforcement,
     operation_constraints: Option<ManagedNetworkConstraints>,
     connector_config: Option<Value>,
+    notion_version_env: Option<String>,
     /// Egress must obey the same inventory generation's zone, operation and
     /// manifest authority as invocation, including policy-only updates.
     governance: AllowListSnapshot,
@@ -4925,6 +4926,16 @@ impl SubprocessRegistry {
                     .get(operation.as_str())
                     .cloned(),
                 connector_config: cfg.config.clone(),
+                // Native proxy-mode children inherit the host environment
+                // with managed connector overrides applied on top.
+                notion_version_env: if connector_id.as_str().split(':').next() == Some("fcp.notion")
+                    && cfg.runtime_network_enforcement == RuntimeNetworkEnforcement::HostEgressProxy
+                {
+                    cfg.env.get("FCP_NOTION_API_VERSION").cloned()
+                        .or_else(|| std::env::var("FCP_NOTION_API_VERSION").ok())
+                } else {
+                    None
+                },
                 governance: entry.allow_list_snapshot(),
             }
         })
@@ -17174,21 +17185,25 @@ async fn authorize_host_egress_resource(
             ))
         })?;
 
-    // The live host-owned invocation binds GitHub's logical resource namespace
+    // The live host-owned invocation binds provider logical resource namespaces
     // to the exact method, provider, path, query and mutation payload. Neither a
     // broad token nor a callback-supplied logical URI can change admitted input.
     // Other connectors keep the existing URL-scoped resource verification.
-    let github = fcp_host::GitHubHttpResourceBinding::applies_to(connector_id.as_str());
+    let provider_bound = fcp_host::ProviderHttpBinding::applies_to(connector_id.as_str());
     let resource_uris = match resource {
-        HostEgressResource::Http(request) if github => state
+        HostEgressResource::Http(request) if provider_bound => state
             .invoke_jobs
             .egress
             .admit(context)?
-            .github_http_resources(request, snapshot.connector_config.as_ref())?,
+            .provider_http_resources(
+                request,
+                snapshot.connector_config.as_ref(),
+                snapshot.notion_version_env.as_deref(),
+            )?,
         HostEgressResource::Http(request) => vec![request.url.clone()],
-        HostEgressResource::Uri(_) if github => {
+        HostEgressResource::Uri(_) if provider_bound => {
             return Err(HostError::PreflightFailed(
-                "GitHub host-egress requires its admitted HTTP request".to_owned(),
+                "Provider host-egress requires its admitted HTTP request".to_owned(),
             ));
         }
         HostEgressResource::Uri(uri) => vec![uri.to_owned()],
@@ -17625,6 +17640,7 @@ async fn host_egress_http_admitted_handler(
         .egress
         .admit(&request.context)
         .map_err(map_host_error)?;
+    authority.begin_provider_http().map_err(map_host_error)?;
     authority
         .run(host_egress_http_handler(State(state), Json(request)))
         .await
@@ -17847,7 +17863,7 @@ async fn perform_authorized_host_http_egress_once(
                 // same-URL 307/308 would replay the admitted write; an inventory
                 // redirect override must not relax the connector's no-follow
                 // contract. Surface the original response without following.
-                if !fcp_host::GitHubHttpResourceBinding::applies_to(&request.context.connector_id)
+                if !fcp_host::ProviderHttpBinding::applies_to(&request.context.connector_id)
                     && !egress_auth::requires_original_target(&guard_request)
                     && advance_host_http_redirect(
                         &mut request,

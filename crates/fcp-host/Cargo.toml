@@ -17,6 +17,7 @@ default = []
 otlp = ["fcp-telemetry/otlp"]
 
 [dependencies]
+uuid = { workspace = true }
 # Core FCP types
 fcp-audit = { path = "../fcp-audit" }
 fcp-core = { path = "../fcp-core" }
@@ -106,7 +107,6 @@ rcgen = "0.14.7"
 insta.workspace = true
 criterion.workspace = true
 proptest = { workspace = true }
-uuid = { workspace = true }
 
 [[bench]]
 name = "cold_start"

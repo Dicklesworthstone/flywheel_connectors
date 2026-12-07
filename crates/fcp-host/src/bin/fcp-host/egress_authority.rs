@@ -13,7 +13,7 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use fcp_host::{GitHubHttpResourceBinding, HostError, HostResult};
+use fcp_host::{HostError, HostResult, ProviderHttpBinding};
 use fcp_kernel::InvokeRequest;
 use fcp_manifest::{HOST_EGRESS_PERMIT_TAG, HostEgressContext, HostEgressHttpRequest};
 use futures_util::task::AtomicWaker;
@@ -36,7 +36,7 @@ struct Binding {
     request: String,
     correlation: Option<String>,
     capability: [u8; 32],
-    github_http: Option<GitHubHttpResourceBinding>,
+    provider_http: Option<ProviderHttpBinding>,
 }
 
 impl Binding {
@@ -53,7 +53,7 @@ impl Binding {
             request: request.id.to_string(),
             correlation: request.correlation_id.as_ref().map(ToString::to_string),
             capability: *blake3::hash(&capability).as_bytes(),
-            github_http: GitHubHttpResourceBinding::from_invocation(request)?,
+            provider_http: ProviderHttpBinding::from_invocation(request)?,
         })
     }
 
@@ -73,6 +73,7 @@ struct Scope {
     binding: Binding,
     deadline: Instant,
     active: AtomicBool,
+    provider_callback_started: AtomicBool,
     // Retains the exact runtime registration and original authority fences.
     require_authority: Box<dyn Fn() -> HostResult<()> + Send + Sync>,
     waiters: Mutex<Vec<Weak<AtomicWaker>>>,
@@ -148,6 +149,7 @@ impl Registry {
             binding: Binding::from_request(request)?,
             deadline,
             active: AtomicBool::new(true),
+            provider_callback_started: AtomicBool::new(false),
             require_authority: Box::new(require_authority),
             waiters: Mutex::new(Vec::new()),
         });
@@ -227,21 +229,59 @@ pub(super) struct Permit {
 }
 
 impl Permit {
+    /// Mutations consume one callback across all borrowers of this root permit.
+    /// Read-only operations retain the connector's bounded retry behavior.
+    pub(super) fn begin_provider_http(&self) -> HostResult<()> {
+        self.scope.require_current()?;
+        let binding = &self.scope.binding;
+        let mutation = matches!(
+            (
+                binding.connector.split(':').next(),
+                binding.operation.as_str()
+            ),
+            (
+                Some("fcp.linear"),
+                "linear.create_issue" | "linear.update_issue" | "linear.add_comment"
+            ) | (
+                Some("fcp.notion"),
+                "notion.create_page"
+                    | "notion.update_page"
+                    | "notion.delete_page"
+                    | "notion.create_database"
+                    | "notion.update_database"
+                    | "notion.update_block"
+                    | "notion.delete_block"
+                    | "notion.append_blocks"
+                    | "notion.add_comment"
+            )
+        );
+        if mutation
+            && self
+                .scope
+                .provider_callback_started
+                .swap(true, Ordering::AcqRel)
+        {
+            return Err(refused());
+        }
+        Ok(())
+    }
+
     /// Derive logical resources only from the host-retained admitted input.
     /// Callers must still verify the original capability for these resources.
-    pub(super) fn github_http_resources(
+    pub(super) fn provider_http_resources(
         &self,
         request: &HostEgressHttpRequest,
         connector_config: Option<&serde_json::Value>,
+        notion_version_env: Option<&str>,
     ) -> HostResult<Vec<String>> {
         self.scope.require_current()?;
         let resources = self
             .scope
             .binding
-            .github_http
+            .provider_http
             .as_ref()
             .ok_or_else(refused)?
-            .resource_uris(request, connector_config)?;
+            .resource_uris(request, connector_config, notion_version_env)?;
         self.scope.require_current()?;
         Ok(resources)
     }
@@ -390,6 +430,43 @@ mod tests {
             .unwrap();
         assert!(registry.admit(&admitted).is_err());
         assert!(registry.admit(&context(&dispatched)).is_ok());
+    }
+
+    #[test]
+    fn separate_borrowers_can_retry_provider_reads_but_cannot_repeat_writes() {
+        let registry = Registry::new(1);
+        for (provider, op, read) in [
+            ("linear", "linear.create_issue", false),
+            ("notion", "notion.append_blocks", false),
+            ("linear", "linear.list_cycles", true),
+            ("notion", "notion.query_database", true),
+        ] {
+            let mut request = invocation();
+            request.connector_id = format!("fcp.{provider}:work:1.0.0").parse().unwrap();
+            request.operation = op.parse().unwrap();
+            let _owner = registry
+                .register(
+                    &mut request,
+                    Instant::now() + Duration::from_secs(30),
+                    || Ok(()),
+                )
+                .unwrap();
+            let admitted = context(&request);
+            registry
+                .admit(&admitted)
+                .unwrap()
+                .begin_provider_http()
+                .unwrap();
+            assert_eq!(
+                registry
+                    .admit(&admitted)
+                    .unwrap()
+                    .begin_provider_http()
+                    .is_ok(),
+                read,
+                "{op}"
+            );
+        }
     }
 
     #[test]
