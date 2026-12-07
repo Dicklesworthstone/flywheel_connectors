@@ -108,12 +108,6 @@ impl ProviderHttpBinding {
             base.as_str().trim_end_matches('/'),
             projection.suffix
         );
-        // The root of an HTTP origin always serializes with a trailing slash.
-        let endpoint = if base.path() == "/" && projection.suffix.is_empty() {
-            base.to_string()
-        } else {
-            endpoint
-        };
         if request.method != projection.method || request.url != endpoint {
             return Err(refused());
         }
@@ -496,6 +490,25 @@ mod tests {
             .unwrap()
             .value = "2026-03-11".into();
         assert!(notion_headers(&request, &json!({}), Some("invalid")));
+    }
+
+    #[test]
+    fn linear_accepts_the_connectors_normalized_origin_root_endpoint() {
+        let binding = ProviderHttpBinding(Provider::Linear(json!({})));
+        let config = json!({"credential_id": CREDENTIAL, "api_url": "https://linear.internal/"});
+        let request = callback(
+            "linear",
+            "linear.list_teams",
+            "https://linear.internal",
+            "POST",
+            Some(&json!({"query":gql::LIST_TEAMS})),
+        );
+        assert_eq!(
+            binding
+                .resource_uris(&request, Some(&config), None)
+                .unwrap(),
+            ["https://linear.internal"]
+        );
     }
 
     #[test]
