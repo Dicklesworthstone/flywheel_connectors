@@ -47,6 +47,7 @@ Important runtime truths the contract preserves:
 - Base URL policy rejects userinfo, query strings, fragments, non-HTTPS Slack URLs, and Slack-looking strings hidden in an evil host/path.
 - Non-string `base_url` values are ignored and the default `https://slack.com/api` is used.
 - Slack HTTP client timeout is 30 seconds.
+- Resource-scoped message writes require a Slack conversation ID (`C…`, `G…`, or `D…`). A new post to a user ID or channel name requires unrestricted resource access because Slack resolves the destination during the write.
 - Message receipts use Slack’s returned channel and timestamp. If a post times out after dispatch, Slack returns an ambiguous error, or the receipt is inconsistent, the connector reports an unknown outcome with automatic retry disabled. Inspect the destination before sending again.
 - Slack HTTP retry config is `max_retries = 3`, initial delay `1000 ms`, max delay `60000 ms`.
 - Runtime `invoke` uses `operation`, not `operation_id`.
@@ -127,7 +128,8 @@ The current Slack README slice documents the existing runtime surface:
 - Direct messages bypass the mention requirement.
 - Monitor policy can configure `require_mention`, `strict_mention`, `bot_user_id`, `allowed_channels`, `allowed_users`, and `free_response_channels`.
 - Chat coordination defaults to in-memory coordination and can parse `agent_mail`, `mesh_gossip`, or `in_memory` backend configuration.
-- Progress draft IDs are caller-owned and bound to a channel/thread after first use.
+- Each progress draft belongs to its authenticated caller and zone. Every action uses the original channel selector or the conversation ID Slack returned, and the same thread, including `clear`, `seal`, and `force_new_message`. For existing messages, the token must cover the confirmed channel, thread (if present), and message. A channel-scoped grant can cover future draft timestamps with `slack:message:<channel>:*`. Edits and deletions use Slack’s confirmed conversation ID and timestamp.
+- Concurrent updates to the same draft share one message. A failed clear retains the message ID for a later clear. If a post was dispatched and its outcome is unknown, inspect Slack before explicitly using `force_new_message`. This protection lasts for the current connector session.
 - Progress draft updates can be skipped as empty, duplicate, throttled, stopped, or sealed.
 - The connector does not open inbound HTTP sockets, run a Slack app installer, or store durable event cursors. Slack Events API requests are verified by the host/fcp-webhook boundary and handed to `slack.handle_events_api` as verified payloads.
 

@@ -409,7 +409,7 @@ pub struct SlackConnector {
     next_event_seq: Arc<AtomicU64>,
     subscribed_topics: Arc<RwLock<Vec<String>>>,
     monitor_policy: Arc<RwLock<SlackMonitorPolicy>>,
-    progress_drafts: Arc<RwLock<BTreeMap<String, SlackProgressDraftState>>>,
+    progress_drafts: Arc<RwLock<SlackProgressDrafts>>,
     chat_coordination_config: ChatCoordinationConfig,
     thread_ownership_checker: Arc<dyn ThreadOwnershipChecker>,
 }
@@ -1288,8 +1288,13 @@ impl SlackConnector {
             &req.operation,
             req.capability_token,
             &resource_uris,
-        ) {
-            Ok(_) => SimulateResponse::allowed(req.id),
+        ).and_then(|token| {
+            if matches!(req.operation.as_str(), "slack.post_message" | "slack.reply_thread") {
+                authorize_slack_destination(&token, require_str(&req.input, "channel")?)?;
+            }
+            Ok(())
+        }) {
+            Ok(()) => SimulateResponse::allowed(req.id),
             Err(error) => {
                 let is_grant_mismatch = matches!(
                     error,
@@ -1755,6 +1760,9 @@ impl SlackConnector {
         let zone_id = request.zone_id.clone();
         let input = request.input;
         let dispatch = async {
+            if matches!(operation, "slack.post_message" | "slack.reply_thread") {
+                authorize_slack_destination(witness.token(), require_str(&input, "channel")?)?;
+            }
             match operation {
             SLACK_EVENTS_API_OPERATION => self.invoke_handle_events_api(input).await,
             "slack.post_message" => {
@@ -1765,7 +1773,9 @@ impl SlackConnector {
                 self.invoke_reply_thread(input, zone_id, claimant_agent_id)
                     .await
             }
-            "slack.update_progress_draft" => self.invoke_update_progress_draft(input).await,
+            "slack.update_progress_draft" => {
+                self.invoke_update_progress_draft(input, zone_id, claimant_agent_id, witness.token()).await
+            }
             "slack.get_channel_history" => self.invoke_get_channel_history(input).await,
             "slack.search_messages" => self.invoke_search_messages(input).await,
             "slack.list_channels" => self.invoke_list_channels(input).await,
@@ -2050,8 +2060,11 @@ impl SlackConnector {
 
     async fn invoke_update_progress_draft(
         &self,
-        input: serde_json::Value,
-    ) -> FcpResult<serde_json::Value> {
+        input: Value,
+        zone_id: ZoneId,
+        claimant: AgentId,
+        token: &CapabilityToken<fcp_core::BoundVerified>,
+    ) -> FcpResult<Value> {
         let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
         let draft_id = require_progress_draft_id(&input)?;
         let channel = require_str(&input, "channel")?;
@@ -2063,192 +2076,220 @@ impl SlackConnector {
                 .unwrap_or("update"),
         )?;
 
-        match action {
-            SlackProgressDraftAction::Clear => {
-                let (channel_to_delete, ts_to_delete) = {
-                    let mut drafts = self.progress_drafts.write().await;
-                    match drafts.remove(draft_id) {
-                        Some(state) => (state.channel, state.message_ts),
-                        None => (None, None),
-                    }
-                };
-                if let (Some(channel_to_delete), Some(ts_to_delete)) =
-                    (channel_to_delete, ts_to_delete)
-                {
-                    client
-                        .delete_message(&channel_to_delete, &ts_to_delete)
-                        .await
-                        .map_err(|e: SlackError| e.to_fcp_error())?;
-                }
-                return Ok(json!({
-                    "status": "cleared",
-                    "draft": progress_draft_summary(draft_id, channel, thread_ts, None),
-                }));
-            }
-            SlackProgressDraftAction::Discard | SlackProgressDraftAction::Seal => {
-                let mut drafts = self.progress_drafts.write().await;
-                let state = drafts.entry(draft_id.to_string()).or_default();
-                state.stopped = true;
-                return Ok(json!({
-                    "status": "sealed",
-                    "draft": progress_draft_summary(
-                        draft_id,
-                        state.channel.as_deref().unwrap_or(channel),
-                        state.thread_ts.as_deref().or(thread_ts),
-                        state.message_ts.as_deref(),
+        // Validate a replacement before releasing the current message identity.
+        let update = if action == SlackProgressDraftAction::Update
+            || (action == SlackProgressDraftAction::ForceNewMessage
+                && progress_draft_has_update_payload(&input))
+        {
+            let mut payload = render_progress_draft_payload(&input)?;
+            payload.text.truncate(payload.text.trim_end().len());
+            let max_chars = parse_progress_draft_max_chars(&input)?;
+            let length = payload.text.chars().count();
+            if length > max_chars {
+                return Err(FcpError::InvalidRequest {
+                    code: 1003,
+                    message: format!(
+                        "progress draft text length {length} exceeds max_chars {max_chars}"
                     ),
-                }));
+                });
             }
-            SlackProgressDraftAction::ForceNewMessage => {
-                let mut drafts = self.progress_drafts.write().await;
-                let state = drafts.entry(draft_id.to_string()).or_default();
-                state.channel = None;
-                state.thread_ts = None;
-                state.message_ts = None;
-                state.last_sent_key.clear();
-                state.last_sent_at = None;
-                state.stopped = false;
-                if !progress_draft_has_update_payload(&input) {
+            let key = progress_draft_sent_key(&payload.text, payload.blocks.as_deref())?;
+            Some((payload, key, parse_progress_draft_throttle_ms(&input)?))
+        } else {
+            None
+        };
+        let owner_key = (
+            zone_id.as_str().to_owned(),
+            claimant.clone(),
+            draft_id.to_owned(),
+        );
+        let slot = {
+            let mut drafts = self.progress_drafts.write().await;
+            if let Some(slot) = drafts.get(&owner_key) {
+                Arc::clone(slot)
+            } else {
+                if action == SlackProgressDraftAction::Clear {
                     return Ok(json!({
-                        "status": "reset",
+                        "status": "cleared",
                         "draft": progress_draft_summary(draft_id, channel, thread_ts, None),
                     }));
                 }
+                if update.is_some() {
+                    authorize_slack_destination(token, channel)?;
+                }
+                let slot = Arc::new(RwLock::new(SlackProgressDraftState::default()));
+                drafts.insert(owner_key.clone(), Arc::clone(&slot));
+                slot
             }
-            SlackProgressDraftAction::Update => {}
+        };
+        let mut state = slot.write().await;
+        // A queued caller can acquire an empty slot after a concurrent clear.
+        if update.is_some() || state.message_ts.is_some() {
+            authorize_slack_destination(
+                token,
+                state.provider_channel.as_deref().unwrap_or(channel),
+            )?;
+        }
+        bind_progress_draft_state(&mut state, channel, thread_ts)?;
+        if state.post_unconfirmed && action != SlackProgressDraftAction::ForceNewMessage {
+            return Err(SlackError::MessageOutcomeUnknown {
+                method: "chat.postMessage",
+                status_code: None,
+            }
+            .to_fcp_error());
         }
 
-        let payload = render_progress_draft_payload(&input)?;
-        let text = payload.text.trim_end().to_string();
-        if text.trim().is_empty() {
-            return Ok(json!({
-                "status": "skipped",
-                "reason": "empty",
-                "draft": progress_draft_summary(draft_id, channel, thread_ts, None),
-            }));
+        let destination = state
+            .provider_channel
+            .as_deref()
+            .unwrap_or(channel)
+            .to_owned();
+        if let Some(resolved_channel) = state.provider_channel.as_deref() {
+            let mut resources = vec![format!("slack:channel:{resolved_channel}")];
+            if let Some(thread) = thread_ts {
+                resources.push(format!("slack:thread:{resolved_channel}:{thread}"));
+            }
+            if let Some(ts) = state.message_ts.as_deref() {
+                resources.push(format!("slack:message:{resolved_channel}:{ts}"));
+            }
+            token.verify_resources(&resources)?;
         }
-
-        let max_chars = parse_progress_draft_max_chars(&input)?;
-        if text.chars().count() > max_chars {
-            return Err(FcpError::InvalidRequest {
-                code: 1003,
-                message: format!(
-                    "progress draft text length {} exceeds max_chars {max_chars}",
-                    text.chars().count()
-                ),
-            });
-        }
-
-        let sent_key = progress_draft_sent_key(&text, payload.blocks.as_deref())?;
-        let throttle_ms = parse_progress_draft_throttle_ms(&input)?;
-        let flush = input.get("flush").and_then(Value::as_bool).unwrap_or(false);
-
-        let decision = {
-            let mut drafts = self.progress_drafts.write().await;
-            let state = drafts.entry(draft_id.to_string()).or_default();
-            bind_progress_draft_state(state, channel, thread_ts)?;
-            if state.stopped {
+        let summary = progress_draft_summary(
+            draft_id,
+            &destination,
+            thread_ts,
+            state.message_ts.as_deref(),
+        );
+        match action {
+            SlackProgressDraftAction::Clear => {
+                if let Some(ts) = state.message_ts.clone() {
+                    let coordination = self
+                        .claim_before_slack_send(zone_id, &destination, thread_ts, claimant)
+                        .await;
+                    if let Some(error) = coordination.denial_error() {
+                        return Err(error.clone());
+                    }
+                    state.last_sent_key.clear();
+                    state.last_sent_at = None;
+                    match client.delete_message(&destination, &ts).await {
+                        Ok(_) => {}
+                        // A prior delete can succeed while its reply is lost.
+                        Err(SlackError::Api { error, .. }) if error == "message_not_found" => {}
+                        Err(error) => return Err(error.to_fcp_error()),
+                    }
+                }
+                *state = SlackProgressDraftState::default();
+                let mut drafts = self.progress_drafts.write().await;
+                // Queued callers must continue on this same slot.
+                if Arc::strong_count(&slot) == 2
+                    && drafts
+                        .get(&owner_key)
+                        .is_some_and(|stored| Arc::ptr_eq(stored, &slot))
+                {
+                    drafts.remove(&owner_key);
+                }
                 return Ok(json!({
-                    "status": "stopped",
-                    "draft": progress_draft_summary(
-                        draft_id,
-                        state.channel.as_deref().unwrap_or(channel),
-                        state.thread_ts.as_deref().or(thread_ts),
-                        state.message_ts.as_deref(),
-                    ),
+                    "status": "cleared",
+                    "draft": progress_draft_summary(draft_id, &destination, thread_ts, None),
                 }));
+            }
+            SlackProgressDraftAction::Discard | SlackProgressDraftAction::Seal => {
+                state.stopped = true;
+                return Ok(json!({ "status": "sealed", "draft": summary }));
+            }
+            SlackProgressDraftAction::ForceNewMessage if update.is_none() => {
+                state.message_ts = None;
+                state.last_sent_key.clear();
+                state.last_sent_at = None;
+                state.post_unconfirmed = false;
+                state.stopped = false;
+                return Ok(json!({
+                    "status": "reset",
+                    "draft": progress_draft_summary(draft_id, channel, thread_ts, None),
+                }));
+            }
+            SlackProgressDraftAction::ForceNewMessage | SlackProgressDraftAction::Update => {}
+        }
+
+        let (payload, sent_key, throttle_ms) = update.expect("update action has validated payload");
+        if payload.text.trim().is_empty() {
+            return Ok(json!({ "status": "skipped", "reason": "empty", "draft": summary }));
+        }
+        let force_new = action == SlackProgressDraftAction::ForceNewMessage;
+        if !force_new {
+            if state.stopped {
+                return Ok(json!({ "status": "stopped", "draft": summary }));
             }
             if state.last_sent_key == sent_key {
-                return Ok(json!({
-                    "status": "skipped",
-                    "reason": "duplicate",
-                    "draft": progress_draft_summary(
-                        draft_id,
-                        state.channel.as_deref().unwrap_or(channel),
-                        state.thread_ts.as_deref().or(thread_ts),
-                        state.message_ts.as_deref(),
-                    ),
-                }));
+                return Ok(json!({ "status": "skipped", "reason": "duplicate", "draft": summary }));
             }
+            let flush = input.get("flush").and_then(Value::as_bool).unwrap_or(false);
             if !flush
-                && throttle_ms > 0
                 && state
                     .last_sent_at
                     .is_some_and(|sent_at| sent_at.elapsed() < Duration::from_millis(throttle_ms))
             {
-                return Ok(json!({
-                    "status": "skipped",
-                    "reason": "throttled",
-                    "throttle_ms": throttle_ms,
-                    "draft": progress_draft_summary(
-                        draft_id,
-                        state.channel.as_deref().unwrap_or(channel),
-                        state.thread_ts.as_deref().or(thread_ts),
-                        state.message_ts.as_deref(),
-                    ),
-                }));
+                return Ok(
+                    json!({ "status": "skipped", "reason": "throttled", "throttle_ms": throttle_ms, "draft": summary }),
+                );
             }
-            ProgressDraftSendDecision {
-                channel: state.channel.clone().unwrap_or_else(|| channel.to_string()),
-                thread_ts: state.thread_ts.clone(),
-                message_ts: state.message_ts.clone(),
-            }
-        };
-
-        let (effect, message) = if let Some(message_ts) = decision.message_ts.as_deref() {
-            (
-                "message_updated",
-                client
-                    .update_message(
-                        &decision.channel,
-                        message_ts,
-                        &text,
-                        payload.blocks.as_deref(),
-                    )
-                    .await
-                    .map_err(|e: SlackError| e.to_fcp_error())?,
-            )
-        } else {
-            (
-                "message_created",
-                client
-                    .post_message_with_blocks(
-                        &decision.channel,
-                        &text,
-                        decision.thread_ts.as_deref(),
-                        payload.blocks.as_deref(),
-                    )
-                    .await
-                    .map_err(|e: SlackError| e.to_fcp_error())?,
-            )
-        };
-
-        {
-            let mut drafts = self.progress_drafts.write().await;
-            let state = drafts.entry(draft_id.to_string()).or_default();
-            state.channel = Some(decision.channel.clone());
-            state.thread_ts = decision.thread_ts.or_else(|| thread_ts.map(str::to_string));
-            state.message_ts = Some(message.ts.clone());
-            state.last_sent_key = sent_key;
-            state.last_sent_at = Some(Instant::now());
-            state.stopped = false;
         }
-
+        let coordination = self
+            .claim_before_slack_send(zone_id, &destination, thread_ts, claimant)
+            .await;
+        if let Some(error) = coordination.denial_error() {
+            return Err(error.clone());
+        }
+        let (status, effect, message) =
+            if let Some(ts) = state.message_ts.clone().filter(|_| !force_new) {
+                state.last_sent_key.clear();
+                state.last_sent_at = None;
+                let message = client
+                    .update_message(&destination, &ts, &payload.text, payload.blocks.as_deref())
+                    .await
+                    .map_err(|e| e.to_fcp_error())?;
+                ("edited", "message_updated", message)
+            } else {
+                // Cancellation can occur after Slack accepted the post. Leave the
+                // marker set until a receipt or a definitive refusal is observed.
+                let previously_unconfirmed = state.post_unconfirmed;
+                state.post_unconfirmed = true;
+                let result = client
+                    .post_confirmed(
+                        &destination,
+                        &payload.text,
+                        thread_ts,
+                        payload.blocks.as_deref(),
+                    )
+                    .await;
+                let posted = match result {
+                    Ok(posted) => posted,
+                    Err(error) => {
+                        if !matches!(error, SlackError::MessageOutcomeUnknown { .. }) {
+                            state.post_unconfirmed = previously_unconfirmed;
+                        }
+                        return Err(error.to_fcp_error());
+                    }
+                };
+                state.post_unconfirmed = false;
+                state.provider_channel = Some(posted.channel);
+                ("sent", "message_created", posted.message)
+            };
+        state.stopped = false;
+        state.message_ts = Some(message.ts.clone());
+        state.last_sent_key = sent_key;
+        state.last_sent_at = Some(Instant::now());
+        let destination = state.provider_channel.as_deref().unwrap_or(channel);
         let receipt = OperationReceipt {
             operation: "slack.update_progress_draft".into(),
             effect: effect.into(),
-            resource: format!("slack:draft:{draft_id}:channel:{}", decision.channel),
+            resource: format!("slack:draft:{draft_id}:channel:{destination}"),
             timestamp: message.ts.clone(),
         };
 
         Ok(json!({
-            "status": if effect == "message_created" { "sent" } else { "edited" },
-            "draft": progress_draft_summary(
-                draft_id,
-                &decision.channel,
-                thread_ts,
-                Some(message.ts.as_str()),
-            ),
+            "status": status,
+            "draft": progress_draft_summary(draft_id, destination, thread_ts, Some(&message.ts)),
             "message": message,
             "receipt": receipt,
         }))
@@ -2718,6 +2759,11 @@ impl SlackProgressDraftAction {
     }
 }
 
+// A draft ID belongs to the admitted zone and caller. Serialize provider I/O
+// for that draft while allowing unrelated drafts to progress independently.
+type SlackProgressDrafts =
+    BTreeMap<(String, AgentId, String), Arc<RwLock<SlackProgressDraftState>>>;
+
 #[derive(Debug, Clone, Default)]
 struct SlackProgressDraftState {
     channel: Option<String>,
@@ -2726,13 +2772,8 @@ struct SlackProgressDraftState {
     last_sent_key: String,
     last_sent_at: Option<Instant>,
     stopped: bool,
-}
-
-#[derive(Debug, Clone)]
-struct ProgressDraftSendDecision {
-    channel: String,
-    thread_ts: Option<String>,
-    message_ts: Option<String>,
+    provider_channel: Option<String>,
+    post_unconfirmed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -2907,33 +2948,36 @@ fn progress_draft_has_update_payload(input: &Value) -> bool {
             .is_some_and(|lines| !lines.is_empty())
 }
 
+fn authorize_slack_destination(
+    token: &CapabilityToken<fcp_core::BoundVerified>,
+    channel: &str,
+) -> FcpResult<()> {
+    if crate::message_receipt::is_conversation_id(channel) || token.has_unrestricted_resources()? {
+        Ok(())
+    } else {
+        Err(FcpError::CapabilityDenied {
+            capability: "slack.write".into(),
+            reason: "A resource-scoped Slack write requires a conversation ID (C, G, or D)".into(),
+        })
+    }
+}
+
 fn bind_progress_draft_state(
     state: &mut SlackProgressDraftState,
     channel: &str,
     thread_ts: Option<&str>,
 ) -> FcpResult<()> {
-    match state.channel.as_deref() {
-        Some(bound_channel) if bound_channel != channel => {
+    if let Some(bound_channel) = state.channel.as_deref() {
+        let same_channel = bound_channel == channel || state.provider_channel.as_deref() == Some(channel);
+        if !same_channel || state.thread_ts.as_deref() != thread_ts {
             return Err(FcpError::InvalidRequest {
                 code: 1003,
-                message: "progress draft is already bound to a different channel".into(),
+                message: "progress draft is already bound to a different channel or thread".into(),
             });
         }
-        Some(_) => {}
-        None => state.channel = Some(channel.to_string()),
-    }
-
-    if let Some(thread_ts) = thread_ts {
-        match state.thread_ts.as_deref() {
-            Some(bound_thread_ts) if bound_thread_ts != thread_ts => {
-                return Err(FcpError::InvalidRequest {
-                    code: 1003,
-                    message: "progress draft is already bound to a different thread_ts".into(),
-                });
-            }
-            Some(_) => {}
-            None => state.thread_ts = Some(thread_ts.to_string()),
-        }
+    } else {
+        state.channel = Some(channel.to_owned());
+        state.thread_ts = thread_ts.map(str::to_owned);
     }
 
     Ok(())

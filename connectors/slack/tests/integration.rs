@@ -118,12 +118,20 @@ fn generate_valid_token_for_principal(
     operation: &str,
     principal: &str,
 ) -> fcp_core::CapabilityToken {
-    let now = Utc::now();
-    // C3.4: tokens MUST include constraints (default-deny)
-    let constraints = CapabilityConstraints {
+    token_with_resource_constraints(signing_key, cap, operation, principal, CapabilityConstraints {
         resource_allow: vec!["*".into()],
         ..Default::default()
-    };
+    })
+}
+
+fn token_with_resource_constraints(
+    signing_key: &Ed25519SigningKey,
+    cap: &str,
+    operation: &str,
+    principal: &str,
+    constraints: CapabilityConstraints,
+) -> fcp_core::CapabilityToken {
+    let now = Utc::now();
     let mut cbor = Vec::new();
     ciborium::into_writer(&constraints, &mut cbor).expect("serialize constraints");
     let mut builder = CapabilityTokenBuilder::new()
@@ -1585,33 +1593,93 @@ async fn progress_draft_rich_blocks_and_duplicate_suppression() {
 }
 
 #[fcp_async_core::runtime::test]
-async fn progress_draft_clear_deletes_visible_message() {
-    let _ctx = AsyncTestContext::for_scenario("slack.progress_draft.clear");
-    let fake_server = StructuredFakeHttpServer::spawn(2, |idx, request| {
-        let body: serde_json::Value =
-            serde_json::from_slice(&request.body).expect("slack draft body json");
+async fn scoped_message_writes_require_a_resolved_conversation_before_posting() {
+    let server = StructuredFakeHttpServer::spawn(1, |_, request| {
+        assert_eq!(request.path, "/chat.postMessage");
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["channel"], "C01234567");
+        StructuredHttpResponse::json(
+            200,
+            &json!({
+                "ok": true, "channel": "C01234567", "ts": "1234567890.400000",
+                "message": slack_message("starting", "1234567890.400000")
+            }),
+        )
+    });
+    let mut connector = SlackConnector::new();
+    setup_configure(&mut connector, server.url()).await;
+    let key = setup_handshake(&mut connector, &["slack.write"]).await;
+    for op in [
+        "slack.post_message",
+        "slack.reply_thread",
+        "slack.update_progress_draft",
+    ] {
+        let token = token_with_resource_constraints(
+            &key,
+            "slack.write",
+            op,
+            "user:test",
+            CapabilityConstraints {
+                resource_allow: vec!["*".into()],
+                resource_deny: vec!["slack:channel:DPRIVATE".into()],
+                ..Default::default()
+            },
+        );
+        for alias in ["U01234567", "#work"] {
+            let input = json!({
+                "channel": alias, "text": "starting", "thread_ts": "1234567890.123456", "draft_id": "scoped"
+            });
+            let result = connector
+                .handle_invoke(invoke_request!({
+                    "operation": op, "input": input, "capability_token": token
+                }))
+                .await;
+            assert!(matches!(
+                result,
+                Err(fcp_core::FcpError::CapabilityDenied { .. })
+            ));
+        }
+        if op == "slack.update_progress_draft" {
+            let result = connector
+                .handle_invoke(invoke_request!({
+                    "operation": op, "capability_token": token,
+                    "input": { "draft_id": "scoped", "channel": "C01234567", "text": "starting" }
+                }))
+                .await
+                .expect("the same draft ID can be retried with the canonical channel");
+            assert_eq!(result["status"], "sent");
+        }
+    }
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[fcp_async_core::runtime::test]
+async fn progress_draft_clear_preserves_destination_and_retries_failed_deletion() {
+    let fake_server = StructuredFakeHttpServer::spawn(4, |idx, request| {
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        if idx == 0 {
+            assert_eq!(request.path, "/chat.postMessage");
+            assert_eq!(body["channel"], "U01234567");
+            return StructuredHttpResponse::json(
+                200,
+                &json!({
+                    "ok": true, "channel": "D01234567", "ts": "1234567890.400000",
+                    "message": slack_message("temporary", "1234567890.400000")
+                }),
+            );
+        }
+        assert_eq!(request.path, "/chat.delete");
+        assert_eq!(body["channel"], "D01234567");
+        assert_eq!(body["ts"], "1234567890.400000");
         match idx {
-            0 => {
-                assert_eq!(request.path, "/chat.postMessage");
-                StructuredHttpResponse::json(
-                    200,
-                    &json!({
-                        "ok": true,
-                        "channel": "C01234567",
-                        "ts": "1234567890.400000",
-                        "message": slack_message("temporary", "1234567890.400000")
-                    }),
-                )
-            }
             1 => {
-                assert_eq!(request.path, "/chat.delete");
-                assert_eq!(body["channel"], "C01234567");
-                assert_eq!(body["ts"], "1234567890.400000");
-                StructuredHttpResponse::json(200, &json!({ "ok": true, "channel": body["channel"], "ts": body["ts"] }))
+                StructuredHttpResponse::json(200, &json!({ "ok": false, "error": "missing_scope" }))
             }
+            // The provider deleted the message but its acknowledgement was incomplete.
+            2 => StructuredHttpResponse::json(200, &json!({ "ok": true })),
             _ => StructuredHttpResponse::json(
-                500,
-                &json!({ "ok": false, "error": "unexpected fake Slack request" }),
+                200,
+                &json!({ "ok": false, "error": "message_not_found" }),
             ),
         }
     });
@@ -1619,36 +1687,174 @@ async fn progress_draft_clear_deletes_visible_message() {
     let mut connector = SlackConnector::new();
     setup_configure(&mut connector, fake_server.url()).await;
     let key = setup_handshake(&mut connector, &["slack.write"]).await;
-    let cap =
-        generate_valid_token_for_operation(&key, "slack.write", "slack.update_progress_draft");
-
-    connector
+    let op = "slack.update_progress_draft";
+    let cap = generate_valid_token_for_operation(&key, "slack.write", op);
+    let invoke = |input| {
+        connector.handle_invoke(invoke_request!({
+            "operation": op, "input": input, "capability_token": cap
+        }))
+    };
+    let initial = json!({ "draft_id": "teardown", "channel": "U01234567", "thread_ts": "1234567890.123456", "text": "temporary" });
+    let first = invoke(initial.clone()).await.expect("post draft");
+    assert_eq!(first["draft"]["channel"], "D01234567");
+    for action in ["update", "clear", "seal", "discard", "force_new_message"] {
+        for (wrong_channel, wrong_thread) in [
+            ("C99999999", Some("1234567890.123456")),
+            ("U01234567", Some("1234567890.999999")),
+            ("U01234567", None),
+        ] {
+            let mut input = initial.clone();
+            input["action"] = json!(action);
+            input["channel"] = json!(wrong_channel);
+            if let Some(ts) = wrong_thread {
+                input["thread_ts"] = json!(ts);
+            } else {
+                input.as_object_mut().unwrap().remove("thread_ts");
+            }
+            assert_invalid_request_contains(invoke(input).await, "bound to a different");
+        }
+    }
+    let mut clear = initial;
+    clear["action"] = json!("clear");
+    let other = generate_valid_token_for_principal(&key, "slack.write", op, "user:other");
+    let other_clear = connector
         .handle_invoke(invoke_request!({
-            "operation": "slack.update_progress_draft",
-            "input": {
-                "draft_id": "turn-clear",
-                "channel": "C01234567",
-                "text": "temporary"
-            },
-            "capability_token": cap.clone()
+            "operation": op, "input": clear, "capability_token": other
         }))
         .await
-        .expect("progress draft should send before clear");
+        .expect("an unknown caller-owned draft is empty");
+    assert_eq!(other_clear["status"], "cleared");
+    assert_eq!(fake_server.requests().len(), 1);
 
-    let cleared = connector
-        .handle_invoke(invoke_request!({
-            "operation": "slack.update_progress_draft",
-            "input": {
-                "draft_id": "turn-clear",
-                "channel": "C01234567",
-                "action": "clear"
+    for denied in [
+        "slack:channel:D01234567",
+        "slack:message:D01234567:1234567890.400000",
+    ] {
+        let restricted = token_with_resource_constraints(
+            &key,
+            "slack.write",
+            op,
+            "user:test",
+            CapabilityConstraints {
+                resource_allow: vec!["*".into()],
+                resource_deny: vec![denied.into()],
+                ..Default::default()
             },
-            "capability_token": cap
-        }))
+        );
+        let blocked = connector
+            .handle_invoke(invoke_request!({
+                "operation": op, "input": clear, "capability_token": restricted
+            }))
+            .await;
+        assert!(matches!(
+            blocked,
+            Err(fcp_core::FcpError::ResourceNotAllowed { .. })
+        ));
+    }
+    assert_eq!(fake_server.requests().len(), 1);
+    clear["channel"] = first["draft"]["channel"].clone();
+    invoke(clear.clone())
         .await
-        .expect("clear should delete visible draft");
+        .expect_err("Slack refused the deletion");
+    invoke(clear.clone())
+        .await
+        .expect_err("delete acknowledgement omitted its target");
+    let cleared = invoke(clear.clone())
+        .await
+        .expect("retry confirms that the message is gone");
     assert_eq!(cleared["status"], "cleared");
+    assert_eq!(invoke(clear).await.unwrap()["status"], "cleared");
+    assert_eq!(fake_server.requests().len(), 4);
+}
+
+#[fcp_async_core::runtime::test]
+async fn progress_draft_unknown_post_requires_explicit_replacement() {
+    let fake_server = StructuredFakeHttpServer::spawn(2, |idx, request| {
+        assert_eq!(request.path, "/chat.postMessage");
+        if idx == 0 {
+            return StructuredHttpResponse::json(503, &json!({ "error": "unavailable" }));
+        }
+        StructuredHttpResponse::json(
+            200,
+            &json!({
+                "ok": true, "channel": "C01234567", "ts": "1234567890.400000",
+                "message": slack_message("starting", "1234567890.400000")
+            }),
+        )
+    });
+    let mut connector = SlackConnector::new();
+    setup_configure(&mut connector, fake_server.url()).await;
+    let key = setup_handshake(&mut connector, &["slack.write"]).await;
+    let op = "slack.update_progress_draft";
+    let cap = generate_valid_token_for_operation(&key, "slack.write", op);
+    let invoke = |action| {
+        connector.handle_invoke(invoke_request!({
+        "operation": op, "capability_token": cap,
+        "input": { "draft_id": "uncertain", "channel":"C01234567", "action":action, "text":"starting" }
+    }))
+    };
+    for action in ["update", "update", "clear"] {
+        let error = invoke(action)
+            .await
+            .expect_err("message creation is unresolved");
+        assert!(matches!(
+            error,
+            fcp_core::FcpError::External {
+                retryable: false,
+                ..
+            }
+        ));
+    }
+    assert_eq!(fake_server.requests().len(), 1);
+    assert_eq!(invoke("force_new_message").await.unwrap()["status"], "sent");
+    assert_eq!(invoke("update").await.unwrap()["reason"], "duplicate");
     assert_eq!(fake_server.requests().len(), 2);
+}
+
+#[fcp_async_core::runtime::test]
+async fn overlapping_progress_updates_create_one_message() {
+    let fake_server = StructuredFakeHttpServer::spawn(1, |_, request| {
+        assert_eq!(request.path, "/chat.postMessage");
+        StructuredHttpResponse::json(
+            200,
+            &json!({
+                "ok": true, "channel": "C01234567", "ts": "1234567890.400000",
+                "message": slack_message("starting", "1234567890.400000")
+            }),
+        )
+    });
+    let mut connector = SlackConnector::new();
+    setup_configure(&mut connector, fake_server.url()).await;
+    let key = setup_handshake(&mut connector, &["slack.write"]).await;
+    let op = "slack.update_progress_draft";
+    let cap = generate_valid_token_for_operation(&key, "slack.write", op);
+    let request = || {
+        invoke_request!({
+            "operation": op, "capability_token": cap,
+            "input": { "draft_id": "overlap", "channel": "C01234567", "text": "starting" }
+        })
+    };
+    let mut first = std::pin::pin!(connector.handle_invoke(request()));
+    let mut second = std::pin::pin!(connector.handle_invoke(request()));
+    let mut results = [None, None];
+    poll_fn(|cx| {
+        for (i, future) in [&mut first, &mut second].into_iter().enumerate() {
+            if results[i].is_none()
+                && let Poll::Ready(result) = std::future::Future::poll(future.as_mut(), cx)
+            {
+                results[i] = Some(result.expect("overlapping update"));
+            }
+        }
+        if results.iter().all(Option::is_some) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    let statuses = results.map(|result| result.unwrap()["status"].as_str().unwrap().to_owned());
+    assert!(statuses.contains(&"sent".to_owned()) && statuses.contains(&"skipped".to_owned()));
+    assert_eq!(fake_server.requests().len(), 1);
 }
 
 #[fcp_async_core::runtime::test]

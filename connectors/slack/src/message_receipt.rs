@@ -12,11 +12,17 @@ fn timestamp(value: &str) -> bool {
     })
 }
 
+pub(crate) fn is_conversation_id(value: &str) -> bool {
+    value.len() > 1
+        && value.starts_with(['C', 'G', 'D'])
+        && value.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
 fn channel_matches(requested: &str, returned: &str) -> bool {
     // Slack resolves names and user IDs to conversation IDs when posting.
     let id = requested.len() > 1
         && requested.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
-    if id && requested.starts_with(['C', 'G', 'D']) {
+    if is_conversation_id(requested) {
         requested == returned
     } else if id && requested.starts_with('U') {
         returned.starts_with('D') || requested == returned

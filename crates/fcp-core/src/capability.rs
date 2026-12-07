@@ -1927,6 +1927,37 @@ impl CapabilityToken<BoundVerified> {
             .expect("BoundVerified token must carry claims (invariant)")
     }
 
+    /// Check additional resource URIs resolved during this admitted invocation.
+    ///
+    /// Use this before acting on a provider-confirmed target that was unknown
+    /// at admission. This checks the same signed allow and deny patterns.
+    ///
+    /// # Errors
+    /// Returns an error if the signed constraints are missing, malformed or
+    /// empty, or if any supplied resource falls outside the grant.
+    pub fn verify_resources(&self, resource_uris: &[String]) -> FcpResult<()> {
+        let constraints = CapabilityVerifier::resource_constraints(self.claims())?;
+        CapabilityVerifier::enforce_resource_constraints(&constraints, resource_uris)
+    }
+
+    /// Whether the grant explicitly leaves concrete resource URIs unrestricted.
+    ///
+    /// An empty allow list imposes no resource restriction. The literal `*`
+    /// also matches every URI. Any explicit deny keeps the resource scope
+    /// restricted. Other limits on this capability still apply.
+    ///
+    /// # Errors
+    /// Returns an error for missing, malformed or empty signed constraints.
+    pub fn has_unrestricted_resources(&self) -> FcpResult<bool> {
+        let constraints = CapabilityVerifier::resource_constraints(self.claims())?;
+        Ok(constraints.resource_deny.is_empty()
+            && (constraints.resource_allow.is_empty()
+                || constraints
+                    .resource_allow
+                    .iter()
+                    .any(|pattern| pattern == "*")))
+    }
+
     /// Run capability-constraint enforcement and promote to
     /// [`ConstraintsEnforced`] (m8j0q.A.6).
     ///
@@ -2766,24 +2797,26 @@ impl CapabilityVerifier {
         }
 
         // 7. Enforce constraints (NORMATIVE — C3.4: mandatory, default-deny)
-        if let Some(constr_val) = claims.get(fcp2_claims::CONSTRAINTS) {
-            let constraints: CapabilityConstraints = Self::deserialize_cbor(constr_val)?;
-            if constraints.is_empty() {
-                return Err(FcpError::CapabilityDenied {
-                    capability: "constraints".into(),
-                    reason: "empty constraint set = deny all (C3.4 default-deny)".into(),
-                });
-            }
-            Self::enforce_resource_constraints(&constraints, resource_uris)?;
-        } else {
-            // Missing constraints entirely — reject (C3.4)
+        let constraints = Self::resource_constraints(&claims)?;
+        Self::enforce_resource_constraints(&constraints, resource_uris)?;
+        Ok(claims)
+    }
+
+    fn resource_constraints(claims: &CwtClaims) -> FcpResult<CapabilityConstraints> {
+        let Some(value) = claims.get(fcp2_claims::CONSTRAINTS) else {
             return Err(FcpError::CapabilityDenied {
                 capability: "constraints".into(),
                 reason: "token has no constraints — null constraints are rejected (C3.4)".into(),
             });
+        };
+        let constraints: CapabilityConstraints = Self::deserialize_cbor(value)?;
+        if constraints.is_empty() {
+            return Err(FcpError::CapabilityDenied {
+                capability: "constraints".into(),
+                reason: "empty constraint set = deny all (C3.4 default-deny)".into(),
+            });
         }
-
-        Ok(claims)
+        Ok(constraints)
     }
 
     fn enforce_resource_constraints(
@@ -3862,6 +3895,87 @@ mod tests {
                 .sign(signing_key)
                 .expect("signed capability"),
         )
+    }
+
+    #[test]
+    fn bound_token_checks_resolved_resources_against_the_same_signed_constraints() {
+        let signing_key = Ed25519SigningKey::generate();
+        let instance = InstanceId::new();
+        let token = signed_resource_constraints_token(
+            &signing_key,
+            &instance,
+            &CapabilityConstraints {
+                resource_allow: vec!["slack:channel:*".into()],
+                resource_deny: vec!["slack:channel:D2".into()],
+                ..Default::default()
+            },
+        );
+        let verifier = CapabilityVerifier::new(
+            signing_key.verifying_key().to_bytes(),
+            ZoneId::work(),
+            instance,
+        );
+        let bound = verifier
+            .verify_bound(
+                token,
+                &CapabilityId::new("cap.resources").unwrap(),
+                &OperationId::new("op.resources").unwrap(),
+                &["slack:channel:U1".into()],
+            )
+            .expect("original selector admitted");
+
+        bound
+            .verify_resources(&["slack:channel:D1".into()])
+            .unwrap();
+        for rejected in ["slack:channel:D2", "slack:file:F1"] {
+            assert!(matches!(
+                bound.verify_resources(&["slack:channel:D1".into(), rejected.into()]),
+                Err(FcpError::ResourceNotAllowed { resource }) if resource == rejected
+            ));
+        }
+        assert!(matches!(
+            bound.verify_resources(&[]),
+            Err(FcpError::ResourceNotAllowed { .. })
+        ));
+    }
+
+    #[test]
+    fn bound_token_reports_when_every_concrete_resource_is_allowed() {
+        let signing_key = Ed25519SigningKey::generate();
+        let instance = InstanceId::new();
+        let verifier = CapabilityVerifier::new(
+            signing_key.verifying_key().to_bytes(),
+            ZoneId::work(),
+            instance.clone(),
+        );
+        for (allow, deny, unrestricted) in [
+            (vec![], vec![], true),
+            (vec!["*"], vec![], true),
+            (vec!["slack:*", "*"], vec![], true),
+            (vec!["slack:*"], vec![], false),
+            (vec!["*"], vec!["slack:channel:D2"], false),
+            (vec![], vec!["slack:channel:D2"], false),
+        ] {
+            let token = signed_resource_constraints_token(
+                &signing_key,
+                &instance,
+                &CapabilityConstraints {
+                    resource_allow: allow.into_iter().map(str::to_owned).collect(),
+                    resource_deny: deny.into_iter().map(str::to_owned).collect(),
+                    max_calls: Some(1),
+                    ..Default::default()
+                },
+            );
+            let bound = verifier
+                .verify_bound(
+                    token,
+                    &CapabilityId::new("cap.resources").unwrap(),
+                    &OperationId::new("op.resources").unwrap(),
+                    &["slack:channel:U1".into()],
+                )
+                .unwrap();
+            assert_eq!(bound.has_unrestricted_resources().unwrap(), unrestricted);
+        }
     }
 
     #[test]
