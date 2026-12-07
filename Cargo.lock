@@ -7009,6 +7009,7 @@ version = "0.2.1"
 dependencies = [
  "asupersync",
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "ciborium",
  "fcp-async-core",

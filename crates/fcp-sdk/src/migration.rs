@@ -215,6 +215,53 @@ use crate::retry::{RetryDecision, RetryPolicy};
 #[cfg(test)]
 use std::fmt;
 
+/// Derive callback attribution from the original host dispatch. The permit is
+/// opaque to the connector. The host verifies it against the live invocation.
+///
+/// # Errors
+/// Rejects malformed invocation envelopes and missing dispatch authority
+/// before constructing an HTTP or TCP callback.
+#[cfg(feature = "connector-http")]
+pub fn host_egress_context(
+    request: &fcp_core::InvokeRequest,
+) -> Result<HostEgressContext, FcpError> {
+    use base64::Engine as _;
+
+    let invalid = |message: &str| FcpError::InvalidRequest {
+        code: 1001,
+        message: message.to_owned(),
+    };
+    if request.r#type != "invoke" || request.id.0.is_empty() {
+        return Err(invalid("host egress requires a canonical invoke envelope"));
+    }
+    request
+        .validate_idempotency_key()
+        .map_err(|_| invalid("invalid invocation idempotency key"))?;
+    if request.deadline_ms == Some(0) {
+        return Err(invalid("invocation deadline must be positive"));
+    }
+    let permit = request
+        .context
+        .as_ref()
+        .and_then(|context| context.request_tags.get(fcp_core::HOST_EGRESS_PERMIT_TAG))
+        .filter(|permit| !permit.is_empty())
+        .ok_or_else(|| invalid("host egress requires an active invocation permit"))?;
+    let token = request
+        .capability_token
+        .raw()
+        .to_cbor()
+        .map_err(|_| invalid("capability token cannot be encoded for host egress"))?;
+    Ok(HostEgressContext {
+        connector_id: request.connector_id.to_string(),
+        operation_id: request.operation.to_string(),
+        zone_id: request.zone_id.to_string(),
+        request_id: request.id.to_string(),
+        correlation_id: request.correlation_id.as_ref().map(ToString::to_string),
+        capability_token_cbor_b64: base64::engine::general_purpose::STANDARD.encode(token),
+        invocation_permit: Some(permit.clone()),
+    })
+}
+
 /// Connector-side client for the host egress proxy.
 ///
 /// Each call has a total deadline and a bounded JSON response. Redirects,
@@ -388,6 +435,9 @@ impl HostEgressProxyClient {
         let response: HostEgressHttpResponse = serde_json::from_slice(&body)
             .map_err(|_| HostEgressProxyError::InvalidResponse("invalid HTTP response contract"))?;
         validate_host_egress_response(&request.context, &response.egress)?;
+        if request.credential_id.is_some() && !response.egress.credential_injected {
+            return Err(HostEgressProxyError::InvalidResponse("credential_injected"));
+        }
         if !(100..=599).contains(&response.status) {
             return Err(HostEgressProxyError::InvalidResponse(
                 "invalid upstream HTTP status",
@@ -1491,11 +1541,15 @@ mod tests {
             let request = host_egress_test_http_request();
             for field in [
                 "connector_id", "operation_id", "zone_id", "request_id", "correlation_id",
-                "decision", "execution_mode",
+                "decision", "execution_mode", "credential_injected",
             ] {
                 let mut response = serde_json::to_value(host_egress_test_http_response(&request))
                     .expect("response JSON");
-                response["egress"][field] = serde_json::json!("another-request-secret-sentinel");
+                response["egress"][field] = if field == "credential_injected" {
+                    false.into()
+                } else {
+                    serde_json::json!("another-request-secret-sentinel")
+                };
                 let _guard = Mock::given(method("POST"))
                     .and(path("/rpc/egress/http"))
                     .respond_with(ResponseTemplate::new(200).set_body_json(response))

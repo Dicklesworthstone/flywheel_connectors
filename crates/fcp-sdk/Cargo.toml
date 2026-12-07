@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 async-trait.workspace = true
+base64 = { workspace = true, optional = true }
 chrono.workspace = true
 ciborium.workspace = true
 hex.workspace = true
@@ -39,7 +40,7 @@ tracing.workspace = true
 
 [features]
 cursor-store-object-store = ["dep:fcp-store", "dep:fcp-cbor", "dep:semver"]
-connector-http = ["dep:reqwest"]
+connector-http = ["dep:reqwest", "dep:base64"]
 
 [dev-dependencies]
 asupersync = { version = "=0.5.0", default-features = false, features = ["tracing-integration", "tls", "tls-native-roots"] }

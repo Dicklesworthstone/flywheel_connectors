@@ -6,13 +6,9 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use base64::Engine;
 use bytes::Bytes;
 use fcp_async_core::ExecutionContext;
-use fcp_manifest::{
-    Base64Bytes, HOST_EGRESS_PERMIT_TAG, HostEgressContext, HostEgressHttpHeader,
-    HostEgressHttpRequest,
-};
+use fcp_manifest::{Base64Bytes, HostEgressContext, HostEgressHttpHeader, HostEgressHttpRequest};
 use fcp_prelude::{CredentialId, InvokeRequest};
 use fcp_sdk::migration::{
     AttemptOutcome, HostEgressProxyClient, HttpRetryConfig, RetryLoop,
@@ -313,19 +309,6 @@ impl GitHubClient {
                 .ok_or_else(|| GitHubError::ValidationError {
                     message: "credential_id requires a configured host egress proxy".into(),
                 })?;
-            let permit = request
-                .context
-                .as_ref()
-                .and_then(|context| context.request_tags.get(HOST_EGRESS_PERMIT_TAG))
-                .filter(|permit| !permit.is_empty())
-                .ok_or_else(|| GitHubError::ValidationError {
-                    message: "host egress requires an active invocation permit".into(),
-                })?;
-            let capability = request.capability_token.raw().to_cbor().map_err(|_| {
-                GitHubError::ValidationError {
-                    message: "capability token cannot be encoded for host egress".into(),
-                }
-            })?;
             // Base64 expansion plus the bounded attribution/header envelope.
             let proxy_limit = response_limit(request.operation.as_str()) * 4 / 3 + 64 * 1024;
             client.proxy = Some(
@@ -337,16 +320,11 @@ impl GitHubClient {
                         message: "invalid host egress proxy bounds".into(),
                     })?,
             );
-            client.invocation = Some(HostEgressContext {
-                connector_id: request.connector_id.to_string(),
-                operation_id: request.operation.to_string(),
-                zone_id: request.zone_id.to_string(),
-                request_id: request.id.to_string(),
-                correlation_id: request.correlation_id.as_ref().map(ToString::to_string),
-                capability_token_cbor_b64: base64::engine::general_purpose::STANDARD
-                    .encode(capability),
-                invocation_permit: Some(permit.clone()),
-            });
+            client.invocation = Some(fcp_sdk::migration::host_egress_context(request).map_err(
+                |error| GitHubError::ValidationError {
+                    message: error.to_string(),
+                },
+            )?);
         }
         Ok(client)
     }
@@ -992,13 +970,6 @@ impl GitHubClient {
                     });
                 }
             };
-            if !response.egress.credential_injected {
-                return AttemptOutcome::Terminal(if mutation {
-                    GitHubError::MutationOutcomeUnknown { status: None }
-                } else {
-                    GitHubError::HostProxy { status: None }
-                });
-            }
             if response.body.as_bytes().len() > limit {
                 return AttemptOutcome::Terminal(if mutation {
                     GitHubError::MutationOutcomeUnknown {
@@ -1232,7 +1203,9 @@ mod tests {
     use super::*;
     use fcp_crypto::cose::CapabilityTokenBuilder;
     use fcp_crypto::ed25519::Ed25519SigningKey;
-    use fcp_manifest::{HostEgressDecisionMetadata, HostEgressHttpResponse};
+    use fcp_manifest::{
+        HOST_EGRESS_PERMIT_TAG, HostEgressDecisionMetadata, HostEgressHttpResponse,
+    };
     use fcp_prelude::{CapabilityConstraints, CapabilityToken, FcpError};
     use fcp_testkit::LogCapture;
     use std::{
@@ -1303,15 +1276,16 @@ mod tests {
                         match listener.accept() {
                             Ok((stream, _)) => break stream,
                             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                                assert!(std::time::Instant::now() < deadline, "request not received");
+                                assert!(
+                                    std::time::Instant::now() < deadline,
+                                    "request not received"
+                                );
                                 thread::sleep(Duration::from_millis(1));
                             }
                             Err(error) => panic!("accept GitHub client request: {error}"),
                         }
                     };
-                    stream
-                        .set_nonblocking(false)
-                        .expect("blocking test stream");
+                    stream.set_nonblocking(false).expect("blocking test stream");
                     handle_test_request(stream, &response);
                 }
             });
