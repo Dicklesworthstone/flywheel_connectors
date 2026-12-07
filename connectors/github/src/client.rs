@@ -23,13 +23,16 @@ use crate::{
     error::{GitHubError, GitHubResult},
     types::{
         ApiErrorResponse, CodeSearchItem, CreateIssueRequest, CreatePullRequestRequest, Issue,
-        IssueComment, MergePullRequestRequest, MergeResult, PageRequest, PullRequest, Repository,
+        IssueComment, IssueStateReceipt, MergePullRequestRequest, MergeResult, PageRequest, PullRequest, Repository,
         RepositoryContent, RepositoryIssue, SearchResults, WorkflowsResponse,
     },
 };
 
 /// Default API base URL.
 pub const DEFAULT_BASE_URL: &str = "https://api.github.com";
+
+const SET_ISSUE_STATE_MUTATION: &str =
+    "mutation SetIssueState($id: ID!, $state: IssueState!) { updateIssue(input: {id: $id, state: $state}) { issue { id number state } } }";
 
 // Keep these budgets aligned with manifest.toml. The host independently checks
 // the manifest before dispatch; the connector also bounds decoded response data.
@@ -418,26 +421,7 @@ impl GitHubClient {
                 &serde_json::json!({"body": body}),
             )
             .await;
-        let comment = match result {
-            Ok(comment) => comment,
-            Err(GitHubError::Json(_)) => {
-                return Err(GitHubError::MutationOutcomeUnknown { status: None });
-            }
-            Err(GitHubError::Http(error)) if transport_error_reached_service(&error) => {
-                return Err(GitHubError::MutationOutcomeUnknown {
-                    status: error.status().map(|s| s.as_u16()),
-                });
-            }
-            Err(GitHubError::Api {
-                status_code: Some(status @ (408 | 499 | 500..=599)),
-                ..
-            }) => {
-                return Err(GitHubError::MutationOutcomeUnknown {
-                    status: Some(status),
-                });
-            }
-            Err(other) => return Err(other),
-        };
+        let comment = result.map_err(unconfirmed_mutation)?;
         let expected = format!("{}{target}", self.base_url);
         if comment.id == 0
             || comment.body != body
@@ -446,6 +430,41 @@ impl GitHubClient {
             return Err(GitHubError::MutationOutcomeUnknown { status: None });
         }
         Ok(comment)
+    }
+
+    /// Close or reopen the specific Issue node named by the caller.
+    ///
+    /// # Errors
+    /// Rejects malformed input or an unconfirmed provider receipt.
+    pub async fn set_issue_state(
+        &self,
+        node_id: &str,
+        state: &str,
+    ) -> GitHubResult<IssueStateReceipt> {
+        validate_issue_state_input(node_id, state)?;
+        let expected = state.to_ascii_uppercase();
+        let body = serde_json::json!({
+            "query": SET_ISSUE_STATE_MUTATION,
+            "variables": { "id": node_id, "state": expected },
+        });
+        let reply: serde_json::Value = self
+            .post("github.set_issue_state", "/graphql", &body)
+            .await
+            .map_err(unconfirmed_mutation)?;
+        let unknown = || GitHubError::MutationOutcomeUnknown { status: None };
+        if reply.get("errors").is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty)) {
+            return Err(unknown());
+        }
+        let issue = reply.pointer("/data/updateIssue/issue").ok_or_else(unknown)?;
+        if issue["id"].as_str() != Some(node_id) || issue["state"].as_str() != Some(expected.as_str()) {
+            return Err(unknown());
+        }
+        let number = issue["number"]
+            .as_u64()
+            .and_then(|number| u32::try_from(number).ok())
+            .filter(|number| *number != 0)
+            .ok_or_else(unknown)?;
+        Ok(IssueStateReceipt { node_id: node_id.to_owned(), number, state: state.to_owned() })
     }
 
     /// Get a single issue.
@@ -883,7 +902,7 @@ impl GitHubClient {
                 .host_json_mutation(operation, "POST", endpoint, body)
                 .await;
         }
-        let url = format!("{}{endpoint}", self.base_url);
+        let url = github_operation_url(&self.base_url, operation, endpoint);
         self.total_requests.fetch_add(1, Ordering::Relaxed);
         let ctx = self.request_context();
         let policy = self.retry_config.to_retry_policy();
@@ -1057,7 +1076,7 @@ impl GitHubClient {
         }
         let request = HostEgressHttpRequest {
             context: context.clone(),
-            url: format!("{}{endpoint}", self.base_url),
+            url: github_operation_url(&self.base_url, operation, endpoint),
             method: method.into(),
             headers,
             body: body.map(Base64Bytes::from_vec),
@@ -1316,6 +1335,46 @@ mod urlencoding {
         }
         encoded
     }
+}
+
+// GHES exposes REST under /api/v3 and GraphQL under /api/graphql.
+fn github_operation_url(base: &str, operation: &str, endpoint: &str) -> String {
+    if operation == "github.set_issue_state" {
+        let base = base.trim_end_matches('/');
+        return match base.strip_suffix("/api/v3") {
+            Some(server) => format!("{server}/api/graphql"),
+            None => format!("{base}/graphql"),
+        };
+    }
+    format!("{base}{endpoint}")
+}
+
+fn unconfirmed_mutation(error: GitHubError) -> GitHubError {
+    match error {
+        GitHubError::Json(_) => GitHubError::MutationOutcomeUnknown { status: None },
+        GitHubError::Http(cause) if transport_error_reached_service(&cause) => {
+            GitHubError::MutationOutcomeUnknown { status: cause.status().map(|s| s.as_u16()) }
+        }
+        GitHubError::Api { status_code: Some(status @ (408 | 499 | 500..=599)), .. } => {
+            GitHubError::MutationOutcomeUnknown { status: Some(status) }
+        }
+        other => other,
+    }
+}
+
+pub(crate) fn issue_node_resource(node: &str) -> String {
+    format!("github:issue-node:{}", urlencoding::encode(node))
+}
+
+pub(crate) fn validate_issue_state_input(node_id: &str, state: &str) -> GitHubResult<()> {
+    if node_id.is_empty() || node_id.len() > 512 || node_id.trim() != node_id
+        || node_id.chars().any(char::is_control) || !matches!(state, "open" | "closed")
+    {
+        return Err(GitHubError::ValidationError {
+            message: "issue_node_id must be a nonempty opaque ID of at most 512 bytes and state must be open or closed".into(),
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_comment_input(issue_number: u32, body: &str) -> GitHubResult<()> {

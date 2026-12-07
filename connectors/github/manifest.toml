@@ -5,7 +5,7 @@ min_mesh_version = "2.0.0"
 min_protocol = "fcp2-sym/2.0"
 protocol_features = []
 max_datagram_bytes = 65000
-interface_hash = "blake3-256:fcp.interface.v2:042d9bfa4a65c3b23d07811c6b7deecffee0ae94997697890f7a2a12bfbf896f"
+interface_hash = "blake3-256:fcp.interface.v2:9967506ce8177eeaf03a400a8e3b19be6388c7caea700e4277176ffcf7408013"
 
 [connector]
 id = "fcp.github"
@@ -88,6 +88,64 @@ when_to_use = "Create a new issue in a GitHub repository."
 common_mistakes = ["Forgetting to specify both owner and repo"]
 examples = ['{"owner": "octocat", "repo": "hello-world", "title": "Bug report"}']
 related = ["github.get_issue", "github.search_issues"]
+
+# ────────────────────────────────────────────────────────────────
+
+[provides.operations."github.set_issue_state"]
+description = "Close or reopen a GitHub issue by its immutable node ID"
+capability = "github.write"
+risk_level = "medium"
+safety_tier = "risky"
+requires_approval = "policy"
+idempotency = "none"
+revocation_freshness = "risky"
+
+[provides.operations."github.set_issue_state".input_schema]
+required = ["issue_node_id", "state"]
+type = "object"
+[provides.operations."github.set_issue_state".input_schema.properties.issue_node_id]
+type = "string"
+minLength = 1
+maxLength = 512
+[provides.operations."github.set_issue_state".input_schema.properties.state]
+type = "string"
+enum = ["open", "closed"]
+
+[provides.operations."github.set_issue_state".output_schema]
+required = ["issue"]
+type = "object"
+[provides.operations."github.set_issue_state".output_schema.properties.issue]
+type = "object"
+required = ["node_id", "number", "state"]
+[provides.operations."github.set_issue_state".output_schema.properties.issue.properties.node_id]
+type = "string"
+[provides.operations."github.set_issue_state".output_schema.properties.issue.properties.number]
+type = "integer"
+minimum = 1
+[provides.operations."github.set_issue_state".output_schema.properties.issue.properties.state]
+type = "string"
+enum = ["open", "closed"]
+
+[provides.operations."github.set_issue_state".network_constraints]
+host_allow = ["api.github.com"]
+port_allow = [443]
+deny_localhost = true
+deny_private_ranges = true
+deny_tailnet_ranges = true
+require_sni = true
+deny_ip_literals = true
+require_host_canonicalization = true
+dns_max_ips = 16
+max_redirects = 0
+connect_timeout_ms = 10000
+total_timeout_ms = 30000
+max_response_bytes = 1048576
+
+[provides.operations."github.set_issue_state".ai_hints]
+when_to_use = "Close or reopen an issue using the node_id from GitHub issue reads or creation."
+common_mistakes = ["Use a GitHub Issue node ID. A repository issue number or pull request node is a different target."]
+examples = ['{"issue_node_id":"I_kwDOExample","state":"closed"}']
+related = ["github.get_issue", "github.create_issue"]
 
 # ────────────────────────────────────────────────────────────────
 

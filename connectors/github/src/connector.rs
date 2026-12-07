@@ -681,6 +681,33 @@ impl GitHubConnector {
                     },
                 ),
                 op_info(
+                    "github.set_issue_state",
+                    "Close or reopen a GitHub issue by its immutable node ID",
+                    json!({
+                        "type": "object", "required": ["issue_node_id", "state"], "properties": {
+                            "issue_node_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+                            "state": { "type": "string", "enum": ["open", "closed"] }
+                        }
+                    }),
+                    json!({
+                        "type": "object", "required": ["issue"],
+                        "properties": {"issue": {"type": "object", "required": ["node_id", "number", "state"], "properties": {
+                            "node_id": {"type":"string"}, "number": {"type":"integer","minimum":1},
+                            "state": {"type":"string","enum":["open","closed"]}
+                        }}}
+                    }),
+                    "github.write",
+                    RiskLevel::Medium,
+                    SafetyTier::Risky,
+                    IdempotencyClass::None,
+                    AgentHint {
+                        when_to_use: "Close or reopen an issue using the node_id from GitHub issue reads or creation.".into(),
+                        common_mistakes: vec!["Use a GitHub Issue node ID. A repository issue number or pull request node is a different target.".into()],
+                        examples: vec![r#"{"issue_node_id":"I_kwDOExample","state":"closed"}"#.into()],
+                        related: vec![CapabilityId::from_static("github.get_issue"), CapabilityId::from_static("github.create_issue")],
+                    },
+                ),
+                op_info(
                     "github.add_issue_comment",
                     "Add a conversation comment to an issue or pull request",
                     json!({
@@ -1260,6 +1287,13 @@ impl GitHubConnector {
 
         match operation {
             "github.create_issue" => Self::invoke_create_issue(&client, input).await,
+            "github.set_issue_state" => {
+                let issue = client
+                    .set_issue_state(require_str(&input, "issue_node_id")?, require_str(&input, "state")?)
+                    .await
+                    .map_err(|error| error.to_fcp_error())?;
+                Ok(json!({ "issue": issue }))
+            }
             "github.add_issue_comment" => Self::invoke_add_issue_comment(&client, input).await,
             "github.get_issue" => Self::invoke_get_issue(&client, input).await,
             "github.list_issues" => Self::invoke_list_issues(&client, input).await,
@@ -1903,7 +1937,7 @@ fn paginated_output_schema(items: &str, search: bool) -> serde_json::Value {
 
 fn github_capability_for_operation(operation: &str) -> FcpResult<CapabilityId> {
     match operation {
-        "github.create_issue" | "github.add_issue_comment" | "github.create_pull_request" => {
+        "github.create_issue" | "github.add_issue_comment" | "github.set_issue_state" | "github.create_pull_request" => {
             Ok(CapabilityId::from_static("github.write"))
         }
         "github.merge_pull_request" | "github.trigger_workflow" => {
@@ -1931,6 +1965,11 @@ fn validate_github_input(operation: &str, input: &serde_json::Value) -> FcpResul
             require_str(input, "owner")?;
             require_str(input, "repo")?;
             require_str(input, "title")?;
+        }
+        "github.set_issue_state" => {
+            crate::client::validate_issue_state_input(
+                require_str(input, "issue_node_id")?, require_str(input, "state")?,
+            ).map_err(|error| error.to_fcp_error())?;
         }
         "github.add_issue_comment" => {
             require_str(input, "owner")?;
@@ -2034,6 +2073,12 @@ fn resource_uris_for_operation(
             let owner = require_str(input, "owner")?;
             let repo = require_str(input, "repo")?;
             vec![format!("{}/issues", repo_uri(owner, repo)?)]
+        }
+        "github.set_issue_state" => {
+            let node = require_str(input, "issue_node_id")?;
+            crate::client::validate_issue_state_input(node, require_str(input, "state")?)
+                .map_err(|error| error.to_fcp_error())?;
+            vec![crate::client::issue_node_resource(node)]
         }
         "github.add_issue_comment" => {
             let repo = repo_uri(require_str(input, "owner")?, require_str(input, "repo")?)?;
@@ -2280,7 +2325,7 @@ fn op_info(
         description: None,
         rate_limit: None,
         requires_approval: Some(match id {
-            "github.create_issue" | "github.add_issue_comment" | "github.create_pull_request" => {
+            "github.create_issue" | "github.add_issue_comment" | "github.set_issue_state" | "github.create_pull_request" => {
                 ApprovalMode::Policy
             }
             "github.merge_pull_request" | "github.trigger_workflow" => ApprovalMode::Interactive,
@@ -2677,7 +2722,7 @@ mod tests {
         assert!(op_ids.contains(&"github.get_file_content"));
         assert!(op_ids.contains(&"github.search_code"));
         assert!(op_ids.contains(&"github.process_webhook"));
-        assert_eq!(ops.len(), 15);
+        assert_eq!(ops.len(), 16);
     }
 
     #[fcp_async_core::runtime::test]
@@ -3576,7 +3621,7 @@ mod tests {
         let connector = GitHubConnector::new();
         let result = connector.handle_introspect().await.unwrap();
         let ops = result["operations"].as_array().unwrap();
-        assert_eq!(ops.len(), 15, "Expected 15 operations");
+        assert_eq!(ops.len(), 16, "Expected 16 operations");
     }
 
     #[fcp_async_core::runtime::test]

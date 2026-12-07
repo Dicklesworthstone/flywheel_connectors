@@ -37,6 +37,9 @@ pub struct Milestone {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Issue {
     pub id: u64,
+    /// Opaque GraphQL node identity used by issue-only lifecycle operations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
     pub number: u32,
     pub title: String,
     pub state: String,
@@ -56,6 +59,14 @@ pub struct Issue {
     pub html_url: String,
     #[serde(default)]
     pub comments: u32,
+}
+
+/// Confirmed result of changing a GitHub Issue node's state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IssueStateReceipt {
+    pub node_id: String,
+    pub number: u32,
+    pub state: String,
 }
 
 /// A conversation comment posted on a GitHub issue or pull request.
@@ -992,6 +1003,7 @@ mod tests {
         let json = json!({
             "id": 50,
             "number": 10,
+            "node_id": "I_fixture",
             "title": "Roundtrip test",
             "state": "open",
             "user": {"login": "dev", "id": 7, "avatar_url": "", "type": "User"},
@@ -1003,6 +1015,7 @@ mod tests {
         let serialized = serde_json::to_string(&issue).unwrap();
         let back: Issue = serde_json::from_str(&serialized).unwrap();
         assert_eq!(back.number, 10);
+        assert_eq!(back.node_id.as_deref(), Some("I_fixture"));
         assert_eq!(back.title, "Roundtrip test");
         assert_eq!(back.user.login, "dev");
     }

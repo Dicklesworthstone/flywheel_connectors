@@ -13,6 +13,9 @@ use url::Url;
 
 use crate::{HostError, HostResult};
 
+const SET_ISSUE_STATE_MUTATION: &str =
+    "mutation SetIssueState($id: ID!, $state: IssueState!) { updateIssue(input: {id: $id, state: $state}) { issue { id number state } } }";
+
 const DEFAULT_API: &str = "https://api.github.com";
 const URI_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -102,6 +105,29 @@ impl GitHubHttpResourceBinding {
     fn from_operation(connector: &str, operation: &str, input: &Value) -> HostResult<Option<Self>> {
         if !Self::applies_to(connector) {
             return Ok(None);
+        }
+        if operation == "github.set_issue_state" {
+            let node = required_str(input, "issue_node_id")?;
+            let state = required_str(input, "state")?;
+            if node.is_empty()
+                || node.len() > 512
+                || node.trim() != node
+                || node.chars().any(char::is_control)
+                || !matches!(state, "open" | "closed")
+            {
+                return Err(refused());
+            }
+            return Ok(Some(Self {
+                connector: connector.to_owned(),
+                operation: operation.to_owned(),
+                method: "POST",
+                endpoint: "/graphql".into(),
+                resource: Some(format!("github:issue-node:{}", encode(node))),
+                body: Some(serde_json::json!({
+                    "query": SET_ISSUE_STATE_MUTATION,
+                    "variables": {"id": node, "state": state.to_ascii_uppercase()}
+                })),
+            }));
         }
         let search = match operation {
             "github.search_issues" => Some("issues"),
@@ -288,7 +314,14 @@ impl GitHubHttpResourceBinding {
         // Match the connector's canonical base and RFC 3986 component encoding
         // exactly. Parsing the callback first would erase dot segments and let
         // alternate path/query representations evade this admission check.
-        let expected = format!("{}{}", base.as_str().trim_end_matches('/'), self.endpoint);
+        let base = base.as_str().trim_end_matches('/');
+        let expected = if self.operation == "github.set_issue_state"
+            && let Some(server) = base.strip_suffix("/api/v3")
+        {
+            format!("{server}/api/graphql")
+        } else {
+            format!("{base}{}", self.endpoint)
+        };
         if request.url != expected {
             return Err(refused());
         }
@@ -616,6 +649,53 @@ mod tests {
                     .resource_uris(&request(op, "GET", &replacement, None), None)
                     .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn issue_state_binds_the_graphql_document_variables_and_provider() {
+        let op = "github.set_issue_state";
+        let node = "I_legacy+/=";
+        let input = json!({"issue_node_id":node,"state":"closed","owner":"ignored","resource_uri":"forged"});
+        let ctx = binding(op, input.clone());
+        let scope = "github:issue-node:I_legacy%2B%2F%3D";
+        assert_eq!(
+            GitHubHttpResourceBinding::invocation_resource("fcp.github", op, &input)
+                .unwrap().as_deref(),
+            Some(scope)
+        );
+        let github = "https://api.github.com/graphql";
+        let expected = json!({
+            "query": SET_ISSUE_STATE_MUTATION,
+            "variables": {"id":node,"state":"CLOSED"}
+        });
+        let good = request(op, "POST", github, Some(expected.clone()));
+        assert_eq!(ctx.resource_uris(&good, None).unwrap(), [scope]);
+        let ghes = json!({"base_url":"https://git.example.test/api/v3/"});
+        let enterprise = request(op, "POST", "https://git.example.test/api/graphql", Some(expected.clone()));
+        assert_eq!(ctx.resource_uris(&enterprise, Some(&ghes)).unwrap(), [scope]);
+        assert!(ctx.resource_uris(&good, Some(&ghes)).is_err());
+        for (field, invalid) in [
+            ("query", json!("mutation { otherMutation { id } }")),
+            ("variables", json!({"id":"different","state":"CLOSED"})),
+            ("variables", json!({"id":node,"state":"OPEN"})),
+            ("variables", json!({"id":node,"state":"CLOSED","title":"substituted"})),
+            ("operationName", json!("anotherOperation")),
+        ] {
+            let mut body = expected.clone();
+            body[field] = invalid;
+            assert!(ctx.resource_uris(&request(op, "POST", github, Some(body)), None).is_err());
+        }
+        for (method, url) in [
+            ("GET", github),
+            ("POST", "https://api.github.com/repos/org/project/issues/1"),
+        ] {
+            assert!(ctx.resource_uris(&request(op, method, url, Some(expected.clone())), None).is_err());
+        }
+        for (id, state) in [("", "closed"), (" I_1", "open"), ("I_1", "all")] {
+            assert!(GitHubHttpResourceBinding::invocation_resource(
+                "fcp.github", op, &json!({"issue_node_id":id,"state":state})
+            ).is_err());
         }
     }
 

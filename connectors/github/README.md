@@ -4,6 +4,7 @@
 > **Bead**: `flywheel_connectors-4kw5f.12`
 > **Parent**: `flywheel_connectors-4kw5f`
 > **Verification script**: `scripts/e2e/github_connector_verification.sh`
+> **Issue state mutation**: https://docs.github.com/en/graphql/reference/issues#updateissue
 > **GitHub REST upstream**: https://docs.github.com/en/rest
 > **Issues upstream**: https://docs.github.com/en/rest/issues/issues
 > **Pull requests upstream**: https://docs.github.com/en/rest/pulls/pulls
@@ -15,7 +16,7 @@
 
 ## Purpose
 
-This document fixes the operator-facing contract for `fcp.github`. The connector exposes the GitHub REST API surface implemented in this crate: issues, pull requests, repositories, repository contents, search, Actions workflow dispatch, and pre-verified webhook payload processing.
+This document fixes the operator-facing contract for `fcp.github`. The connector handles issues, pull requests, repositories, contents, search, workflow dispatch, and verified webhook payloads. Issue close and reopen use GitHub GraphQL. Other provider operations use the REST API.
 
 The connector is intentionally a bounded GitHub bridge. It is not a full GitHub App installation manager, repository mirror, release publisher, package registry client, Codespaces client, secret scanner, dependency graph client, or webhook HTTP listener.
 
@@ -24,6 +25,7 @@ The connector is intentionally a bounded GitHub bridge. It is not a full GitHub 
 The current crate exposes these operations:
 
 - `github.create_issue`
+- `github.set_issue_state`
 - `github.add_issue_comment`
 - `github.get_issue`
 - `github.list_issues`
@@ -149,6 +151,7 @@ The current GitHub README slice documents the existing runtime surface:
 
 | Operation | Endpoint shape | Capability | SafetyTier | RiskLevel | Idempotency | Rationale |
 |-----------|----------------|------------|------------|-----------|-------------|-----------|
+| `github.set_issue_state` | GraphQL `updateIssue` | `github.write` | `Risky` | `Medium` | `None` | Closes or reopens one GitHub Issue node. |
 | `github.add_issue_comment` | `POST /repos/{owner}/{repo}/issues/{issue_number}/comments` | `github.write` | `Risky` | `Medium` | `None` | Posts a Markdown conversation comment on an issue or pull request. |
 | `github.create_issue` | `POST /repos/{owner}/{repo}/issues` | `github.write` | `Risky` | `Medium` | `None` | Creates a new issue in a repository. |
 | `github.get_issue` | `GET /repos/{owner}/{repo}/issues/{issue_number}` | `github.read` | `Safe` | `Low` | `Strict` | Reads one issue by repository-local issue number. |
@@ -166,6 +169,8 @@ The current GitHub README slice documents the existing runtime surface:
 | `github.process_webhook` | local only, no provider egress | `github.process_webhook` | `Safe` | `Low` | `Strict` | Converts a host-verified webhook payload into a typed event object. |
 
 ## Pagination, Repository Refs, And Workflow Inputs
+
+To close or reopen an issue, pass its `node_id` from `github.create_issue`, `github.get_issue`, or `github.list_issues` as `issue_node_id` to `github.set_issue_state`, together with `state` set to `closed` or `open`. Grant `github:issue-node:{percent-encoded-node-id}`. The token follows that issue across a repository transfer, so issue-node authority is separate from repository-path grants. The host permits only the fixed GraphQL issue state mutation and the signed invocation's node and state. Success returns `issue.node_id`, `issue.number`, and `issue.state`. If the mutation outcome is unknown, check the issue before issuing another change.
 
 To post a conversation comment, invoke `github.add_issue_comment` with `owner`, `repo`, `issue_number`, and `body`. GitHub uses the same endpoint for an issue and a pull request conversation. The write requires `github://{owner}/{repo}/issues/{issue_number}/comments`. A successful receipt matches the requested conversation and Markdown body. Its `comment.id` and `comment.html_url` identify the posted comment. If the outcome is unknown, inspect that conversation before posting again.
 

@@ -52,7 +52,7 @@ fn generate_bound_token_with_resources(
     resources: &[&str],
 ) -> fcp_core::CapabilityToken {
     let cap = match op {
-        "github.create_issue" | "github.add_issue_comment" | "github.create_pull_request" => {
+        "github.create_issue" | "github.add_issue_comment" | "github.set_issue_state" | "github.create_pull_request" => {
             "github.write"
         }
         "github.merge_pull_request" | "github.trigger_workflow" => "github.admin",
@@ -92,7 +92,7 @@ async fn setup_handshake(connector: &mut GitHubConnector, caps: &[&str]) -> Ed25
     let capabilities: Vec<&str> = caps
         .iter()
         .map(|cap| match *cap {
-            "github.create_issue" | "github.add_issue_comment" | "github.create_pull_request" => {
+            "github.create_issue" | "github.add_issue_comment" | "github.set_issue_state" | "github.create_pull_request" => {
                 "github.write"
             }
             "github.merge_pull_request" | "github.trigger_workflow" => "github.admin",
@@ -1375,6 +1375,7 @@ async fn pagination_and_content_schemas_match_manifest_and_introspection() {
         "github.list_workflows",
         "github.get_file_content",
         "github.add_issue_comment",
+        "github.set_issue_state",
     ] {
         let runtime = introspection["operations"]
             .as_array()
@@ -2070,7 +2071,7 @@ async fn lifecycle_introspect_all_operations() {
     for expected in &expected_ops {
         assert!(op_ids.contains(expected), "missing operation: {expected}");
     }
-    assert_eq!(ops.len(), 15);
+    assert_eq!(ops.len(), 16);
 
     for op in ops {
         assert!(
@@ -3408,4 +3409,56 @@ async fn issue_conversation_comment_is_scoped_and_never_replayed_after_uncertain
         );
     }
     server.verify().await;
+}
+
+#[fcp_async_core::test]
+async fn close_and_reopen_a_single_issue_node_and_withhold_inconsistent_receipts() {
+    let provider = MockServer::start().await;
+    let base = provider.uri();
+    let mut connector = GitHubConnector::new();
+    setup_configure(&mut connector, &base).await;
+    let op = "github.set_issue_state";
+    let key = setup_handshake(&mut connector, &[op]).await;
+    let node = "I_fixture+/=";
+    let token = generate_bound_token_with_resources(&key, &connector, op, &["github:issue-node:I_fixture%2B%2F%3D"]);
+    let call = |id: &str, state: &str, grant: &fcp_core::CapabilityToken| json!({
+        "operation": op, "input": {"issue_node_id": id, "state": state}, "capability_token": grant
+    });
+    let repo_only = generate_bound_token_with_resources(&key, &connector, op, &["github://octocat/project/*"]);
+    assert!(connector.handle_invoke(call(node, "closed", &repo_only)).await.is_err());
+    assert!(connector.handle_invoke(call("I_other", "closed", &token)).await.is_err());
+    assert!(connector.handle_invoke(call(node, "all", &token)).await.is_err());
+    assert!(provider.received_requests().await.unwrap().is_empty());
+
+    let query = "mutation SetIssueState($id: ID!, $state: IssueState!) { updateIssue(input: {id: $id, state: $state}) { issue { id number state } } }";
+    for (state, wire) in [("closed","CLOSED"),("open","OPEN")] {
+        let response = json!({"data":{"updateIssue":{"issue":{"id":node,"number":42,"state":wire}}}});
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_json(json!({"query":query,"variables":{"id":node,"state":wire}})))
+            .and(header("authorization", PROVIDER_AUTHORIZATION))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response))
+            .expect(1)
+            .mount(&provider).await;
+        let reply = connector.handle_invoke(call(node, state, &token)).await.unwrap();
+        assert_eq!(reply["issue"], json!({"node_id":node,"number":42,"state":state}));
+    }
+    provider.verify().await;
+    provider.reset().await;
+    for response in [
+        ResponseTemplate::new(503),
+        ResponseTemplate::new(200).set_body_json(json!({"errors":[{"message":"query failed"}]})),
+        ResponseTemplate::new(200).set_body_json(json!({"data":{"updateIssue":{"issue":{"id":node,"number":42,"state":"OPEN"}}}})),
+        ResponseTemplate::new(200).set_body_json(json!({"data":{"updateIssue":{"issue":{"id":"I_other","number":42,"state":"CLOSED"}}}})),
+    ] {
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&provider).await;
+        let error = connector.handle_invoke(call(node, "closed", &token)).await.unwrap_err();
+        assert!(matches!(error, fcp_core::FcpError::External { retryable:false, .. }), "{error:?}");
+        provider.verify().await;
+        provider.reset().await;
+    }
 }
