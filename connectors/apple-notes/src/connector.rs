@@ -154,6 +154,7 @@ impl AppleNotesConnector {
                                 "type": "object",
                                 "properties": {
                                     "id": { "type": "string" },
+                                    "resource_uri": { "type": "string" },
                                     "name": { "type": "string" },
                                     "account_id": { "type": "string" },
                                     "account": { "type": "string" }
@@ -166,9 +167,11 @@ impl AppleNotesConnector {
                                 "type": "object",
                                 "properties": {
                                     "id": { "type": "string" },
+                                    "resource_uri": { "type": "string" },
                                     "title": { "type": "string" },
                                     "folder": { "type": "string" },
-                                    "folder_id": { "type": "string" }
+                                    "folder_id": { "type": "string" },
+                                    "folder_resource_uri": { "type": "string" }
                                 }
                             }
                         }
@@ -214,9 +217,11 @@ impl AppleNotesConnector {
                                 "type": "object",
                                 "properties": {
                                     "id": { "type": "string" },
+                                    "resource_uri": { "type": "string" },
                                     "title": { "type": "string" },
                                     "folder": { "type": "string" },
-                                    "folder_id": { "type": "string" }
+                                    "folder_id": { "type": "string" },
+                                    "folder_resource_uri": { "type": "string" }
                                 }
                             }
                         }
@@ -250,16 +255,18 @@ impl AppleNotesConnector {
                     "type": "object",
                     "required": ["note_id"],
                     "properties": {
-                        "note_id": { "type": "string" }
+                        "note_id": { "type": "string", "minLength": 1 }
                     }
                 }),
                 output_schema: json!({
                     "type": "object",
                     "properties": {
                         "id": { "type": "string" },
+                        "resource_uri": { "type": "string" },
                         "title": { "type": "string" },
                         "folder": { "type": "string" },
                         "folder_id": { "type": "string" },
+                        "folder_resource_uri": { "type": "string" },
                         "body": { "type": "string" }
                     }
                 }),
@@ -302,9 +309,11 @@ impl AppleNotesConnector {
                     "type": "object",
                     "properties": {
                         "id": { "type": "string" },
+                        "resource_uri": { "type": "string" },
                         "title": { "type": "string" },
                         "folder": { "type": "string" },
-                        "folder_id": { "type": "string" }
+                        "folder_id": { "type": "string" },
+                        "folder_resource_uri": { "type": "string" }
                     }
                 }),
                 capability: CapabilityId::from_static(CAP_WRITE),
@@ -336,19 +345,9 @@ impl AppleNotesConnector {
     fn invoke_inner(&self, req: InvokeRequest) -> FcpResult<InvokeResponse> {
         self.base.check_ready()?;
         let verifier = self.verifier.as_ref().ok_or(FcpError::NotHandshaken)?;
-        let required_cap = match req.operation.as_str() {
-            OP_HEALTH | OP_LIST_NOTES | OP_SEARCH_NOTES | OP_GET_NOTE => {
-                CapabilityId::from_static(CAP_READ)
-            }
-            OP_CREATE_NOTE => CapabilityId::from_static(CAP_WRITE),
-            operation => {
-                return Err(FcpError::InvalidRequest {
-                    code: 1004,
-                    message: format!("Unknown operation: {operation}"),
-                });
-            }
-        };
-        verifier.verify_bound(req.capability_token, &required_cap, &req.operation, &[])?;
+        let required_cap = required_capability(req.operation.as_str())?;
+        let resources = operation_resources(req.operation.as_str(), &req.input)?;
+        verifier.verify_bound(req.capability_token, &required_cap, &req.operation, &resources)?;
         let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
         let output = match req.operation.as_str() {
             OP_HEALTH => json!({
@@ -377,14 +376,7 @@ impl AppleNotesConnector {
                     .map_err(|error| error.to_fcp_error())?
             }
             OP_GET_NOTE => {
-                let note_id = req
-                    .input
-                    .get("note_id")
-                    .and_then(|value| value.as_str())
-                    .ok_or_else(|| FcpError::InvalidRequest {
-                        code: 1005,
-                        message: "Missing note_id".into(),
-                    })?;
+                let note_id = note_id(&req.input)?;
                 client
                     .get_note(note_id)
                     .map_err(|error| error.to_fcp_error())?
@@ -589,8 +581,12 @@ impl FcpConnector for AppleNotesConnector {
                 FcpError::NotHandshaken.error_code(),
             ));
         };
+        let resources = match operation_resources(req.operation.as_str(), &req.input) {
+            Ok(resources) => resources,
+            Err(error) => return Ok(SimulateResponse::denied(req.id, error.to_string(), error.error_code())),
+        };
         if let Err(error) =
-            verifier.verify_bound(req.capability_token, &capability, &req.operation, &[])
+            verifier.verify_bound(req.capability_token, &capability, &req.operation, &resources)
         {
             let mut response =
                 SimulateResponse::denied(req.id, error.to_string(), error.error_code());
@@ -599,11 +595,6 @@ impl FcpConnector for AppleNotesConnector {
                     response.with_missing_capabilities(vec![capability.as_str().to_string()]);
             }
             return Ok(response);
-        }
-        if matches!(req.operation.as_str(), OP_LIST_NOTES | OP_CREATE_NOTE)
-            && let Err(error) = folder_selector(&req.input)
-        {
-            return Ok(SimulateResponse::denied(req.id, error.to_string(), error.error_code()));
         }
         if req.check_availability
             && req.operation.as_str() != OP_HEALTH
@@ -624,6 +615,31 @@ impl FcpConnector for AppleNotesConnector {
 
     async fn unsubscribe(&self, _req: UnsubscribeRequest) -> FcpResult<()> {
         Err(FcpError::StreamingNotSupported)
+    }
+}
+
+fn note_id(input: &serde_json::Value) -> FcpResult<&str> {
+    input.get("note_id").and_then(serde_json::Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| FcpError::InvalidRequest {
+            code: 1005,
+            message: "A nonempty note_id is required".into(),
+        })
+}
+
+fn operation_resources(operation: &str, input: &serde_json::Value) -> FcpResult<Vec<String>> {
+    match operation {
+        OP_GET_NOTE => Ok(vec![crate::client::note_resource_uri(note_id(input)?)]),
+        OP_CREATE_NOTE => {
+            let (_, id) = folder_selector(input)?;
+            Ok(id.map(crate::client::folder_resource_uri).into_iter().collect())
+        }
+        OP_LIST_NOTES => {
+            // A folder inventory can contain notes subject to a separate deny rule.
+            folder_selector(input)?;
+            Ok(Vec::new())
+        }
+        _ => Ok(Vec::new()),
     }
 }
 

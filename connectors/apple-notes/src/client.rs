@@ -32,6 +32,14 @@ const TEST_FAKE_ERRORS_OSASCRIPT_PATH: &str = "/tmp/fcp-apple-notes-osascript-e2
 const JSON_PRELUDE: &str = r#"use framework "Foundation"
 use scripting additions
 
+on sameIdentifier(actualId, requestedId)
+  set actualText to current application's NSString's stringWithString:actualId
+  set requestedText to current application's NSString's stringWithString:requestedId
+  set actualBytes to actualText's dataUsingEncoding:(current application's NSUTF8StringEncoding)
+  set requestedBytes to requestedText's dataUsingEncoding:(current application's NSUTF8StringEncoding)
+  return (actualBytes's isEqualToData:requestedBytes) as boolean
+end sameIdentifier
+
 on encodeResult(resultItems)
   set resultData to current application's NSJSONSerialization's dataWithJSONObject:resultItems options:0 |error|:(missing value)
   if resultData is missing value then error "Cannot encode application result"
@@ -51,7 +59,7 @@ on run argv
   tell application "Notes"
     repeat with theAccount in accounts
       repeat with theFolder in folders of theAccount
-        if (requestedId is not "" and (id of theFolder as text) is requestedId) or (requestedId is "" and (requestedFolder is "" or (name of theFolder as text) is requestedFolder)) then
+        if (requestedId is not "" and my sameIdentifier((id of theFolder as text), requestedId)) or (requestedId is "" and (requestedFolder is "" or (name of theFolder as text) is requestedFolder)) then
           set folderId to id of theFolder as text
           set folderName to name of theFolder as text
           set end of matchingFolders to {folderId, folderName, (id of theAccount as text), (name of theAccount as text)}
@@ -91,17 +99,14 @@ const GET_NOTE_SCRIPT: &str = r#"
 on run argv
   set noteId to item 1 of argv
   tell application "Notes"
-    repeat with theAccount in accounts
-      repeat with theFolder in folders of theAccount
-        repeat with theNote in notes of theFolder
-          if (id of theNote as text) is noteId then
-            return my encodeResult({(id of theNote as text), (name of theNote as text), (name of theFolder as text), (body of theNote as text), (id of theFolder as text)})
-          end if
-        end repeat
-      end repeat
-    end repeat
+    set theNote to note id noteId
+    if not (exists theNote) then error "Note not found"
+    set actualId to id of theNote as text
+    if not (my sameIdentifier(actualId, noteId)) then error "Notes returned a different note id"
+    set theFolder to container of theNote
+    if class of theFolder is not folder then error "Note has no folder"
+    return my encodeResult({actualId, (name of theNote as text), (name of theFolder as text), (body of theNote as text), (id of theFolder as text)})
   end tell
-  error "Note not found"
 end run
 "#;
 
@@ -120,7 +125,7 @@ on run argv
       set targetFolder to missing value
       repeat with theAccount in accounts
         repeat with candidate in folders of theAccount
-          if (requestedId is not "" and (id of candidate as text) is requestedId) or (requestedId is "" and (name of candidate as text) is requestedFolder) then
+          if (requestedId is not "" and my sameIdentifier((id of candidate as text), requestedId)) or (requestedId is "" and (name of candidate as text) is requestedFolder) then
             if targetFolder is not missing value then error "Multiple Notes folders match; select a folder_id"
             set targetFolder to contents of candidate
           end if
@@ -128,8 +133,13 @@ on run argv
       end repeat
       if targetFolder is missing value then error "Notes folder was not found"
     end if
+    if requestedId is not "" then
+      if not (my sameIdentifier((id of targetFolder as text), requestedId)) then error "Notes folder id changed"
+    end if
     set createdNote to make new note at targetFolder with properties {name:noteTitle, body:noteBody}
-    return my encodeResult({(id of createdNote as text), (name of createdNote as text), (name of targetFolder as text), (id of targetFolder as text)})
+    set actualFolder to container of createdNote
+    if class of actualFolder is not folder then error "Created note has no folder"
+    return my encodeResult({(id of createdNote as text), (name of createdNote as text), (name of actualFolder as text), (id of actualFolder as text)})
   end tell
 end run
 "#;
@@ -145,6 +155,14 @@ pub struct AppleNotesClient {
     osascript_path: String,
     default_folder: Option<String>,
     subprocess_timeout: Duration,
+}
+
+pub(crate) fn note_resource_uri(id: &str) -> String {
+    format!("apple-notes://note/{}", hex::encode(id.as_bytes()))
+}
+
+pub(crate) fn folder_resource_uri(id: &str) -> String {
+    format!("apple-notes://folder/{}", hex::encode(id.as_bytes()))
 }
 
 impl AppleNotesClient {
@@ -269,6 +287,7 @@ impl AppleNotesClient {
         rows.into_iter()
             .map(|[id, title, folder, folder_id]| json!({
                 "id": id, "title": title, "folder": folder, "folder_id": folder_id,
+                "resource_uri": note_resource_uri(&id), "folder_resource_uri": folder_resource_uri(&folder_id),
             }))
             .collect()
     }
@@ -278,10 +297,16 @@ impl AppleNotesClient {
         Ok(json!({ "notes": Self::note_summaries(rows) }))
     }
 
-    fn parse_folder_inventory(raw: &str) -> AppleNotesResult<Value> {
+    fn parse_folder_inventory(raw: &str, requested_folder: Option<&str>) -> AppleNotesResult<Value> {
         let (folders, notes): (Vec<[String; 4]>, Vec<[String; 4]>) = Self::decode_result(raw)?;
+        if let Some(expected) = requested_folder
+            && (folders.iter().any(|row| row[0] != expected)
+                || notes.iter().any(|row| row[3] != expected))
+        {
+            return Err(AppleNotesError::Parse("Notes returned data from a different folder".into()));
+        }
         let folders: Vec<_> = folders.into_iter().map(|[id, name, account_id, account]| {
-            json!({ "id": id, "name": name, "account_id": account_id, "account": account })
+            json!({ "id": id, "resource_uri": folder_resource_uri(&id), "name": name, "account_id": account_id, "account": account })
         }).collect();
         Ok(json!({ "folders": folders, "notes": Self::note_summaries(notes) }))
     }
@@ -313,7 +338,7 @@ return my encodeResult({collectionCount})"#,
             invocation.args = vec![String::new(), id.to_owned()];
         }
         let raw = self.run_invocation(invocation)?;
-        Self::parse_folder_inventory(&raw)
+        Self::parse_folder_inventory(&raw, folder_id)
     }
 
     pub fn search_notes(&self, query: &str) -> AppleNotesResult<Value> {
@@ -339,6 +364,8 @@ return my encodeResult({collectionCount})"#,
             "folder": folder,
             "body": body,
             "folder_id": folder_id,
+            "resource_uri": note_resource_uri(&id),
+            "folder_resource_uri": folder_resource_uri(&folder_id),
         }))
     }
 
@@ -373,7 +400,10 @@ return my encodeResult({collectionCount})"#,
         if id.is_empty() {
             return Err(AppleNotesError::Parse("Created note has no id".into()));
         }
-        Ok(json!({ "id": id, "title": title, "folder": folder, "folder_id": actual_folder }))
+        Ok(json!({
+            "id": id, "title": title, "folder": folder, "folder_id": actual_folder,
+            "resource_uri": note_resource_uri(&id), "folder_resource_uri": folder_resource_uri(&actual_folder),
+        }))
     }
 }
 
@@ -847,11 +877,17 @@ esac
             [["F1", "Notes", "A1", "Work"], ["F2", "Notes", "A2", "Personal"]],
             [["N2", "Existing", "Notes", "F2"]],
         ]);
-        let inventory = AppleNotesClient::parse_folder_inventory(&raw.to_string()).unwrap();
+        let inventory = AppleNotesClient::parse_folder_inventory(&raw.to_string(), None).unwrap();
         assert_eq!(inventory["folders"][0]["id"], "F1");
+        assert_eq!(inventory["folders"][0]["resource_uri"], "apple-notes://folder/4631");
+        assert_eq!(inventory["notes"][0]["resource_uri"], "apple-notes://note/4e32");
+        assert!(AppleNotesClient::parse_folder_inventory(&raw.to_string(), Some("F2")).is_err());
+        let wrong_note = json!([[["F2", "Notes", "A2", "Personal"]], [["N1", "Other", "Notes", "F1"]]]);
+        assert!(AppleNotesClient::parse_folder_inventory(&wrong_note.to_string(), Some("F2")).is_err());
+        assert!(AppleNotesClient::parse_folder_inventory("[[],[]]", Some("F2")).is_ok());
         assert_eq!(inventory["folders"][1]["account_id"], "A2");
         assert_eq!(inventory["notes"][0]["folder_id"], "F2");
-        assert!(AppleNotesClient::parse_folder_inventory("[[],").is_err());
+        assert!(AppleNotesClient::parse_folder_inventory("[[],", None).is_err());
     }
 
     #[test]
@@ -861,13 +897,26 @@ esac
         let raw = json!([["1", title, folder, "F1"], ["2", "", "Inbox", "F2"]]).to_string();
         assert_eq!(AppleNotesClient::parse_note_summaries(&raw).unwrap(), json!({
             "notes": [
-                {"id": "1", "title": title, "folder": folder, "folder_id": "F1"},
-                {"id": "2", "title": "", "folder": "Inbox", "folder_id": "F2"}
+                {"id": "1", "title": title, "folder": folder, "folder_id": "F1", "resource_uri": "apple-notes://note/31", "folder_resource_uri": "apple-notes://folder/4631"},
+                {"id": "2", "title": "", "folder": "Inbox", "folder_id": "F2", "resource_uri": "apple-notes://note/32", "folder_resource_uri": "apple-notes://folder/4632"}
             ]
         }));
         assert_eq!(AppleNotesClient::parse_note_summaries("[]").unwrap(), json!({"notes": []}));
         for raw in ["", r#"[["1","title","folder"],"#, r#"[["1","title"]]"#] {
             assert!(AppleNotesClient::parse_note_summaries(raw).is_err());
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn real_osascript_compares_provider_ids_literally() {
+        let client = test_client_no_folder();
+        for (left, right, expected) in [("F2", "F2", true), ("F2", "f2", false), ("é", "e\u{301}", false)] {
+            let raw = client.run_checked_invocation(ScriptInvocation {
+                script: "on run argv\nreturn my encodeResult({my sameIdentifier(item 1 of argv, item 2 of argv)})\nend run",
+                args: vec![left.into(), right.into()],
+            }).unwrap();
+            assert_eq!(AppleNotesClient::decode_result::<[bool; 1]>(&raw).unwrap(), [expected]);
         }
     }
 

@@ -5,7 +5,7 @@ min_mesh_version = "2.0.0"
 min_protocol = "fcp2-sym/2.0"
 protocol_features = []
 max_datagram_bytes = 65000
-interface_hash = "blake3-256:fcp.interface.v2:61f33714e5550e231019784ee4dc23225f3c9ba0cdc9d2dbd7e542c80fc7d1ef"
+interface_hash = "blake3-256:fcp.interface.v2:768595a2ddf3add24ceda2cca5352eb6f0616c96b87bf0d6314fb450f45a577d"
 
 [connector]
 id = "fcp.apple-notes"
@@ -138,6 +138,9 @@ type = "object"
 [provides.operations."apple_notes.list_notes".output_schema.properties.folders.items.properties.id]
 type = "string"
 
+[provides.operations."apple_notes.list_notes".output_schema.properties.folders.items.properties.resource_uri]
+type = "string"
+
 [provides.operations."apple_notes.list_notes".output_schema.properties.folders.items.properties.name]
 type = "string"
 
@@ -156,6 +159,9 @@ type = "object"
 [provides.operations."apple_notes.list_notes".output_schema.properties.notes.items.properties.id]
 type = "string"
 
+[provides.operations."apple_notes.list_notes".output_schema.properties.notes.items.properties.resource_uri]
+type = "string"
+
 [provides.operations."apple_notes.list_notes".output_schema.properties.notes.items.properties.title]
 type = "string"
 
@@ -163,6 +169,9 @@ type = "string"
 type = "string"
 
 [provides.operations."apple_notes.list_notes".output_schema.properties.notes.items.properties.folder_id]
+type = "string"
+
+[provides.operations."apple_notes.list_notes".output_schema.properties.notes.items.properties.folder_resource_uri]
 type = "string"
 
 [provides.operations."apple_notes.list_notes".ai_hints]
@@ -219,6 +228,9 @@ type = "object"
 [provides.operations."apple_notes.search_notes".output_schema.properties.notes.items.properties.id]
 type = "string"
 
+[provides.operations."apple_notes.search_notes".output_schema.properties.notes.items.properties.resource_uri]
+type = "string"
+
 [provides.operations."apple_notes.search_notes".output_schema.properties.notes.items.properties.title]
 type = "string"
 
@@ -226,6 +238,9 @@ type = "string"
 type = "string"
 
 [provides.operations."apple_notes.search_notes".output_schema.properties.notes.items.properties.folder_id]
+type = "string"
+
+[provides.operations."apple_notes.search_notes".output_schema.properties.notes.items.properties.folder_resource_uri]
 type = "string"
 
 [provides.operations."apple_notes.search_notes".ai_hints]
@@ -269,11 +284,15 @@ type = "object"
 
 [provides.operations."apple_notes.get_note".input_schema.properties.note_id]
 type = "string"
+minLength = 1
 
 [provides.operations."apple_notes.get_note".output_schema]
 type = "object"
 
 [provides.operations."apple_notes.get_note".output_schema.properties.id]
+type = "string"
+
+[provides.operations."apple_notes.get_note".output_schema.properties.resource_uri]
 type = "string"
 
 [provides.operations."apple_notes.get_note".output_schema.properties.title]
@@ -283,6 +302,9 @@ type = "string"
 type = "string"
 
 [provides.operations."apple_notes.get_note".output_schema.properties.folder_id]
+type = "string"
+
+[provides.operations."apple_notes.get_note".output_schema.properties.folder_resource_uri]
 type = "string"
 
 [provides.operations."apple_notes.get_note".output_schema.properties.body]
@@ -348,6 +370,9 @@ type = "object"
 [provides.operations."apple_notes.create_note".output_schema.properties.id]
 type = "string"
 
+[provides.operations."apple_notes.create_note".output_schema.properties.resource_uri]
+type = "string"
+
 [provides.operations."apple_notes.create_note".output_schema.properties.title]
 type = "string"
 
@@ -355,6 +380,9 @@ type = "string"
 type = "string"
 
 [provides.operations."apple_notes.create_note".output_schema.properties.folder_id]
+type = "string"
+
+[provides.operations."apple_notes.create_note".output_schema.properties.folder_resource_uri]
 type = "string"
 
 [provides.operations."apple_notes.create_note".ai_hints]

@@ -27,6 +27,7 @@ const CONNECTOR_ID: &str = "fcp.apple-notes";
 const OP_HEALTH: &str = "apple_notes.health";
 const OP_LIST_NOTES: &str = "apple_notes.list_notes";
 const OP_SEARCH_NOTES: &str = "apple_notes.search_notes";
+const OP_GET_NOTE: &str = "apple_notes.get_note";
 const OP_CREATE_NOTE: &str = "apple_notes.create_note";
 
 const CAP_READ: &str = "apple_notes.read";
@@ -206,6 +207,37 @@ async fn capability_zone_instance_and_missing_instance_denials_are_explicit() {
         missing_instance,
         FcpError::MissingField { field } if field.contains("instance_id")
     ));
+}
+
+#[fcp_async_core::runtime::test]
+async fn note_and_folder_grants_follow_the_stable_selector() {
+    let instance = make_instance_id("resources");
+    let (connector, signing_key) = configure_and_handshake(&instance).await;
+    let zone = ZoneId::private();
+    let note = "apple-notes://note/412f2a";
+    let folder = "apple-notes://folder/4632";
+    for (op, cap, resource, input, allowed) in [
+        (OP_GET_NOTE, CAP_READ, note, json!({"note_id":"A/*"}), true),
+        (OP_GET_NOTE, CAP_READ, note, json!({"note_id":"A/note"}), false),
+        (OP_GET_NOTE, CAP_READ, folder, json!({"note_id":"F2"}), false),
+        (OP_LIST_NOTES, CAP_READ, folder, json!({"folder_id":"F2"}), false),
+        (OP_LIST_NOTES, CAP_READ, folder, json!({"folder_id":"f2"}), false),
+        (OP_LIST_NOTES, CAP_READ, folder, json!({"folder":"F2"}), false),
+        (OP_LIST_NOTES, CAP_READ, folder, json!({}), false),
+        (OP_SEARCH_NOTES, CAP_READ, note, json!({"query":"A/*"}), false),
+        (OP_CREATE_NOTE, CAP_WRITE, folder, json!({"title":"X","body":"","folder_id":"F2"}), true),
+        (OP_CREATE_NOTE, CAP_WRITE, folder, json!({"title":"X","body":"","folder":"F2"}), false),
+    ] {
+        let token = || scoped_token(&signing_key, &instance, op, cap, &zone, resource);
+        let result = connector.simulate(SimulateRequest::new(
+            connector.id().clone(), OperationId::from_static(op), zone.clone(), input.clone(), token(),
+        )).await.expect("simulate");
+        assert_eq!(result.would_succeed, allowed, "{op} with {input}");
+        if !allowed {
+            let result = connector.invoke(invoke_request(connector.id(), op, &zone, input, token())).await;
+            assert!(matches!(result, Err(FcpError::ResourceNotAllowed { .. })), "{op}");
+        }
+    }
 }
 
 #[fcp_async_core::runtime::test]
@@ -525,9 +557,20 @@ fn valid_token(
     capability: &'static str,
     zone_id: &ZoneId,
 ) -> CapabilityToken {
+    scoped_token(signing_key, instance_id, operation, capability, zone_id, "*")
+}
+
+fn scoped_token(
+    signing_key: &Ed25519SigningKey,
+    instance_id: &InstanceId,
+    operation: &'static str,
+    capability: &'static str,
+    zone_id: &ZoneId,
+    resource: &str,
+) -> CapabilityToken {
     let now = Utc::now();
     let constraints = CapabilityConstraints {
-        resource_allow: vec!["*".into()],
+        resource_allow: vec![resource.into()],
         ..Default::default()
     };
     let mut cbor = Vec::new();

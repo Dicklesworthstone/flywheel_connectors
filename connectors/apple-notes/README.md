@@ -50,8 +50,9 @@ Important runtime truths the contract preserves:
 - `self_check()` reports degraded when not configured, failed on non-macOS platforms, and otherwise returns ok with an Automation permission hint. It does not touch Notes.app.
 - Runtime `invoke()` uses the FCP `InvokeRequest` shape: `operation`, `input`, and `capability_token`.
 - Runtime `invoke()` requires configured and handshaken base state and verifies a bound capability token for the operation capability.
-- Runtime capability verification currently passes an empty resource URI list for all Apple Notes operations.
-- Runtime `simulate()` validates known operation, configured state, handshake state, and bound capability token. It does not validate full input schema, macOS platform availability, Notes.app availability, or Automation permission.
+- Inventory returns a `resource_uri` for each note and folder. Every note summary or full note also includes its `folder_resource_uri`. Notes use `apple-notes://note/<hex>` and folders use `apple-notes://folder/<hex>`, with lowercase hex encoding of the UTF-8 identifier.
+- `get_note` accepts a grant scoped to its exact note URI. Supply an explicit stable `folder_id` to use a folder-scoped grant for `create_note`. List and search return collections of notes and require unrestricted resource access, including when a folder filter is supplied.
+- Simulation checks the operation, configuration, handshake, capability and stable resource selectors. Setting `check_availability` also checks platform support.
 - Runtime `shutdown()` clears config, client, verifier, configured state, and handshaken state.
 - Runtime `subscribe()` and `unsubscribe()` are unsupported.
 
@@ -80,9 +81,7 @@ Process and parsing behavior:
 - `get_note` rejects an empty or whitespace-only `note_id` before subprocess launch.
 - `create_note` rejects an empty or whitespace-only `title` before subprocess launch.
 - `create_note` does not reject an empty body.
-- Note summary output is parsed from tab-separated lines into `{ "notes": [...] }`.
-- Note body output is parsed from four newline-separated fields using a split that preserves the remaining body text.
-- The connector does not escape tabs in note IDs, titles, or folder names.
+- Notes returns JSON arrays for summaries, folders, and full note contents.
 
 ## Drift Visible In This Checkout
 
@@ -93,16 +92,13 @@ This README documents runtime truth and keeps current drift visible:
 - Runtime has no network capability and intentionally does not call iCloud or any Apple web service.
 - Runtime `health()` can report ready on non-macOS after configuration because platform failure is checked by `doctor()`, `self_check()`, and actual client operations.
 - `self_check()` does not verify that Notes.app can be automated; it only returns the Automation permission hint on macOS.
-- `simulate()` does not validate required input fields, blank string constraints, platform support, app availability, or Automation permission.
-- Runtime capability verification does not bind folders, note IDs, note titles, or account names as resource URIs.
 - The manifest and introspection expose only a note creation write. There is no edit, move, delete, tag, lock/unlock, attachment, folder creation, or sharing operation.
 - The Notes body returned by AppleScript can include Notes app formatting artifacts or HTML-like content depending on the app's scripting behavior.
-- Folder selection is by display folder name only. Duplicate folder names across accounts are not disambiguated.
 - The connector lists folders inside every account, but it does not expose account selection.
 - `InvokeRequest.deadline_ms` is not used to shorten the `osascript` timeout.
 - No dedicated tracked verification shell script exists for this connector.
 
-A follow-up parity bead should decide whether to expose account-aware folder targeting, add resource URI binding for notes/folders, make simulation validate input and platform state, surface Automation permission failure more explicitly, consider a safe note-update path if needed, and reconcile the manifest's `system.exec` prohibition with the intentional bounded `osascript` carveout in a machine-checkable way.
+A follow-up parity bead should decide whether to consider a safe note-update path if needed, and reconcile the manifest's `system.exec` prohibition with the intentional bounded `osascript` carveout in a machine-checkable way.
 
 ## First-Slice Scope
 
@@ -111,7 +107,7 @@ The current Apple Notes README slice documents the existing runtime surface:
 - macOS-local `osascript` configuration and canonical binary enforcement
 - Note listing, search, get, and create operations
 - Local health, doctor, self-check, introspection, simulate, invoke, subscribe, unsubscribe, and shutdown behavior
-- Capability-token verification and current empty resource-URI binding
+- Capability-token verification for note and folder selectors
 - Static-script and argv behavior for user values
 - Bounded subprocess timeout, kill, stdout/stderr cap, and process-error behavior
 - Runtime/manifest/platform drift around the subprocess carveout, Automation permission, account/folder ambiguity, simulation, deadlines, and unsupported Notes features
