@@ -7,11 +7,11 @@
 //! expiry / stderr-truncation contract.
 
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::bounded_subprocess::{self, BoundedOutput, run_with_timeout};
+use crate::bounded_subprocess::{self, BoundedOutput, InvocationBudget, run_with_budget};
 use crate::error::{AppleRemindersError, AppleRemindersResult};
 use crate::types::AppleRemindersConfig;
 
@@ -181,6 +181,7 @@ pub struct AppleRemindersClient {
     osascript_path: String,
     default_list: Option<String>,
     subprocess_timeout: Duration,
+    request_budget: Option<InvocationBudget>,
 }
 
 fn decode_result<T: serde::de::DeserializeOwned>(raw: &str) -> AppleRemindersResult<T> {
@@ -330,7 +331,24 @@ impl AppleRemindersClient {
             osascript_path: config.osascript_path.clone(),
             default_list: config.default_list.clone(),
             subprocess_timeout: Duration::from_secs(config.subprocess_timeout_secs),
+            request_budget: None,
         })
+    }
+
+    pub(crate) fn for_invocation(&self, started: Instant, deadline_ms: Option<u64>) -> AppleRemindersResult<Self> {
+        let mut client = self.clone();
+        client.request_budget = deadline_ms.map(|ms| InvocationBudget::new(started, ms));
+        client.check_deadline(false)?;
+        Ok(client)
+    }
+
+    pub(crate) fn check_deadline(&self, dispatched: bool) -> AppleRemindersResult<()> {
+        if self.request_budget.is_some_and(|budget| budget.remaining().is_zero()) {
+            return Err(map_subprocess_error(
+                bounded_subprocess::SubprocessError::InvocationExpired { dispatched },
+            ));
+        }
+        Ok(())
     }
 
     fn ensure_supported() -> AppleRemindersResult<()> {
@@ -397,7 +415,8 @@ impl AppleRemindersClient {
     fn run_checked_invocation(&self, invocation: ScriptInvocation) -> AppleRemindersResult<String> {
         let command = self.build_command(invocation);
         let output: BoundedOutput =
-            run_with_timeout(command, self.subprocess_timeout).map_err(map_subprocess_error)?;
+            run_with_budget(command, self.subprocess_timeout, self.request_budget)
+                .map_err(map_subprocess_error)?;
         if !output.status.success() {
             return Err(AppleRemindersError::Process(
                 String::from_utf8_lossy(&output.stderr).trim().to_string(),
@@ -557,6 +576,12 @@ return my encodeResult({collectionCount})"#,
 /// of truth for what counts as a timeout vs a process-launch error.
 fn map_subprocess_error(err: bounded_subprocess::SubprocessError) -> AppleRemindersError {
     match err {
+        bounded_subprocess::SubprocessError::InvocationExpired { dispatched: false } => {
+            AppleRemindersError::DeadlineBeforeDispatch
+        }
+        bounded_subprocess::SubprocessError::InvocationExpired { dispatched: true } => {
+            AppleRemindersError::DeadlineAfterDispatch
+        }
         bounded_subprocess::SubprocessError::Spawn(msg)
         | bounded_subprocess::SubprocessError::Wait(msg) => AppleRemindersError::Process(msg),
         bounded_subprocess::SubprocessError::Timeout { timeout_secs } => {
@@ -606,6 +631,7 @@ mod tests {
             osascript_path: path.into(),
             default_list: Some("Personal".into()),
             subprocess_timeout: Duration::from_secs(timeout_secs),
+            request_budget: None,
         }
     }
 
@@ -1123,6 +1149,26 @@ end run"#,
     fn complete_rejects_empty_id() {
         let err = client_with_list().complete_reminder("  ");
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn deadline_belongs_to_one_invocation() {
+        let configured = client_with_list();
+        let expired = Instant::now() - Duration::from_secs(1);
+        assert!(matches!(
+            configured.for_invocation(expired, Some(5)),
+            Err(AppleRemindersError::DeadlineBeforeDispatch)
+        ));
+        let after_launch = map_subprocess_error(
+            bounded_subprocess::SubprocessError::InvocationExpired { dispatched: true },
+        );
+        assert!(matches!(
+            after_launch.to_fcp_error(),
+            fcp_prelude::FcpError::External { retryable: false, message, .. }
+                if message.contains("after osascript was launched")
+        ));
+        assert!(configured.for_invocation(expired, None).is_ok());
+        assert!(configured.for_invocation(Instant::now(), Some(u64::MAX)).is_ok());
     }
 
     #[test]

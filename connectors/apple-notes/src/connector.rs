@@ -343,12 +343,18 @@ impl AppleNotesConnector {
     }
 
     fn invoke_inner(&self, req: InvokeRequest) -> FcpResult<InvokeResponse> {
+        let started = Instant::now();
         self.base.check_ready()?;
         let verifier = self.verifier.as_ref().ok_or(FcpError::NotHandshaken)?;
         let required_cap = required_capability(req.operation.as_str())?;
         let resources = operation_resources(req.operation.as_str(), &req.input)?;
         verifier.verify_bound(req.capability_token, &required_cap, &req.operation, &resources)?;
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
+        let client = self
+            .client
+            .as_ref()
+            .ok_or(FcpError::NotConfigured)?
+            .for_invocation(started, req.deadline_ms)
+            .map_err(|error| error.to_fcp_error())?;
         let output = match req.operation.as_str() {
             OP_HEALTH => json!({
                 "status": if cfg!(target_os = "macos") { "ok" } else { "unsupported_platform" },
@@ -410,6 +416,9 @@ impl AppleNotesConnector {
                 });
             }
         };
+        client
+            .check_deadline(req.operation.as_str() != OP_HEALTH)
+            .map_err(|error| error.to_fcp_error())?;
         Ok(InvokeResponse::ok(req.id, output))
     }
 }
@@ -775,29 +784,38 @@ mod tests {
             .await
             .expect("handshake should succeed");
         let instance_id = connector.base.instance_id.clone();
+        let request = InvokeRequest {
+            r#type: "invoke".into(),
+            id: RequestId::new("notes-health"),
+            connector_id: ConnectorId::from_static("fcp.apple-notes"),
+            operation: OperationId::from_static(OP_HEALTH),
+            zone_id: ZoneId::private(),
+            input: json!({}),
+            capability_token: capability_token(
+                &signing_key,
+                instance_id.as_str(),
+                CAP_READ,
+                OP_HEALTH,
+            ),
+            holder_proof: None,
+            context: None,
+            idempotency_key: None,
+            lease_seq: None,
+            deadline_ms: None,
+            correlation_id: None,
+            provenance: None,
+            approval_tokens: Vec::new(),
+        };
+        let mut expired = request.clone();
+        expired.deadline_ms = Some(0);
+        let error = connector.invoke(expired).await.expect_err("expired request");
+        assert!(matches!(
+            error,
+            FcpError::External { ref message, retryable: false, .. }
+                if message.contains("before osascript was launched")
+        ));
         let response = connector
-            .invoke(InvokeRequest {
-                r#type: "invoke".into(),
-                id: RequestId::new("notes-health"),
-                connector_id: ConnectorId::from_static("fcp.apple-notes"),
-                operation: OperationId::from_static(OP_HEALTH),
-                zone_id: ZoneId::private(),
-                input: json!({}),
-                capability_token: capability_token(
-                    &signing_key,
-                    instance_id.as_str(),
-                    CAP_READ,
-                    OP_HEALTH,
-                ),
-                holder_proof: None,
-                context: None,
-                idempotency_key: None,
-                lease_seq: None,
-                deadline_ms: None,
-                correlation_id: None,
-                provenance: None,
-                approval_tokens: Vec::new(),
-            })
+            .invoke(request)
             .await
             .expect("health should succeed");
         let result = response.result.expect("result");

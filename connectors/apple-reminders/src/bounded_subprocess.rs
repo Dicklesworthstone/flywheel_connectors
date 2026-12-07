@@ -1,52 +1,37 @@
-//! Bounded subprocess runner for `osascript` invocations.
-//!
-//! Bead: `flywheel_connectors-krxpn` (H.1 production hardening). The
-//! Apple Notes connector historically called
-//! `Command::new(...).output()` with no kill/timeout boundary — a
-//! hung Notes `AppleEvent` could pin the connector indefinitely. This
-//! module ships the bounded runner that:
-//!
-//!   * Spawns the child with `stdin = null` (the script cannot block
-//!     waiting for input) and piped stdout/stderr.
-//!   * Drains stdout/stderr concurrently in worker threads with a
-//!     bounded read cap (per [`MAX_OUTPUT_BYTES`]) so the pipes
-//!     cannot fill up and cause the child to deadlock waiting for
-//!     the parent to read.
-//!   * Polls [`std::process::Child::try_wait`] with a 50 ms cadence
-//!     against a deadline. On expiry, calls [`Child::kill`](std::process::Child::kill) and
-//!     surfaces [`SubprocessError::Timeout`].
-//!   * Truncates stderr to a documented byte cap to keep error
-//!     messages bounded even when the child is verbose.
-//!
-//! ## Why polling vs blocking
-//!
-//! `wait_with_output()` is the one-shot blocking call but offers no
-//! deadline. Adding the `wait_timeout` crate would solve this, but
-//! introduces a workspace-level dep for two connectors. The 50 ms
-//! polling cadence is empirically fine for human-interactive `AppleEvents`
-//! (osascript invocations are typically 10-200 ms). For sub-millisecond-
-//! latency-sensitive use this would matter; for desktop-automation it
-//! does not.
+//! Run osascript within the shorter of its subprocess timeout and invocation budget.
+//! Output capture and child completion share that deadline.
 
-use std::io::Read;
-use std::process::{Command, ExitStatus, Stdio};
-use std::thread;
+use std::process::{Command, ExitStatus};
 use std::time::{Duration, Instant};
 
-/// Maximum bytes captured from each of stdout / stderr. Larger output
-/// is silently truncated to keep error log lines bounded and to
-/// prevent a verbose child from triggering OOM in the parent. 1 MiB
-/// per stream is generous for `osascript` (typical output is < 10 KB).
+/// Maximum bytes retained per output stream.
 pub const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
-
-/// Polling cadence for [`Child::try_wait`](std::process::Child::try_wait). Lower → tighter timeout
-/// resolution + more wakeups; higher → coarser deadline rounding.
-/// 50 ms is a good balance for desktop-automation latencies.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Output captured from a bounded subprocess invocation. Mirrors
-/// `std::process::Output` but with truncated stdout/stderr per
-/// [`MAX_OUTPUT_BYTES`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InvocationBudget {
+    start: Instant,
+    limit: Duration,
+}
+
+impl InvocationBudget {
+    pub(crate) const fn new(start: Instant, limit_ms: u64) -> Self {
+        Self {
+            start,
+            limit: Duration::from_millis(limit_ms),
+        }
+    }
+
+    pub(crate) fn remaining(self) -> Duration {
+        self.remaining_at(Instant::now())
+    }
+
+    fn remaining_at(self, now: Instant) -> Duration {
+        self.limit
+            .saturating_sub(now.saturating_duration_since(self.start))
+    }
+}
+
 #[derive(Debug)]
 pub struct BoundedOutput {
     pub status: ExitStatus,
@@ -54,115 +39,189 @@ pub struct BoundedOutput {
     pub stderr: Vec<u8>,
 }
 
-/// Error variants from the bounded subprocess runner. Translation
-/// to connector-facing errors lives at the call-site (see
-/// `map_subprocess_error` in `client.rs`).
 #[derive(Debug)]
 pub enum SubprocessError {
-    /// `Command::spawn()` failed (binary missing, permission
-    /// denied, etc).
     Spawn(String),
-    /// Polling for completion or collecting drain-thread output
-    /// failed.
     Wait(String),
-    /// Wall-clock deadline elapsed before the child exited. The
-    /// child has been sent SIGKILL (or platform equivalent) before
-    /// this error returns.
     Timeout { timeout_secs: u64 },
+    InvocationExpired { dispatched: bool },
 }
 
-/// Run `command` to completion under a wall-clock `timeout`.
-///
-/// Closes stdin (the script cannot read input), pipes and bounds
-/// stdout/stderr to [`MAX_OUTPUT_BYTES`], polls for completion at
-/// [`POLL_INTERVAL`] until either the child exits or the deadline
-/// fires.
-///
-/// On deadline expiry, the child is killed (best-effort
-/// [`Child::kill`](std::process::Child::kill) + [`Child::wait`](std::process::Child::wait)) and
-/// [`SubprocessError::Timeout`] returns. The drain threads are
-/// joined unconditionally so no resources leak across timeouts.
-///
-/// # Errors
-///
-/// Returns [`SubprocessError::Spawn`] if [`Command::spawn`] fails,
-/// [`SubprocessError::Timeout`] if the deadline expires,
-/// [`SubprocessError::Wait`] if polling itself errors.
+#[cfg(test)]
 pub fn run_with_timeout(
-    mut command: Command,
+    command: Command,
     timeout: Duration,
 ) -> Result<BoundedOutput, SubprocessError> {
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| SubprocessError::Spawn(e.to_string()))?;
+    run_with_budget(command, timeout, None)
+}
 
-    // Take ownership of the pipes BEFORE the polling loop so the
-    // drain threads can run concurrently with the wait loop. If we
-    // left them attached to `child` and called `try_wait` repeatedly
-    // without draining, a verbose child could fill the pipe buffers
-    // and block forever on its own writes.
-    let stdout_pipe = child
-        .stdout
-        .take()
-        .ok_or_else(|| SubprocessError::Spawn("stdout pipe missing after spawn".into()))?;
-    let stderr_pipe = child
-        .stderr
-        .take()
-        .ok_or_else(|| SubprocessError::Spawn("stderr pipe missing after spawn".into()))?;
+#[cfg(not(unix))]
+pub(crate) fn run_with_budget(
+    _command: Command,
+    _timeout: Duration,
+    request: Option<InvocationBudget>,
+) -> Result<BoundedOutput, SubprocessError> {
+    if request.is_some_and(|budget| budget.remaining().is_zero()) {
+        return Err(SubprocessError::InvocationExpired { dispatched: false });
+    }
+    Err(SubprocessError::Spawn(
+        "Apple automation requires macOS".into(),
+    ))
+}
 
-    let stdout_thread = thread::spawn(move || drain_to_cap(stdout_pipe));
-    let stderr_thread = thread::spawn(move || drain_to_cap(stderr_pipe));
+#[cfg(unix)]
+use std::io::{self, Read};
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+#[cfg(unix)]
+use std::process::{Child, Stdio};
 
-    let timeout_secs = timeout.as_secs();
-    let deadline = Instant::now() + timeout;
+/// Nonblocking capture lets us close our descriptors immediately at expiry,
+/// including when a descendant inherits the writer after its parent exits.
+#[cfg(unix)]
+struct Capture {
+    stream: UnixStream,
+    bytes: Vec<u8>,
+    eof: bool,
+}
 
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let stdout = stdout_thread.join().unwrap_or_default();
-                let stderr = stderr_thread.join().unwrap_or_default();
-                return Ok(BoundedOutput {
-                    status,
-                    stdout,
-                    stderr,
-                });
+#[cfg(unix)]
+impl Capture {
+    fn open() -> io::Result<(Self, Stdio)> {
+        let (reader, writer) = UnixStream::pair()?;
+        reader.set_nonblocking(true)?;
+        Ok((
+            Self {
+                stream: reader,
+                bytes: Vec::new(),
+                eof: false,
+            },
+            Stdio::from(OwnedFd::from(writer)),
+        ))
+    }
+
+    /// Read one chunk per turn so a continuously writing stream cannot starve
+    /// either the other stream or the deadline check. Discard excess bytes
+    /// while draining so a verbose producer can still finish successfully.
+    fn read_chunk(&mut self) -> io::Result<bool> {
+        if self.eof {
+            return Ok(false);
+        }
+        let mut chunk = [0; 16384];
+        match self.stream.read(&mut chunk) {
+            Ok(0) => {
+                self.eof = true;
+                Ok(false)
             }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    // Best-effort kill + reap. Errors here are not
-                    // surfaced — the timeout is the primary failure
-                    // signal; child cleanup is housekeeping.
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = stdout_thread.join();
-                    let _ = stderr_thread.join();
-                    return Err(SubprocessError::Timeout { timeout_secs });
-                }
-                thread::sleep(POLL_INTERVAL);
+            Ok(n) => {
+                let keep = n.min(MAX_OUTPUT_BYTES - self.bytes.len());
+                self.bytes.extend_from_slice(&chunk[..keep]);
+                Ok(true)
             }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = stdout_thread.join();
-                let _ = stderr_thread.join();
-                return Err(SubprocessError::Wait(e.to_string()));
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(false)
             }
+            Err(e) => Err(e),
         }
     }
 }
 
-/// Read up to [`MAX_OUTPUT_BYTES`] from `pipe`, returning the bytes
-/// captured. Excess bytes are discarded silently — the upstream
-/// connector error logging documents that stderr is bounded.
-fn drain_to_cap<R: Read>(mut pipe: R) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(4096);
-    let _ = (&mut pipe)
-        .take(MAX_OUTPUT_BYTES as u64)
-        .read_to_end(&mut buf);
-    buf
+#[cfg(unix)]
+fn stop_child(mut child: Child) {
+    let _ = child.kill();
+    // Reap a terminated child promptly. Never wait on the caller's thread
+    // for the OS to finish delivering a signal.
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn run_with_budget(
+    mut command: Command,
+    timeout: Duration,
+    request: Option<InvocationBudget>,
+) -> Result<BoundedOutput, SubprocessError> {
+    let start = Instant::now();
+    let limiting_request = request.filter(|budget| budget.remaining_at(start) <= timeout);
+    let timer = limiting_request.unwrap_or(InvocationBudget {
+        start,
+        limit: timeout,
+    });
+    let check_time = |dispatched| {
+        let remaining = timer.remaining();
+        if !remaining.is_zero() {
+            Ok(remaining)
+        } else if limiting_request.is_some() {
+            Err(SubprocessError::InvocationExpired { dispatched })
+        } else {
+            Err(SubprocessError::Timeout {
+                timeout_secs: timeout.as_secs(),
+            })
+        }
+    };
+
+    check_time(false)?;
+    let (mut stdout, child_stdout) =
+        Capture::open().map_err(|e| SubprocessError::Spawn(e.to_string()))?;
+    let (mut stderr, child_stderr) =
+        Capture::open().map_err(|e| SubprocessError::Spawn(e.to_string()))?;
+    command
+        .stdin(Stdio::null())
+        .stdout(child_stdout)
+        .stderr(child_stderr);
+    check_time(false)?;
+    let mut child = command
+        .spawn()
+        .map_err(|e| SubprocessError::Spawn(e.to_string()))?;
+    drop(command); // Close the parent's copies of the write descriptors.
+
+    let mut status = None;
+    let result = (|| {
+        loop {
+            check_time(true)?;
+            let stdout_progress = stdout
+                .read_chunk()
+                .map_err(|e| SubprocessError::Wait(e.to_string()))?;
+            let stderr_progress = stderr
+                .read_chunk()
+                .map_err(|e| SubprocessError::Wait(e.to_string()))?;
+            if status.is_none() {
+                status = child
+                    .try_wait()
+                    .map_err(|e| SubprocessError::Wait(e.to_string()))?;
+            }
+            let remaining = check_time(true)?;
+            if let Some(status) = status
+                && stdout.eof
+                && stderr.eof
+            {
+                return Ok(BoundedOutput {
+                    status,
+                    stdout: stdout.bytes,
+                    stderr: stderr.bytes,
+                });
+            }
+            if !stdout_progress && !stderr_progress {
+                // Poll sooner for a short budget to collect prompt receipts.
+                let pause = (remaining / 4).clamp(Duration::from_millis(1), POLL_INTERVAL);
+                std::thread::sleep(pause.min(remaining));
+            }
+        }
+    })();
+    if result.is_err() && status.is_none() {
+        stop_child(child);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -170,12 +229,6 @@ mod tests {
     use super::*;
     use std::process::Command;
 
-    /// Helper: command that sleeps for `secs` seconds. Direct sleep
-    /// invocation (NOT `sh -c "sleep ..."`) so killing the child
-    /// kills the actual sleep process — under a shell wrapper the
-    /// orphaned sleep keeps holding the inherited pipes after the
-    /// shell exits, which would block our drain threads. Production
-    /// `osascript` is invoked directly so this fidelity matters.
     fn sleep_command(secs: u64) -> Command {
         let mut cmd = Command::new("/bin/sleep");
         cmd.arg(format!("{secs}"));
@@ -240,35 +293,20 @@ mod tests {
 
     #[test]
     fn stdout_is_truncated_at_cap() {
-        // Generate output well over 1 MiB and confirm it gets capped.
-        // Using yes is too slow / unbounded for tests; use a
-        // tightly-bounded printf instead.
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-c").arg(format!(
-            "printf '%.0sa' $(seq 1 {})",
-            MAX_OUTPUT_BYTES + 1024
-        ));
-        let out = run_with_timeout(cmd, Duration::from_secs(10)).expect("printf completes");
-        assert!(
-            out.stdout.len() <= MAX_OUTPUT_BYTES,
-            "stdout grew to {} bytes, exceeding cap {MAX_OUTPUT_BYTES}",
-            out.stdout.len()
-        );
+        let mut cmd = Command::new("/bin/dd");
+        cmd.args(["if=/dev/zero", "bs=65536", "count=17"]);
+        let out = run_with_timeout(cmd, Duration::from_secs(10)).expect("dd completes");
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), MAX_OUTPUT_BYTES);
     }
 
     #[test]
     fn stderr_is_truncated_at_cap() {
         let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-c").arg(format!(
-            "printf '%.0se' $(seq 1 {}) >&2",
-            MAX_OUTPUT_BYTES + 1024
-        ));
-        let out = run_with_timeout(cmd, Duration::from_secs(10)).expect("printf completes");
-        assert!(
-            out.stderr.len() <= MAX_OUTPUT_BYTES,
-            "stderr grew to {} bytes, exceeding cap {MAX_OUTPUT_BYTES}",
-            out.stderr.len()
-        );
+        cmd.args(["-c", "exec /bin/dd if=/dev/zero bs=65536 count=17 >&2"]);
+        let out = run_with_timeout(cmd, Duration::from_secs(10)).expect("dd completes");
+        assert!(out.status.success());
+        assert_eq!(out.stderr.len(), MAX_OUTPUT_BYTES);
     }
 
     #[test]
@@ -288,10 +326,6 @@ mod tests {
 
     #[test]
     fn timeout_zero_seconds_treated_as_immediate_deadline() {
-        // Edge case: zero-second timeout. The runner spawns then
-        // checks the deadline — the child may or may not have
-        // finished depending on race. We accept either Timeout OR
-        // success for trivially-fast commands.
         let result = run_with_timeout(echo_command("x"), Duration::from_secs(0));
         let accepted_zero_timeout_outcome = match result {
             Ok(out) => out.status.success(),
@@ -302,16 +336,70 @@ mod tests {
     }
 
     #[test]
-    fn drain_to_cap_caps_at_max_bytes_exactly() {
-        let big = vec![b'x'; MAX_OUTPUT_BYTES + 4096];
-        let captured = drain_to_cap(big.as_slice());
-        assert_eq!(captured.len(), MAX_OUTPUT_BYTES);
+    fn expired_invocation_never_starts_command() {
+        let marker =
+            std::env::temp_dir().join(format!("fcp-expired-invocation-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let mut command = Command::new("/usr/bin/touch");
+        command.arg(&marker);
+        let start = Instant::now() - Duration::from_secs(1);
+        let budget = InvocationBudget::new(start, 50);
+        assert!(budget.remaining().is_zero());
+        let err = run_with_budget(command, Duration::from_secs(10), Some(budget)).unwrap_err();
+        assert!(matches!(
+            err,
+            SubprocessError::InvocationExpired { dispatched: false }
+        ));
+        assert!(!marker.exists());
     }
 
     #[test]
-    fn drain_to_cap_returns_short_input_unchanged() {
-        let small = b"hello world";
-        let captured = drain_to_cap(small.as_slice());
-        assert_eq!(captured.as_slice(), small);
+    fn deadline_after_dispatch_kills_the_child() {
+        let budget = InvocationBudget::new(Instant::now(), 150);
+        let err =
+            run_with_budget(sleep_command(5), Duration::from_secs(10), Some(budget)).unwrap_err();
+        assert!(matches!(
+            err,
+            SubprocessError::InvocationExpired { dispatched: true }
+        ));
+        assert!(budget.start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn configured_timeout_can_expire_first() {
+        let budget = InvocationBudget::new(Instant::now(), u64::MAX);
+        let err =
+            run_with_budget(sleep_command(5), Duration::from_millis(60), Some(budget)).unwrap_err();
+        assert!(matches!(err, SubprocessError::Timeout { .. }));
+    }
+
+    #[test]
+    fn inherited_descriptors_cannot_keep_a_request_open() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sleep 2 & printf early"]);
+        let start = Instant::now();
+        let err = run_with_budget(
+            command,
+            Duration::from_secs(10),
+            Some(InvocationBudget::new(start, 150)),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            SubprocessError::InvocationExpired { dispatched: true }
+        ));
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn huge_deadlines_accept_a_complete_receipt() {
+        let out = run_with_budget(
+            echo_command("done"),
+            Duration::MAX,
+            Some(InvocationBudget::new(Instant::now(), u64::MAX)),
+        )
+        .unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"done\n");
     }
 }

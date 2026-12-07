@@ -74,8 +74,8 @@ Process and parsing behavior:
 - User-controlled values are passed as argv, not interpolated into the AppleScript source.
 - Child stdin is closed.
 - Child stdout and stderr are drained concurrently with a 1 MiB cap per stream.
-- The child is polled every 50 ms until it exits or `subprocess_timeout_secs` expires.
-- On timeout, the child is killed and the connector returns an internal FCP error.
+- The connector polls the child at intervals of up to 50 ms and bounds output collection by the same timeout.
+- When the configured timeout expires, the connector terminates a running child and reports the timeout.
 - Non-zero `osascript` exit status becomes an internal FCP error carrying bounded stderr text.
 - `search_notes` rejects an empty or whitespace-only query before subprocess launch.
 - `get_note` rejects an empty or whitespace-only `note_id` before subprocess launch.
@@ -95,7 +95,7 @@ This README documents runtime truth and keeps current drift visible:
 - The manifest and introspection expose only a note creation write. There is no edit, move, delete, tag, lock/unlock, attachment, folder creation, or sharing operation.
 - The Notes body returned by AppleScript can include Notes app formatting artifacts or HTML-like content depending on the app's scripting behavior.
 - The connector lists folders inside every account, but it does not expose account selection.
-- `InvokeRequest.deadline_ms` is not used to shorten the `osascript` timeout.
+- `InvokeRequest.deadline_ms` sets a millisecond budget from invocation entry. An expired request cannot start `osascript`. If the deadline expires after launch, inspect Notes before repeating a write.
 - No dedicated tracked verification shell script exists for this connector.
 
 A follow-up parity bead should decide whether to consider a safe note-update path if needed, and reconcile the manifest's `system.exec` prohibition with the intentional bounded `osascript` carveout in a machine-checkable way.

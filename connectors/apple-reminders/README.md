@@ -80,8 +80,8 @@ Process and parsing behavior:
 - User-controlled values are passed as argv, not interpolated into the AppleScript source.
 - Child stdin is closed.
 - Child stdout and stderr are drained concurrently with a 1 MiB cap per stream.
-- The child is polled every 50 ms until it exits or `subprocess_timeout_secs` expires.
-- On timeout, the child is killed and the connector returns an internal FCP error.
+- The connector polls the child at intervals of up to 50 ms and bounds output collection by the same timeout.
+- When the configured timeout expires, the connector terminates a running child and reports the timeout.
 - Non-zero `osascript` exit status becomes an internal FCP error carrying bounded stderr text.
 - `create_reminder` rejects an empty or whitespace-only `title` before subprocess launch.
 - `complete_reminder` rejects an empty or whitespace-only `reminder_id` before subprocess launch.
@@ -107,7 +107,7 @@ This README documents runtime truth and keeps current drift visible:
 - The connector lists all reminders returned by the Reminders scripting dictionary, including completed reminders.
 - `create_reminder` accepts a title, optional notes in `body`, and a whole-second RFC 3339 `due_at` with an explicit offset (e.g. `2027-01-14T09:00:00-05:00`). A scheduled create sets the due date and alert together. The receipt confirms the stored notes, destination and both instants. `get_reminder` returns `due_at` and `remind_at` in UTC, or null, alongside the existing localized `due` string. If creation times out or the receipt is uncertain, inspect the list before creating another reminder.
 - `complete_reminder` is best-effort idempotent and returns the completed flag; callers needing certainty must inspect the response.
-- `InvokeRequest.deadline_ms` is not used to shorten the `osascript` timeout.
+- `InvokeRequest.deadline_ms` sets a millisecond budget from invocation entry. An expired request cannot start `osascript`. If the deadline expires after launch, inspect Reminders before repeating a write.
 - No dedicated tracked verification shell script exists for this connector.
 
 A follow-up parity bead should decide whether to expose richer reminder fields, add resource URI binding for lists and reminders, make simulation validate input and platform state, surface Automation permission failure more explicitly, consider a safe reminder-update path if needed, add stable list disambiguation, and reconcile the manifest's `system.exec` prohibition with the intentional bounded `osascript` carveout in a machine-checkable way.

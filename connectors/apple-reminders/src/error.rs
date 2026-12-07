@@ -20,6 +20,12 @@ pub enum AppleRemindersError {
     #[error("Reminders may have created the reminder; inspect the list before creating another")]
     CreateUnconfirmed,
 
+    #[error("invocation deadline expired before osascript was launched")]
+    DeadlineBeforeDispatch,
+
+    #[error("invocation deadline expired after osascript was launched; inspect Reminders before repeating a write")]
+    DeadlineAfterDispatch,
+
     /// `osascript` did not return within the configured per-invocation
     /// timeout. The connector kills the child on expiry to bound
     /// resource usage; see `bounded_subprocess` for the kill-on-
@@ -42,7 +48,7 @@ impl AppleRemindersError {
                 code: 5001,
                 message: message.clone(),
             },
-            Self::CreateUnconfirmed => FcpError::External {
+            Self::CreateUnconfirmed | Self::DeadlineBeforeDispatch | Self::DeadlineAfterDispatch => FcpError::External {
                 service: "apple-reminders".into(),
                 message: self.to_string(),
                 status_code: None,
