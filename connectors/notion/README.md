@@ -22,6 +22,8 @@ The current crate exposes these operations:
 
 - `notion.create_page`
 - `notion.get_page`
+- `notion.get_page_markdown`
+- `notion.append_page_markdown`
 - `notion.update_page`
 - `notion.delete_page`
 - `notion.get_database`
@@ -50,7 +52,7 @@ Important runtime truths the contract preserves:
   - `token`
   - `credential_id`
 - Direct token mode sends `Authorization: Bearer <token>`.
-- In `credential_id` mode, all 19 operations send the credential reference and signed invocation to the host's `/rpc/egress/http` endpoint. Set `host_egress_proxy_url` in connector configuration or supply `FCP_HOST_EGRESS_PROXY_URL` at launch. The host must authorize the reference and issue a dispatch permit before it injects the provider credential.
+- In `credential_id` mode, all 21 operations send the credential reference and signed invocation to the host's `/rpc/egress/http` endpoint. Set `host_egress_proxy_url` in connector configuration or supply `FCP_HOST_EGRESS_PROXY_URL` at launch. The host must authorize the reference and issue a dispatch permit before it injects the provider credential.
 - Stock `fcp-host` currently denies native proxy-only startup because its process runner cannot yet isolate direct sockets while admitting the host callback. An endpoint alone cannot satisfy that launch requirement.
 - `credential_id` must be a valid UUID.
 - Default runtime API URL is `https://api.notion.com/v1`.
@@ -89,6 +91,8 @@ The runtime uses these request shapes:
 |-----------|-----------------|----------------|-----------------|
 | `notion.create_page` | `POST /pages` | `parent`, `properties` | Returns `{ "page": ... }`. |
 | `notion.get_page` | `GET /pages/{page_id}` | `page_id` | Returns `{ "page": ... }`. |
+| `notion.get_page_markdown` | `GET /pages/{page_id}/markdown` | `page_id` | Returns the Markdown body, `truncated`, and `unknown_block_ids`. Read accessible omitted subtrees by supplying their IDs and appropriate grants. |
+| `notion.append_page_markdown` | `PATCH /pages/{page_id}/markdown` | `page_id`, `markdown` | Appends v2 Markdown at the end of the page. Returns the confirmed page ID and parser warnings. Read the page before repeating an append whose outcome is unknown. |
 | `notion.update_page` | `PATCH /pages/{page_id}` with `{ "properties": ... }` | `page_id`, `properties` | Returns `{ "page": ... }`. |
 | `notion.delete_page` | `PATCH /pages/{page_id}` with `{ "archived": true }` | `page_id` | Soft archives the page and returns `{ "page": ... }`. |
 | `notion.get_database` | `GET /databases/{database_id}` | `database_id` | Returns `{ "database": ... }`. |
@@ -193,6 +197,8 @@ The current Notion README slice documents the existing runtime surface:
 |-----------|----------------|------------|------------|-----------|-------------|-----------|
 | `notion.create_page` | `POST /pages` | `notion.write` | `Risky` | `Medium` | `None` | Creates workspace content. |
 | `notion.get_page` | `GET /pages/{page_id}` | `notion.read` | `Safe` | `Low` | `Strict` | Reads page properties. |
+| `notion.get_page_markdown` | `GET /pages/{page_id}/markdown` | `notion.read` | `Safe` | `Low` | `Strict` | Reads the content rooted at `notion://block/{page_id}` in v2 Markdown. |
+| `notion.append_page_markdown` | `PATCH /pages/{page_id}/markdown` | `notion.write` | `Risky` | `Medium` | `None` | Appends to `notion://block/{page_id}` and returns a write receipt. |
 | `notion.update_page` | `PATCH /pages/{page_id}` | `notion.write` | `Risky` | `Medium` | `Strict` | Mutates page properties. |
 | `notion.delete_page` | `PATCH /pages/{page_id}` archive body | `notion.delete` | `Risky` | `High` | `Strict` | Archives a page. |
 | `notion.get_database` | `GET /databases/{database_id}` | `notion.read` | `Safe` | `Low` | `Strict` | Reads database metadata. |

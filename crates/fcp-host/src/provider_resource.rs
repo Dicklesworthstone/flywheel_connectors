@@ -103,6 +103,9 @@ pub(super) fn notion_object_selector(
     operation: &str,
 ) -> HostResult<(&'static str, &'static str, &'static str)> {
     match operation {
+        "notion.get_page_markdown" | "notion.append_page_markdown" => {
+            Ok(("block", "page_id", "pages"))
+        }
         "notion.get_page" | "notion.update_page" | "notion.delete_page" => {
             Ok(("page", "page_id", "pages"))
         }

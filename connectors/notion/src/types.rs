@@ -2,6 +2,18 @@
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeMap};
 
+/// Notion's rendered page body, including its continuation hints for unloaded subtrees.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct PageMarkdown {
+    pub object: String,
+    pub id: String,
+    pub markdown: String,
+    pub truncated: bool,
+    pub unknown_block_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<serde_json::Map<String, serde_json::Value>>,
+}
+
 // Older providers can return both names, while 2026-03-11 removed `archived`.
 // Keep the connector's public field and serialized page shape stable.
 fn optional_archived<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<bool>, D::Error> {

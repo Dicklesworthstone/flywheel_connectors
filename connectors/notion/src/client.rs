@@ -16,7 +16,7 @@ use tracing::debug;
 
 use crate::{
     error::{NotionError, NotionResult},
-    types::{ApiErrorResponse, Page, PaginatedResponse},
+    types::{ApiErrorResponse, Page, PageMarkdown, PaginatedResponse},
 };
 
 /// Default Notion API base URL.
@@ -35,6 +35,7 @@ const MAX_PAGINATION_CURSOR_BYTES: usize = 512;
 fn response_limit(operation: &str) -> usize {
     match operation {
         "notion.search" | "notion.query_database" | "notion.query_data_source" => 10 * 1024 * 1024,
+        "notion.get_page_markdown" | "notion.append_page_markdown" => 10 * 1024 * 1024,
         "notion.get_block_children" | "notion.list_comments" => 5 * 1024 * 1024,
         _ => 1024 * 1024,
     }
@@ -200,6 +201,20 @@ fn parse_page(
         });
     }
     Ok(result)
+}
+
+fn confirmed_page_markdown(page_id: &str, data: serde_json::Value) -> NotionResult<PageMarkdown> {
+    let page: PageMarkdown = serde_json::from_value(data)?;
+    let same_id = page.id == page_id
+        || uuid::Uuid::parse_str(page_id)
+            .is_ok_and(|id| uuid::Uuid::parse_str(&page.id).ok() == Some(id));
+    if page.object != "page_markdown" || !same_id {
+        return Err(NotionError::Api {
+            message: "Notion did not confirm the requested Markdown target".into(),
+            status_code: None,
+        });
+    }
+    Ok(page)
 }
 
 /// Percent-encode a value for safe inclusion in a URL path segment.
@@ -433,6 +448,47 @@ impl NotionClient {
         let url = format!("{}/pages/{seg}", self.api_url);
         let data = self.get(&url).await?;
         Ok(serde_json::from_value(data)?)
+    }
+
+    /// Retrieve the block tree rooted at this ID as Notion-flavored Markdown (v2).
+    pub async fn get_page_markdown(&self, page_id: &str) -> NotionResult<PageMarkdown> {
+        validate_notion_id(page_id, "page_id")?;
+        let segment = encode_path_segment(page_id);
+        let url = format!(
+            "{}/pages/{segment}/markdown?markdown_version=v2",
+            self.api_url
+        );
+        confirmed_page_markdown(page_id, self.get(&url).await?)
+    }
+
+    /// Append Markdown to a page. Release only the receipt to the writer.
+    pub async fn append_page_markdown(
+        &self,
+        page_id: &str,
+        markdown: &str,
+    ) -> NotionResult<serde_json::Value> {
+        validate_notion_id(page_id, "page_id")?;
+        if markdown.trim().is_empty() {
+            return Err(NotionError::Validation {
+                message: "markdown must contain text".into(),
+            });
+        }
+        let segment = encode_path_segment(page_id);
+        let url = format!("{}/pages/{segment}/markdown", self.api_url);
+        let body = serde_json::json!({
+            "type": "insert_content",
+            "insert_content": { "content": markdown },
+            "markdown_version": "v2",
+        });
+        let data = self.patch(&url, body, false).await.map_err(|error| match error {
+            NotionError::HostEgress => NotionError::UnconfirmedWrite { status_code: None },
+            NotionError::Api { status_code: status @ (None | Some(408)), .. } =>
+                NotionError::UnconfirmedWrite { status_code: status },
+            other => other.for_replay_safety(false),
+        })?;
+        let page = confirmed_page_markdown(page_id, data)
+            .map_err(|_| NotionError::UnconfirmedWrite { status_code: None })?;
+        Ok(serde_json::json!({ "page_id": page.id, "warnings": page.warnings }))
     }
 
     /// Update a page (PATCH properties).

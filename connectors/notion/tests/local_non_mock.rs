@@ -453,7 +453,7 @@ fn native_binary_host_contract_and_signed_budgets_reach_real_http() {
     let catalog: Introspection =
         serde_json::from_value(process.rpc("catalog", "introspect", json!({}))["result"].clone())
             .expect("binary must expose typed operation metadata");
-    assert_eq!(catalog.operations.len(), 19);
+    assert_eq!(catalog.operations.len(), 21);
     for operation in [
         "notion.get_data_source",
         "notion.query_data_source",

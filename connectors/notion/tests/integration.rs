@@ -52,6 +52,7 @@ fn generate_scoped_token(
         | "notion.update_data_source"
         | "notion.update_block"
         | "notion.append_blocks"
+        | "notion.append_page_markdown"
         | "notion.add_comment" => "notion.write",
         "notion.delete_page" | "notion.delete_block" => "notion.delete",
         "notion.search" => "notion.search",
@@ -749,6 +750,97 @@ async fn invoke_search_through_connector() {
 
     let results = result["results"].as_array().unwrap();
     assert_eq!(results.len(), 1);
+}
+
+#[fcp_async_core::runtime::test]
+async fn page_markdown_reads_subtrees_and_appends_with_an_exact_content_grant() {
+    use wiremock::matchers::query_param;
+
+    let provider = MockServer::start().await;
+    let page = "260304ab-0000-4000-8000-000000000001";
+    let subtree = "260304ab-0000-4000-8000-000000000002";
+    let compact_page = page.replace('-', "");
+    let markdown = "## New work\n\n- [ ] done  \n";
+    let render = |id: &str, body: &str, missing: Vec<&str>| json!({
+        "object": "page_markdown", "id": id, "markdown": body,
+        "truncated": !missing.is_empty(), "unknown_block_ids": missing,
+    });
+    for (id, route_id, body, missing) in [
+        (page, compact_page.as_str(), "Private original", vec![subtree]),
+        (subtree, subtree, "Subtree", Vec::new()),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/pages/{route_id}/markdown")))
+            .and(query_param("markdown_version", "v2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(render(id, body, missing)))
+            .expect(1)
+            .mount(&provider)
+            .await;
+    }
+    let mut applied = render(page, "Private original\n\n## New work", Vec::new());
+    applied["warnings"] = json!([{"type":"content_normalized"}]);
+    Mock::given(method("PATCH"))
+        .and(path(format!("/v1/pages/{compact_page}/markdown")))
+        .and(body_json(json!({
+            "type":"insert_content", "insert_content":{"content":markdown}, "markdown_version":"v2"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(applied))
+        .expect(1)
+        .mount(&provider)
+        .await;
+
+    let mut connector = NotionConnector::new();
+    setup_configure(&mut connector, &format!("{}/v1", provider.uri())).await;
+    let read = "notion.get_page_markdown";
+    let write = "notion.append_page_markdown";
+    let key = setup_handshake(&mut connector, &[read, write]).await;
+    let invoke = |id: &str, op: &str, target: &str, input: serde_json::Value| json!({
+        "type":"invoke", "id":id, "connector_id":"fcp.notion","zone_id":"z:work",
+        "operation":op, "input":input,
+        "capability_token":generate_scoped_token(&key, op, &connector, target)
+    });
+    let scope = format!("notion://block/{page}");
+    let target = json!({"page_id":compact_page});
+    let metadata_grant = format!("notion://page/{page}");
+    assert!(connector.handle_invoke(invoke("metadata", read, &metadata_grant, target.clone())).await.is_err());
+    let result = connector.handle_invoke(invoke("read", read, &scope, target)).await.unwrap();
+    assert_eq!(result["markdown"], "Private original");
+    assert_eq!(result["truncated"], true);
+    let follow = json!({"page_id":result["unknown_block_ids"][0]});
+    assert!(connector.handle_invoke(invoke("ungranted-subtree", read, &scope, follow.clone())).await.is_err());
+    let child_scope = format!("notion://block/{subtree}");
+    let next = connector.handle_invoke(invoke("subtree", read, &child_scope, follow)).await.unwrap();
+    assert_eq!(next["markdown"], "Subtree");
+    assert_eq!(next["truncated"], false);
+    let input = json!({"page_id":compact_page, "markdown":markdown});
+    let result = connector.handle_invoke(invoke("append", write, &scope, input)).await.unwrap();
+    assert_eq!(result, json!({"page_id":page, "warnings":[{"type":"content_normalized"}]}));
+    provider.verify().await;
+}
+
+#[fcp_async_core::runtime::test]
+async fn markdown_append_rejects_unconfirmed_or_ambiguous_writes_without_replay() {
+    for response in [
+        ResponseTemplate::new(200).set_body_json(json!({
+            "object":"page_markdown","id":"another","markdown":"content",
+            "truncated":false,"unknown_block_ids":[]
+        })),
+        ResponseTemplate::new(202).set_body_json(json!({"object":"async_task", "id":"task"})),
+        ResponseTemplate::new(503).set_body_json(json!({"message":"unavailable"})),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("PATCH"))
+            .and(path("/pages/page/markdown"))
+            .respond_with(response).expect(1).mount(&server).await;
+        let client = NotionClient::new("ntn_test_fixture")
+            .unwrap().with_api_url(&server.uri()).with_retry_config(3);
+        assert!(client.append_page_markdown("page", "  ").await.is_err());
+        assert!(matches!(
+            client.append_page_markdown("page", "hello").await,
+            Err(NotionError::UnconfirmedWrite { .. })
+        ));
+        server.verify().await;
+    }
 }
 
 /// Invoke `notion.get_page` through the connector.

@@ -5,7 +5,7 @@ min_mesh_version = "2.0.0"
 min_protocol = "fcp2-sym/2.0"
 protocol_features = []
 max_datagram_bytes = 65000
-interface_hash = "blake3-256:fcp.interface.v2:3d477bb1f3a9e046babe11a897d2d5c5f412847e93056f526ee2449375c9dc63"
+interface_hash = "blake3-256:fcp.interface.v2:6fa8473fba474e6063eafc1540af7d93fd1e545eec63ffd8584eac367d344976"
 
 [connector]
 id = "fcp.notion"
@@ -127,11 +127,116 @@ max_response_bytes = 1048576
 
 [provides.operations."notion.get_page".ai_hints]
 when_to_use = "Retrieve details of a specific Notion page."
-common_mistakes = ["This returns page properties only, not page content — use get_block_children to read the actual body blocks", "Page IDs can be with or without hyphens but the integration must have access to the page or a 404 is returned"]
+common_mistakes = ["Use get_page_markdown to read the page body or get_block_children for structured blocks", "Page IDs can be with or without hyphens but the integration must have access to the page or a 404 is returned"]
 examples = ['{"page_id": "abc123-def456"}']
 related = ["notion.create_page", "notion.update_page"]
 
 # ────────────────────────────────────────────────────────────────
+
+[provides.operations."notion.get_page_markdown"]
+description = "Read a page or block subtree as Notion-flavored Markdown"
+capability = "notion.read"
+risk_level = "low"
+safety_tier = "safe"
+requires_approval = "none"
+idempotency = "strict"
+
+[provides.operations."notion.get_page_markdown".input_schema]
+type = "object"
+required = ["page_id"]
+additionalProperties = false
+[provides.operations."notion.get_page_markdown".input_schema.properties.page_id]
+type = "string"
+minLength = 1
+
+[provides.operations."notion.get_page_markdown".output_schema]
+type = "object"
+required = ["object", "id", "markdown", "truncated", "unknown_block_ids"]
+[provides.operations."notion.get_page_markdown".output_schema.properties.object]
+type = "string"
+const = "page_markdown"
+[provides.operations."notion.get_page_markdown".output_schema.properties.id]
+type = "string"
+[provides.operations."notion.get_page_markdown".output_schema.properties.markdown]
+type = "string"
+[provides.operations."notion.get_page_markdown".output_schema.properties.truncated]
+type = "boolean"
+[provides.operations."notion.get_page_markdown".output_schema.properties.unknown_block_ids]
+type = "array"
+items = { type = "string" }
+[provides.operations."notion.get_page_markdown".output_schema.properties.warnings]
+type = "array"
+items = { type = "object" }
+
+[provides.operations."notion.get_page_markdown".network_constraints]
+host_allow = ["api.notion.com"]
+port_allow = [443]
+deny_localhost = true
+deny_private_ranges = true
+deny_tailnet_ranges = true
+require_sni = true
+deny_ip_literals = true
+require_host_canonicalization = true
+dns_max_ips = 16
+max_redirects = 0
+connect_timeout_ms = 10000
+total_timeout_ms = 30000
+max_response_bytes = 10485760
+
+[provides.operations."notion.get_page_markdown".ai_hints]
+when_to_use = "Read document content, including nested blocks, in a single request."
+common_mistakes = ["If truncated is true, retrieve each accessible unknown_block_ids subtree with its own block grant."]
+examples = ['{"page_id":"00000000-0000-4000-8000-000000000001"}']
+related = ["notion.get_page", "notion.get_block_children"]
+
+[provides.operations."notion.append_page_markdown"]
+description = "Append Notion-flavored Markdown to a page and return a receipt"
+capability = "notion.write"
+risk_level = "medium"
+safety_tier = "risky"
+requires_approval = "policy"
+idempotency = "none"
+
+[provides.operations."notion.append_page_markdown".input_schema]
+type = "object"
+required = ["page_id", "markdown"]
+additionalProperties = false
+[provides.operations."notion.append_page_markdown".input_schema.properties.page_id]
+type = "string"
+minLength = 1
+[provides.operations."notion.append_page_markdown".input_schema.properties.markdown]
+type = "string"
+minLength = 1
+
+[provides.operations."notion.append_page_markdown".output_schema]
+type = "object"
+required = ["page_id", "warnings"]
+[provides.operations."notion.append_page_markdown".output_schema.properties.page_id]
+type = "string"
+[provides.operations."notion.append_page_markdown".output_schema.properties.warnings]
+type = "array"
+items = { type = "object" }
+
+[provides.operations."notion.append_page_markdown".network_constraints]
+host_allow = ["api.notion.com"]
+port_allow = [443]
+deny_localhost = true
+deny_private_ranges = true
+deny_tailnet_ranges = true
+require_sni = true
+deny_ip_literals = true
+require_host_canonicalization = true
+dns_max_ips = 16
+max_redirects = 0
+connect_timeout_ms = 10000
+total_timeout_ms = 30000
+max_response_bytes = 10485760
+
+[provides.operations."notion.append_page_markdown".ai_hints]
+when_to_use = "Add formatted content at the end of an existing page."
+common_mistakes = ["After an uncertain response, read the page before deciding whether to append again."]
+examples = ['{"page_id":"00000000-0000-4000-8000-000000000001","markdown":"## Notes\n\nFirst result."}']
+related = ["notion.get_page_markdown", "notion.append_blocks"]
 
 [provides.operations."notion.update_page"]
 description = "Update properties of a Notion page"
@@ -1077,6 +1182,8 @@ scope = "instance"
 [rate_limits.operation_pools]
 "notion.create_page" = ["notion.write"]
 "notion.get_page" = ["notion.read"]
+"notion.get_page_markdown" = ["notion.read"]
+"notion.append_page_markdown" = ["notion.write"]
 "notion.update_page" = ["notion.write"]
 "notion.delete_page" = ["notion.delete"]
 "notion.get_database" = ["notion.read"]

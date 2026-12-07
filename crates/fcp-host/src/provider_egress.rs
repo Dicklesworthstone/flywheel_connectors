@@ -347,6 +347,24 @@ fn notion(operation: &str, input: &Value, version: &str) -> HostResult<Projectio
                 "notion.get_page" | "notion.get_block" | "notion.get_database" | "notion.get_data_source" => {
                     ("GET", path, None)
                 }
+                "notion.get_page_markdown" => {
+                    ("GET", format!("{path}/markdown?markdown_version=v2"), None)
+                }
+                "notion.append_page_markdown" => {
+                    let content = required(input, "markdown")?;
+                    if content.trim().is_empty() {
+                        return Err(refused());
+                    }
+                    (
+                        "PATCH",
+                        format!("{path}/markdown"),
+                        Some(json!({
+                            "type": "insert_content",
+                            "insert_content": { "content": content },
+                            "markdown_version": "v2",
+                        })),
+                    )
+                }
                 "notion.delete_block" | "notion.delete_page" => {
                     let field = if version >= "2026-03-11" {
                         "in_trash"
@@ -659,6 +677,38 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn markdown_callbacks_bind_the_content_root_format_and_append_body() {
+        let config = json!({"credential_id":CREDENTIAL});
+        let page = "260304ab000040008000000000000001";
+        let endpoint = format!("https://api.notion.com/v1/pages/{page}/markdown");
+        let scope = ["notion://block/260304ab-0000-4000-8000-000000000001"];
+        let content = "# New\n\n- item  ";
+        let binding = ProviderHttpBinding(Provider::Notion(json!({"page_id":page,"markdown":content})));
+        let read = "notion.get_page_markdown";
+        let write = "notion.append_page_markdown";
+        let request = callback("notion", read, &format!("{endpoint}?markdown_version=v2"), "GET", None);
+        assert_eq!(binding.resource_uris(&request, Some(&config), None).unwrap(), scope);
+        for url in [&endpoint, &format!("{endpoint}?markdown_version=v2&include_transcript=true")] {
+            let altered = callback("notion", read, url, "GET", None);
+            assert!(binding.resource_uris(&altered, Some(&config), None).is_err());
+        }
+        let body = json!({"type":"insert_content","insert_content":{"content":content},"markdown_version":"v2"});
+        let request = callback("notion", write, &endpoint, "PATCH", Some(&body));
+        assert_eq!(binding.resource_uris(&request, Some(&config), None).unwrap(), scope);
+        for body in [
+            json!({"type":"replace_content","replace_content":{"new_str":content},"markdown_version":"v2"}),
+            json!({"type":"insert_content","insert_content":{"content":"different"},"markdown_version":"v2"}),
+            json!({"type":"insert_content","insert_content":{"content":content,"position":{"type":"start"}},"markdown_version":"v2"}),
+        ] {
+            let altered = callback("notion", write, &endpoint, "PATCH", Some(&body));
+            assert!(binding.resource_uris(&altered, Some(&config), None).is_err());
+        }
+        let mut altered = request;
+        altered.url = endpoint.replace(page, "other");
+        assert!(binding.resource_uris(&altered, Some(&config), None).is_err());
     }
 
     #[test]

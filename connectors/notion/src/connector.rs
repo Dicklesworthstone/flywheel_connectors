@@ -26,9 +26,11 @@ use crate::{
 const MAX_NOTION_CURSOR_BYTES: usize = 512;
 const MAX_INVOKE_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 const MANIFEST_TOML: &str = include_str!("../manifest.toml");
-const OPERATION_IDS: [&str; 19] = [
+const OPERATION_IDS: [&str; 21] = [
     "notion.create_page",
     "notion.get_page",
+    "notion.get_page_markdown",
+    "notion.append_page_markdown",
     "notion.update_page",
     "notion.delete_page",
     "notion.get_database",
@@ -706,6 +708,14 @@ impl NotionConnector {
                 .require_data_source_version()
                 .map_err(|error| error.to_fcp_error())?;
         }
+        if operation.as_str() == "notion.append_page_markdown"
+            && require_str(input, "markdown")?.trim().is_empty()
+        {
+            return Err(FcpError::InvalidRequest {
+                code: 1003,
+                message: "markdown must contain text".into(),
+            });
+        }
         if operation.as_str() == "notion.update_block" {
             validate_block_content(input).map_err(|error| error.to_fcp_error())?;
         }
@@ -801,6 +811,20 @@ impl NotionClient {
         match operation {
             "notion.create_page" => self.invoke_create_page(input).await,
             "notion.get_page" => self.invoke_get_page(input).await,
+            "notion.get_page_markdown" => {
+                let page = self
+                    .get_page_markdown(require_str(&input, "page_id")?)
+                    .await
+                    .map_err(|error| error.to_fcp_error())?;
+                Ok(json!(page))
+            }
+            "notion.append_page_markdown" => self
+                .append_page_markdown(
+                    require_str(&input, "page_id")?,
+                    require_str(&input, "markdown")?,
+                )
+                .await
+                .map_err(|error| error.to_fcp_error()),
             "notion.update_page" => self.invoke_update_page(input).await,
             "notion.delete_page" => self.invoke_delete_page(input).await,
             "notion.get_database" => self.invoke_get_database(input).await,
@@ -1151,6 +1175,9 @@ fn resource_uris_for_operation(
         }
         "notion.get_database" | "notion.update_database" | "notion.query_database" => {
             resource_uri("database", require_str(input, "database_id")?)?
+        }
+        "notion.get_page_markdown" | "notion.append_page_markdown" => {
+            resource_uri("block", require_str(input, "page_id")?)?
         }
         "notion.get_block"
         | "notion.update_block"
@@ -2158,7 +2185,7 @@ mod tests {
         assert!(op_ids.contains(&"notion.append_blocks"));
         assert!(op_ids.contains(&"notion.add_comment"));
         assert!(op_ids.contains(&"notion.list_comments"));
-        assert_eq!(ops.len(), 19);
+        assert_eq!(ops.len(), 21);
     }
 
     // ── Invoke missing-field tests for new operations ──────────────
@@ -2436,6 +2463,7 @@ mod tests {
         // Verify read ops are safe
         for read_op in &[
             "notion.get_page",
+            "notion.get_page_markdown",
             "notion.get_database",
             "notion.query_database",
             "notion.get_data_source",
@@ -2467,6 +2495,7 @@ mod tests {
         // Verify write ops are risky
         for write_op in &[
             "notion.create_page",
+            "notion.append_page_markdown",
             "notion.update_page",
             "notion.create_database",
             "notion.update_database",
