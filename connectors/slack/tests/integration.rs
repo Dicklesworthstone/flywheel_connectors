@@ -2073,6 +2073,73 @@ async fn conversation_reads_round_trip_opaque_cursors_even_after_empty_pages() {
 }
 
 #[fcp_async_core::runtime::test]
+async fn thread_reads_bind_signed_resources_and_follow_reply_only_pages() {
+    let _ctx = AsyncTestContext::for_scenario("slack.thread.readback");
+    const OP: &str = "slack.get_thread_replies";
+    const CHANNEL: &str = "C01234567";
+    const PARENT: &str = "1234567890.100000";
+    const CURSOR: &str = "next+/=&%";
+    let server = StructuredFakeHttpServer::spawn(3, |index, request| {
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.headers["x-fcp-credential-id"], TEST_BOT_CREDENTIAL_ID);
+        let (route, query) = request.path.split_once('?').unwrap();
+        assert_eq!(route, "/conversations.replies");
+        let params: HashMap<String, String> = form_urlencoded::parse(query.as_bytes()).into_owned().collect();
+        assert_eq!(params["channel"], CHANNEL);
+        assert_eq!(params["ts"], PARENT);
+        assert_eq!(params["limit"], "15");
+        let reply = match index {
+            0 => {
+                assert!(!params.contains_key("cursor"));
+                json!({"ok":true,"messages":[{"ts":PARENT,"text":"parent","reply_count":1}],
+                    "has_more":true,"response_metadata":{"next_cursor":CURSOR}})
+            }
+            1 => {
+                assert_eq!(params["cursor"], CURSOR);
+                json!({"ok":true,"messages":[{"ts":"1234567890.200000","thread_ts":PARENT,
+                    "parent_user_id":"U1","text":"reply"}],"response_metadata":{"next_cursor":""}})
+            }
+            _ => json!({"ok":true,"messages":[{"ts":"1234567890.200000",
+                "thread_ts":"67890.999999","text":"unrelated"}]}),
+        };
+        StructuredHttpResponse::json(200, &reply)
+    });
+    let mut connector = SlackConnector::new();
+    setup_configure(&mut connector, server.url()).await;
+    let key = setup_handshake(&mut connector, &["slack.read"]).await;
+    let token = || token_with_resource_constraints(&key, "slack.read", OP, "user:test",
+        CapabilityConstraints {
+            resource_allow: vec![format!("slack:channel:{CHANNEL}"), format!("slack:thread:{CHANNEL}:{PARENT}")],
+            ..Default::default()
+        });
+
+    for (channel, thread_ts) in [(CHANNEL, "1234567890.222222"), ("COTHER", PARENT)] {
+        let denied = connector.handle_invoke(invoke_request!({
+            "operation": OP, "input": {"channel":channel,"thread_ts":thread_ts}, "capability_token":token()
+        })).await;
+        assert!(matches!(denied, Err(fcp_core::FcpError::ResourceNotAllowed { .. })));
+    }
+    let mut input = json!({"channel":CHANNEL,"thread_ts":PARENT,"limit":15});
+    let page = connector.handle_invoke(invoke_request!({
+        "operation": OP, "input":input, "capability_token":token()
+    })).await.unwrap();
+    assert_eq!(page["messages"][0]["ts"], PARENT);
+    assert_eq!(page["has_more"], true);
+    assert_eq!(page["next_cursor"], CURSOR);
+    input["cursor"] = page["next_cursor"].clone();
+    let page = connector.handle_invoke(invoke_request!({
+        "operation": OP, "input":input, "capability_token":token()
+    })).await.unwrap();
+    assert_eq!(page["messages"][0]["parent_user_id"], "U1");
+    assert!(!page["has_more"].as_bool().unwrap());
+    assert!(page.get("next_cursor").is_none());
+    let invalid = connector.handle_invoke(invoke_request!({
+        "operation": OP, "input":input, "capability_token":token()
+    })).await;
+    assert!(invalid.is_err(), "provider returned an unrelated message");
+}
+
+#[fcp_async_core::runtime::test]
 async fn list_channels_happy_path() {
     let _ctx = AsyncTestContext::for_scenario("slack.list_channels.happy_path");
     let fake_server = StructuredFakeHttpServer::spawn(1, |_idx, request| {
@@ -4601,6 +4668,7 @@ async fn every_manifest_operation_accepts_its_declared_capability_in_simulation(
             json!({"channel": "C01234567", "draft_id": "manifest-parity", "text": "working"}),
         ),
         ("slack.get_channel_history", json!({"channel": "C01234567"})),
+        ("slack.get_thread_replies", json!({"channel":"C01234567", "thread_ts":"123.456"})),
         ("slack.search_messages", json!({"query": "status"})),
         ("slack.list_channels", json!({})),
         ("slack.get_user_info", json!({"user": "U01234567"})),
@@ -4622,7 +4690,7 @@ async fn every_manifest_operation_accepts_its_declared_capability_in_simulation(
             json!({"payload": {"type": "url_verification", "challenge": "manifest-parity"}, "signature_result": "verified"}),
         ),
     ];
-    assert_eq!(fixtures.len(), 12);
+    assert_eq!(fixtures.len(), 13);
     assert_eq!(fixtures.len(), manifest.provides.operations.len());
     let server = MockServer::start().await;
     let mut connector = SlackConnector::new();
@@ -4931,7 +4999,7 @@ async fn lifecycle_introspect_lists_all_operations() {
     let result = connector.handle_introspect().await.unwrap();
 
     let ops = result["operations"].as_array().unwrap();
-    assert_eq!(ops.len(), 12);
+    assert_eq!(ops.len(), 13);
 
     let op_ids: Vec<&str> = ops.iter().map(|o| o["id"].as_str().unwrap()).collect();
     for expected in &[

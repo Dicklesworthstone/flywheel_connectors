@@ -136,10 +136,10 @@ pub struct SlackApiResponse<T> {
     pub data: Option<T>,
 }
 
-/// Conversations.history response data.
+/// A page of messages from conversations.history or conversations.replies.
 #[derive(Debug, Clone, Deserialize)]
-pub struct HistoryData {
-    pub messages: Vec<Message>,
+pub struct HistoryData<T = Message> {
+    pub messages: Vec<T>,
     #[serde(default)]
     pub has_more: bool,
     #[serde(default)]

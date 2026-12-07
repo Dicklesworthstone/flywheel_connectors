@@ -898,6 +898,37 @@ impl SlackConnector {
                     },
                 ),
                 op_info(
+                    "slack.get_thread_replies",
+                    "Read one page of messages from a Slack thread",
+                    json!({
+                        "type": "object", "required": ["channel", "thread_ts"],
+                        "properties": {
+                            "channel": { "type": "string", "pattern": "^[CGD][A-Z0-9]+$" },
+                            "thread_ts": { "type": "string", "description": "Parent message timestamp" },
+                            "limit": { "type": "integer", "minimum": 1, "maximum": 1000 },
+                            "cursor": { "type": "string", "minLength": 1 }
+                        }
+                    }),
+                    json!({
+                        "type": "object", "required": ["messages", "has_more"],
+                        "properties": {
+                            "messages": { "type": "array", "items": { "type": "object" } },
+                            "next_cursor": { "type": "string" },
+                            "has_more": { "type": "boolean" }
+                        }
+                    }),
+                    "slack.read",
+                    RiskLevel::Low,
+                    SafetyTier::Safe,
+                    IdempotencyClass::Strict,
+                    AgentHint {
+                        when_to_use: "Read a thread, including replies that are absent from channel history.".into(),
+                        common_mistakes: vec!["Passing a reply timestamp instead of the parent timestamp".into()],
+                        examples: vec![r#"{"channel":"C01234567","thread_ts":"1234567890.123456","limit":15}"#.into()],
+                        related: vec![CapabilityId::from_static("slack.reply_thread"), CapabilityId::from_static("slack.get_channel_history")],
+                    },
+                ),
+                op_info(
                     "slack.search_messages",
                     "Search messages across the workspace",
                     json!({
@@ -1777,6 +1808,7 @@ impl SlackConnector {
                 self.invoke_update_progress_draft(input, zone_id, claimant_agent_id, witness.token()).await
             }
             "slack.get_channel_history" => self.invoke_get_channel_history(input).await,
+            "slack.get_thread_replies" => self.invoke_get_thread_replies(input).await,
             "slack.search_messages" => self.invoke_search_messages(input).await,
             "slack.list_channels" => self.invoke_list_channels(input).await,
             "slack.get_user_info" => self.invoke_get_user_info(input).await,
@@ -2307,6 +2339,19 @@ impl SlackConnector {
             .await
             .map_err(|e: SlackError| e.to_fcp_error())?;
 
+        Ok(with_next_cursor(
+            json!({ "messages": page.messages, "has_more": page.has_more }),
+            page.response_metadata,
+        ))
+    }
+
+    async fn invoke_get_thread_replies(&self, input: Value) -> FcpResult<Value> {
+        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
+        let (channel, thread_ts, limit, cursor) = thread_read_parameters(&input)?;
+        let page = client
+            .get_thread_replies(channel, thread_ts, limit, cursor)
+            .await
+            .map_err(|error| error.to_fcp_error())?;
         Ok(with_next_cursor(
             json!({ "messages": page.messages, "has_more": page.has_more }),
             page.response_metadata,
@@ -3830,6 +3875,7 @@ fn required_capability_for_operation(operation: &str) -> Option<&'static str> {
     match operation {
         SLACK_EVENTS_API_OPERATION
         | "slack.get_channel_history"
+        | "slack.get_thread_replies"
         | "slack.search_messages"
         | "slack.list_channels"
         | "slack.get_user_info" => Some("slack.read"),
@@ -3891,6 +3937,9 @@ fn validate_simulate_input(operation: &str, input: &serde_json::Value) -> FcpRes
         "slack.get_channel_history" => {
             require_str(input, "channel")?;
             page_parameters(input)?;
+        }
+        "slack.get_thread_replies" => {
+            thread_read_parameters(input)?;
         }
         "slack.set_channel_topic" => {
             require_str(input, "channel")?;
@@ -3968,7 +4017,7 @@ fn resource_uris_for_operation(
                 push_unique(format!("slack:thread:{channel}:{thread_ts}"));
             }
         }
-        "slack.reply_thread" => {
+        "slack.reply_thread" | "slack.get_thread_replies" => {
             let channel = require_str(input, "channel")?;
             let thread_ts = require_slack_thread_ts(input, "thread_ts")?;
             push_unique(format!("slack:channel:{channel}"));
@@ -4039,6 +4088,25 @@ fn search_page_parameter(input: &Value, field: &str) -> FcpResult<Option<u8>> {
                 })
         })
         .transpose()
+}
+
+fn thread_read_parameters(input: &Value) -> FcpResult<(&str, &str, Option<u32>, Option<&str>)> {
+    let channel = require_str(input, "channel")?;
+    if !crate::message_receipt::is_conversation_id(channel) {
+        return Err(FcpError::InvalidRequest {
+            code: 1003,
+            message: "channel must be a Slack conversation ID".into(),
+        });
+    }
+    let thread_ts = require_slack_thread_ts(input, "thread_ts")?;
+    let (limit, cursor) = page_parameters(input)?;
+    if limit.is_some_and(|limit| limit > 1000) {
+        return Err(FcpError::InvalidRequest {
+            code: 1003,
+            message: "thread page limit must be between 1 and 1000".into(),
+        });
+    }
+    Ok((channel, thread_ts, limit, cursor))
 }
 
 fn page_parameters(input: &Value) -> FcpResult<(Option<u32>, Option<&str>)> {
@@ -5410,6 +5478,22 @@ mod tests {
     }
 
     #[test]
+    fn thread_read_preflight_binds_channel_and_parent_and_validates_paging() {
+        let operation = "slack.get_thread_replies";
+        for invalid in [
+            json!({"channel":"#general","thread_ts":"123.456"}),
+            json!({"channel":"C123","thread_ts":"reply"}),
+            json!({"channel":"C123","thread_ts":"123.456","limit":1001}),
+            json!({"channel":"C123","thread_ts":"123.456","cursor":null}),
+        ] {
+            assert!(validate_simulate_input(operation, &invalid).is_err());
+        }
+        let input = json!({"channel":"C123","thread_ts":"123.456","limit":15,"cursor":"next+/="});
+        assert_eq!(thread_read_parameters(&input).unwrap(), ("C123","123.456",Some(15),Some("next+/=")));
+        assert_eq!(resource_uris_for_operation(operation, &input).unwrap(), ["slack:channel:C123", "slack:thread:C123:123.456"]);
+    }
+
+    #[test]
     fn search_pagination_rejects_invalid_numbers() {
         for field in ["page", "count"] {
             for bad in [json!(0), json!(101), json!(-1), json!("2"), Value::Null] {
@@ -6027,7 +6111,8 @@ mod tests {
         assert!(op_ids.contains(&"slack.download_file"));
         assert!(op_ids.contains(&"slack.add_reaction"));
         assert!(op_ids.contains(&"slack.set_channel_topic"));
-        assert_eq!(ops.len(), 12);
+        assert!(op_ids.contains(&"slack.get_thread_replies"));
+        assert_eq!(ops.len(), 13);
     }
 
     // ── Doctor / Provisioning tests ──────────────────────────────
@@ -6618,6 +6703,7 @@ mod tests {
             ("slack.reply_thread", &["channel", "text", "thread_ts"]),
             ("slack.update_progress_draft", &["draft_id", "channel"]),
             ("slack.get_channel_history", &["channel"]),
+            ("slack.get_thread_replies", &["channel", "thread_ts"]),
             ("slack.search_messages", &["query"]),
             ("slack.get_user_info", &["user"]),
             (SLACK_EVENTS_API_OPERATION, &["payload", "signature_result"]),

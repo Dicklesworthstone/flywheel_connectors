@@ -388,7 +388,48 @@ impl SlackClient {
         limit: Option<u32>,
         cursor: Option<&str>,
     ) -> SlackResult<HistoryData> {
-        let mut params = vec![("channel", channel.to_string())];
+        self.conversation_page(
+            "conversations.history",
+            vec![("channel", channel.to_owned())],
+            limit,
+            cursor,
+        )
+        .await
+    }
+
+    /// Read one page from a specific thread, including a parent with no replies.
+    #[instrument(skip(self, cursor))]
+    pub(crate) async fn get_thread_replies(
+        &self,
+        channel: &str,
+        thread_ts: &str,
+        limit: Option<u32>,
+        cursor: Option<&str>,
+    ) -> SlackResult<HistoryData<Value>> {
+        let params = vec![("channel", channel.to_owned()), ("ts", thread_ts.to_owned())];
+        let page = self
+            .conversation_page("conversations.replies", params, limit, cursor)
+            .await?;
+        if page.messages.iter().all(|message|
+            crate::message_receipt::belongs_to_thread(message, channel, thread_ts)
+        ) {
+            Ok(page)
+        } else {
+            Err(SlackError::Api {
+                error: "conversations.replies returned a message outside the requested thread".into(),
+                code: None,
+                ok: false,
+            })
+        }
+    }
+
+    async fn conversation_page<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &'static str,
+        mut params: Vec<(&str, String)>,
+        limit: Option<u32>,
+        cursor: Option<&str>,
+    ) -> SlackResult<HistoryData<T>> {
         if let Some(cursor) = cursor {
             params.push(("cursor", cursor.to_owned()));
         }
@@ -396,11 +437,9 @@ impl SlackClient {
             params.push(("limit", limit.to_string()));
         }
 
-        let resp: SlackApiResponse<HistoryData> = self
-            .get_with_params("conversations.history", &params)
-            .await?;
+        let resp: SlackApiResponse<HistoryData<T>> = self.get_with_params(method, &params).await?;
         Self::check_response(&resp)?;
-        Self::expect_data(resp.data, "conversations.history")
+        Self::expect_data(resp.data, method)
     }
 
     /// Search messages across the workspace.

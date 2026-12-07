@@ -18,6 +18,21 @@ pub(crate) fn is_conversation_id(value: &str) -> bool {
         && value.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 
+pub(crate) fn belongs_to_thread(message: &Value, channel: &str, parent_ts: &str) -> bool {
+    if message.get("channel").is_some_and(|id| id.as_str() != Some(channel)) {
+        return false;
+    }
+    let Some(ts) = message.get("ts").and_then(Value::as_str).filter(|ts| timestamp(ts)) else {
+        return false;
+    };
+    // A parent with no replies may omit thread_ts. A reply-only continuation
+    // page still identifies the parent on each reply.
+    match message.get("thread_ts") {
+        Some(thread) => thread.as_str() == Some(parent_ts),
+        None => ts == parent_ts,
+    }
+}
+
 fn channel_matches(requested: &str, returned: &str) -> bool {
     // Slack resolves names and user IDs to conversation IDs when posting.
     let id = requested.len() > 1
@@ -83,6 +98,28 @@ pub(crate) fn deletion(data: &Value, channel: &str, ts: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn thread_reads_require_targeted_parents_or_explicit_reply_membership() {
+        let parent = "123.000001";
+        let channel = "C01";
+        for message in [
+            json!({"ts":parent}),
+            json!({"ts":parent,"thread_ts":parent}),
+            json!({"ts":"123.000002","thread_ts":parent,"channel":channel}),
+        ] {
+            assert!(belongs_to_thread(&message, channel, parent));
+        }
+        for message in [
+            json!({"ts":parent,"channel":"C02"}),
+            json!({"ts":"123.000002"}),
+            json!({"ts":parent,"thread_ts":"456.000001"}),
+            json!({"ts":"bad","thread_ts":parent}),
+            json!({"ts":parent,"thread_ts":null}),
+        ] {
+            assert!(!belongs_to_thread(&message, channel, parent));
+        }
+    }
 
     #[test]
     fn posts_bind_conversation_message_and_thread() {

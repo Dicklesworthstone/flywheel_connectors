@@ -5,7 +5,7 @@ min_mesh_version = "2.0.0"
 min_protocol = "fcp2-sym/2.0"
 protocol_features = ["streaming"]
 max_datagram_bytes = 65000
-interface_hash = "blake3-256:fcp.interface.v2:56960e59d80df0f3cc511d0e6436056837d3259208a4849567e831e4f1e334c8"
+interface_hash = "blake3-256:fcp.interface.v2:dc607ca195de0850006c068d1912fe8d2000bf8383dbf76b69fb321a5d3270ba"
 
 [connector]
 id = "fcp.slack"
@@ -276,6 +276,64 @@ examples = ['{"channel": "C01234567", "limit": 100}']
 related = ["slack.post_message", "slack.search_messages"]
 
 # ────────────────────────────────────────────────────────────────
+
+[provides.operations."slack.get_thread_replies"]
+description = "Read one page of messages from a Slack thread"
+capability = "slack.read"
+risk_level = "low"
+safety_tier = "safe"
+requires_approval = "none"
+idempotency = "strict"
+revocation_freshness = "safe"
+
+[provides.operations."slack.get_thread_replies".input_schema]
+type = "object"
+required = ["channel", "thread_ts"]
+[provides.operations."slack.get_thread_replies".input_schema.properties.channel]
+type = "string"
+pattern = "^[CGD][A-Z0-9]+$"
+[provides.operations."slack.get_thread_replies".input_schema.properties.thread_ts]
+type = "string"
+description = "Parent message timestamp"
+[provides.operations."slack.get_thread_replies".input_schema.properties.limit]
+type = "integer"
+minimum = 1
+maximum = 1000
+[provides.operations."slack.get_thread_replies".input_schema.properties.cursor]
+type = "string"
+minLength = 1
+
+[provides.operations."slack.get_thread_replies".output_schema]
+type = "object"
+required = ["messages", "has_more"]
+[provides.operations."slack.get_thread_replies".output_schema.properties.messages]
+type = "array"
+items = { type = "object" }
+[provides.operations."slack.get_thread_replies".output_schema.properties.next_cursor]
+type = "string"
+[provides.operations."slack.get_thread_replies".output_schema.properties.has_more]
+type = "boolean"
+
+[provides.operations."slack.get_thread_replies".network_constraints]
+host_allow = ["slack.com", "*.slack.com"]
+port_allow = [443]
+deny_localhost = true
+deny_private_ranges = true
+deny_tailnet_ranges = true
+require_sni = true
+deny_ip_literals = true
+require_host_canonicalization = true
+dns_max_ips = 16
+max_redirects = 5
+connect_timeout_ms = 10000
+total_timeout_ms = 60000
+max_response_bytes = 10485760
+
+[provides.operations."slack.get_thread_replies".ai_hints]
+when_to_use = "Read a thread, including replies that are absent from channel history."
+common_mistakes = ["Passing a reply timestamp instead of the parent timestamp"]
+examples = ['{"channel":"C01234567","thread_ts":"1234567890.123456","limit":15}']
+related = ["slack.reply_thread", "slack.get_channel_history"]
 
 [provides.operations."slack.search_messages"]
 description = "Search messages across the workspace"
@@ -861,6 +919,7 @@ scope = "instance"
 "slack.reply_thread" = ["slack.write"]
 "slack.update_progress_draft" = ["slack.write"]
 "slack.get_channel_history" = ["slack.read"]
+"slack.get_thread_replies" = ["slack.read"]
 "slack.search_messages" = ["slack.search"]
 "slack.list_channels" = ["slack.read"]
 "slack.get_user_info" = ["slack.read"]

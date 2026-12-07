@@ -22,6 +22,7 @@ The current crate exposes these invoke operations:
 - `slack.reply_thread`
 - `slack.update_progress_draft`
 - `slack.get_channel_history`
+- `slack.get_thread_replies`
 - `slack.search_messages`
 - `slack.list_channels`
 - `slack.get_user_info`
@@ -36,7 +37,7 @@ Important runtime truths the contract preserves:
 - Package and binary name are `fcp-slack`.
 - Runtime `BaseConnector` ID is the canonical `fcp.slack`, matching the manifest and host journal identity.
 - Manifest connector ID is `fcp.slack`.
-- Manifest interface hash is `blake3-256:fcp.interface.v2:51e8630632bd9eca3ef9c8098ecf5be11f7ef49ce1a64d31a3288ffb70134587`.
+- The manifest declares its current interface hash in `manifest.interface_hash`.
 - Runtime handshake returns a SHA-256 hash of the bundled `manifest.toml`, not the manifest interface hash.
 - Configuration requires a valid `credential_id`; raw token material is rejected. The host egress boundary resolves the credential reference.
 - Optional `socket_mode_credential_id` names the app-level credential used for Socket Mode.
@@ -191,6 +192,7 @@ The host's durable journal protects events it has actually received. It does not
 | `slack.reply_thread` | `chat.postMessage` with `thread_ts` | `slack.write` | `slack.write` | `Risky` | `Medium` | `None` | `channel`, `text`, `thread_ts` |
 | `slack.update_progress_draft` | `chat.postMessage`, `chat.update`, `chat.delete` | `slack.write` | `slack.write` | `Risky` | `Medium` | `BestEffort` | `draft_id`, `channel`; update requires `text` or `progress_lines` |
 | `slack.get_channel_history` | `conversations.history` | `slack.read` | `slack.read` | `Safe` | `Low` | `Strict` | `channel`; optional `limit` |
+| `slack.get_thread_replies` | `conversations.replies` | `slack.read` | `slack.read` | `Safe` | `Low` | `Strict` | `channel`, parent `thread_ts`, optional `limit` and `cursor` |
 | `slack.search_messages` | `search.messages` | `slack.read` | `slack.read` | `Safe` | `Low` | `Strict` | `query` |
 | `slack.list_channels` | `conversations.list` | `slack.read` | `slack.read` | `Safe` | `Low` | `Strict` | optional `types` |
 | `slack.get_user_info` | `users.info` | `slack.read` | `slack.read` | `Safe` | `Low` | `Strict` | `user` |
@@ -199,6 +201,12 @@ The host's durable journal protects events it has actually received. It does not
 | `slack.download_file` | `files.info` → authenticated byte download | `slack.files.read` | `slack.files.read` | `Safe` | `Low` | `Strict` | `file_id` |
 | `slack.add_reaction` | `reactions.add` | `slack.write` | `slack.write` | `Safe` | `Low` | `BestEffort` | `channel`, `timestamp`, `name` |
 | `slack.set_channel_topic` | `conversations.setTopic` | `slack.write` | `slack.write` | `Risky` | `Medium` | `BestEffort` | `channel`, `topic` |
+
+### Reading a thread
+
+Use the conversation ID and the parent message's `ts` as `thread_ts`. A scoped token must allow both `slack:channel:<channel>` and `slack:thread:<channel>:<thread_ts>`. The provider credential also needs the history scope for that conversation type.
+
+The `messages` array preserves Slack's fields and order, including the parent when Slack returns it. A parent with zero replies can be the only result. Pass a returned `next_cursor` unchanged with the same channel and parent to read the following page. A continuation page can contain only replies. [Slack API reference](https://docs.slack.dev/reference/methods/conversations.replies/)
 
 ### File Upload Contract
 
@@ -272,7 +280,7 @@ The deterministic integration evidence is anchored on connector-local tests cove
 
 - local non-mock loopback acceptance for production `handle_invoke()` paths across `slack.post_message`, `slack.list_channels`, and `slack.set_channel_topic`
 - configuration, base URL policy, handshake, capability verification, simulate, introspection, health, doctor, self-check, shutdown, and counters
-- all twelve invoke operations and required-input validation
+- all thirteen invoke operations and required-input validation
 - operation metadata, safety tier, risk, idempotency, capability metadata, and manifest drift checks
 - Socket Mode topic parsing, topic filtering, reconnect/start gating, event topic derivation, monitor-policy gating, and event envelope construction
 - native authority, stable provider identities, one-event credit, exact ACK matching, token expiry, failed lifecycle attempts, and delivery refusal without a real consumer
