@@ -5,7 +5,7 @@ min_mesh_version = "2.0.0"
 min_protocol = "fcp2-sym/2.0"
 protocol_features = []
 max_datagram_bytes = 65000
-interface_hash = "blake3-256:fcp.interface.v2:43678144f893aa4d6bf05c06fe77b5a003660bab3e3a5985c2f67c741cf46e72"
+interface_hash = "blake3-256:fcp.interface.v2:6229bc530821c9a7b12512d0bb8db976b007fd1ebd1c2485da4ce1345b4635df"
 
 [connector]
 id = "fcp.apple-reminders"
@@ -142,6 +142,10 @@ type = "string"
 [provides.operations."apple_reminders.list_lists".output_schema.properties.lists.items.properties.name]
 type = "string"
 
+[provides.operations."apple_reminders.list_lists".output_schema.properties.lists.items.properties.resource_uri]
+type = "string"
+description = "Exact list resource for authorizing creation using its stable list_id."
+
 [provides.operations."apple_reminders.list_reminders"]
 description = "List reminders in a list or across all lists"
 capability = "apple_reminders.read"
@@ -211,6 +215,9 @@ type = "string"
 [provides.operations."apple_reminders.list_reminders".output_schema.properties.reminders.items.properties.list_id]
 type = "string"
 
+[provides.operations."apple_reminders.list_reminders".output_schema.properties.reminders.items.properties.list_resource_uri]
+type = "string"
+
 [provides.operations."apple_reminders.list_reminders".output_schema.properties.reminders.items.properties.completed]
 type = "boolean"
 
@@ -277,7 +284,7 @@ minLength = 1
 [provides.operations."apple_reminders.create_reminder".input_schema.properties.list_id]
 type = "string"
 minLength = 1
-description = "Stable identifier from list_lists. Supply either list_id or list_name."
+description = "Stable identifier from list_lists. Use list_id for an exact list grant; list_name and default placement require collection-wide authority."
 
 [provides.operations."apple_reminders.create_reminder".output_schema]
 type = "object"
@@ -292,6 +299,9 @@ type = "string"
 type = "string"
 
 [provides.operations."apple_reminders.create_reminder".output_schema.properties.list_id]
+type = "string"
+
+[provides.operations."apple_reminders.create_reminder".output_schema.properties.list_resource_uri]
 type = "string"
 
 [provides.operations."apple_reminders.complete_reminder"]

@@ -410,6 +410,13 @@ fn item_id(input: &serde_json::Value) -> FcpResult<&str> {
 }
 
 fn item_resources(operation: &str, input: &serde_json::Value) -> FcpResult<Vec<String>> {
+    if operation == OP_CREATE_REMINDER {
+        let (_, list_id) = list_selector(input)?;
+        return Ok(list_id
+            .map(crate::client::list_resource_uri)
+            .into_iter()
+            .collect());
+    }
     if matches!(
         operation,
         OP_GET_REMINDER | OP_COMPLETE_REMINDER | OP_RESCHEDULE_REMINDER
@@ -428,7 +435,7 @@ fn list_selector(input: &serde_json::Value) -> FcpResult<(Option<&str>, Option<&
         (None, None) => Ok((None, None)),
         (Some(value), None) => value.as_str().filter(|s| !s.trim().is_empty())
             .map(|name| (Some(name), None)).ok_or_else(invalid),
-        (None, Some(value)) => value.as_str().filter(|s| !s.trim().is_empty())
+        (None, Some(value)) => value.as_str().filter(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
             .map(|id| (None, Some(id))).ok_or_else(invalid),
         (Some(_), Some(_)) => Err(invalid()),
     }

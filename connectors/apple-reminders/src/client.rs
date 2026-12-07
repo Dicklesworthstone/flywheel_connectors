@@ -212,6 +212,10 @@ pub(crate) fn reminder_resource_uri(id: &str) -> String {
     format!("apple-reminders://reminder/{}", hex::encode(id.as_bytes()))
 }
 
+pub(crate) fn list_resource_uri(id: &str) -> String {
+    format!("apple-reminders://list/{}", hex::encode(id.as_bytes()))
+}
+
 fn reminder_detail(raw: &str, requested: &str) -> AppleRemindersResult<Value> {
     let [id, title, completed, due, body, due_at, remind_at]: [String; 7] = decode_result(raw)?;
     if id != requested {
@@ -365,7 +369,8 @@ fn created_reminder(
     }
     Ok(json!({
         "id": id, "title": title, "resource_uri": reminder_resource_uri(&id),
-        "list": list, "list_id": list_id, "body": body, "due_at": due_at, "remind_at": remind_at,
+        "list": list, "list_id": list_id, "list_resource_uri": list_resource_uri(&list_id),
+        "body": body, "due_at": due_at, "remind_at": remind_at,
     }))
 }
 
@@ -373,7 +378,7 @@ fn parse_list_output(raw: &str) -> AppleRemindersResult<Vec<Value>> {
     let rows: Vec<[String; 2]> = decode_result(raw)?;
     Ok(rows
         .into_iter()
-        .map(|[id, name]| json!({ "id": id, "name": name }))
+        .map(|[id, name]| json!({ "id": id, "name": name, "resource_uri": list_resource_uri(&id) }))
         .collect())
 }
 
@@ -385,7 +390,9 @@ fn parse_reminder_output(raw: &str) -> AppleRemindersResult<Vec<Value>> {
                 AppleRemindersError::Parse("Invalid completion state from Reminders".into())
             })?;
             Ok(json!({
-                "id": id, "title": title, "resource_uri": reminder_resource_uri(&id), "list": list, "list_id": list_id, "completed": completed, "due": due,
+                "id": id, "title": title, "resource_uri": reminder_resource_uri(&id),
+                "list": list, "list_id": list_id, "list_resource_uri": list_resource_uri(&list_id),
+                "completed": completed, "due": due,
             }))
         })
         .collect()
@@ -971,6 +978,7 @@ esac
             "2026-03-08T07:30:00Z"
         ]);
         let receipt = created_reminder(&row.to_string(), title, Some("L1"), &details).unwrap();
+        assert_eq!(receipt["list_resource_uri"], "apple-reminders://list/4c31");
         assert_eq!(receipt["due_at"], "2026-03-08T07:30:00Z");
         assert_eq!(receipt["remind_at"], receipt["due_at"]);
         assert_eq!(receipt["body"], input["body"]);
@@ -1393,7 +1401,13 @@ end run"#,
             args: vec![name.into()],
         }).unwrap();
         let lists = parse_list_output(&raw).unwrap();
-        assert_eq!(lists, vec![json!({"id":"1","name":name}), json!({"id":"2","name":"Inbox"})]);
+        assert_eq!(
+            lists,
+            vec![
+                json!({"id":"1","name":name,"resource_uri":"apple-reminders://list/31"}),
+                json!({"id":"2","name":"Inbox","resource_uri":"apple-reminders://list/32"}),
+            ]
+        );
     }
 
     #[test]
@@ -1404,6 +1418,7 @@ end run"#,
             .expect("complete lists");
         assert_eq!(lists[0]["name"], name);
         assert_eq!(lists[1]["id"], "L2");
+        assert_eq!(lists[0]["resource_uri"], "apple-reminders://list/4c31");
         let rows = json!([
             ["R1", title, name, "false", "Friday 6:00 PM", "L1"],
             ["R2", title, name, "true", "", "L1"],
@@ -1411,9 +1426,23 @@ end run"#,
         let reminders = parse_reminder_output(&rows.to_string()).expect("complete reminders");
         assert_eq!(reminders.len(), 2);
         assert_eq!(reminders[1], json!({
-            "id": "R2", "resource_uri": "apple-reminders://reminder/5232", "list": name, "list_id": "L1", "title": title, "completed": true, "due": ""
+            "id": "R2", "resource_uri": "apple-reminders://reminder/5232", "list": name,
+            "list_id": "L1", "list_resource_uri": "apple-reminders://list/4c31",
+            "title": title, "completed": true, "due": ""
         }));
         assert!(parse_reminder_output("[]").unwrap().is_empty());
+    }
+
+    #[test]
+    fn list_authority_uses_exact_identifier_bytes_in_a_separate_namespace() {
+        let id = "L/旅行*";
+        let lists = parse_list_output(&json!([[id, "Personal"]]).to_string()).unwrap();
+        assert_eq!(
+            lists[0]["resource_uri"],
+            "apple-reminders://list/4c2fe69785e8a18c2a"
+        );
+        assert_ne!(list_resource_uri(id), reminder_resource_uri(id));
+        assert_ne!(list_resource_uri(id), list_resource_uri("l/旅行*"));
     }
 
     #[test]

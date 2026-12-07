@@ -46,7 +46,7 @@ Important runtime truths the contract preserves:
 - `osascript_path` defaults to `/usr/bin/osascript`.
 - Configuration rejects empty, whitespace-bearing, relative, command-carrier, or non-canonical `osascript_path` values. Production clients only run `/usr/bin/osascript`.
 - `subprocess_timeout_secs` defaults to 30 and must be greater than zero.
-- `default_list` is optional and applies when list/create inputs omit `list_name`.
+- `default_list` is optional and applies when list/create inputs omit both `list_name` and `list_id`.
 - There is no provider token, OAuth flow, credential ID, or network auth material.
 - Runtime access to Reminders data is mediated by macOS, the Reminders app scripting dictionary, and the user's local Automation permission grant.
 - `configure()` validates config, builds the process client, sets configured, clears handshaken state, and clears the verifier.
@@ -103,16 +103,14 @@ This README documents runtime truth and keeps current drift visible:
 - Runtime `health()` can report ready on non-macOS after configuration because platform failure is checked by `doctor()`, `self_check()`, and actual client operations.
 - `self_check()` does not verify that Reminders.app can be automated; it only returns the Automation permission hint on macOS.
 - Schedule simulation checks the requested instant or explicit null before reporting that the update is allowed.
-- Item operations bind reminder IDs to resource URIs. Inventory and creation require collection-wide authority.
+- `list_lists` pairs each stable list ID with its `resource_uri`. To authorize creation in one list, grant `apple_reminders.create_reminder` with that URI in `resource_allow`, then pass the exact ID in `list_id`. The receipt identifies the destination with `list_resource_uri`. Name-based and default placement still require collection-wide authority.
 - `reschedule_reminder` returns the confirmed ID, resource URI, due time and alert. If the schedule cannot be confirmed after a write, inspect `get_reminder` before repeating the request.
-- List selection is by display list name only. Duplicate list names are not disambiguated.
+- Select by stable list ID when display names are duplicated across accounts.
 - The connector lists all reminders returned by the Reminders scripting dictionary, including completed reminders.
 - `create_reminder` accepts a title, optional notes in `body`, and a whole-second RFC 3339 `due_at` with an explicit offset (e.g. `2027-01-14T09:00:00-05:00`). A scheduled create sets the due date and alert together. The receipt confirms the stored notes, destination and both instants. `get_reminder` returns `due_at` and `remind_at` in UTC, or null, alongside the existing localized `due` string. If creation times out or the receipt is uncertain, inspect the list before creating another reminder.
 - `complete_reminder` is best-effort idempotent and returns the completed flag; callers needing certainty must inspect the response.
 - `InvokeRequest.deadline_ms` sets a millisecond budget from invocation entry. An expired request cannot start `osascript`. If the deadline expires after launch, inspect Reminders before repeating a write.
 - No dedicated tracked verification shell script exists for this connector.
-
-A follow-up parity bead should decide whether to expose richer reminder fields, add resource URI binding for lists and reminders, make simulation validate input and platform state, surface Automation permission failure more explicitly, consider a safe reminder-update path if needed, add stable list disambiguation, and reconcile the manifest's `system.exec` prohibition with the intentional bounded `osascript` carveout in a machine-checkable way.
 
 ## First-Slice Scope
 

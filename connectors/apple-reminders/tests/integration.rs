@@ -67,6 +67,71 @@ async fn item_grants_allow_only_the_selected_reminder() {
 }
 
 #[fcp_async_core::runtime::test]
+async fn list_grant_authorizes_creation_only_by_its_exact_id() {
+    let instance = make_instance_id("create-list");
+    let (connector, key) = configure_and_handshake(&instance).await;
+    let zone = ZoneId::private();
+    let resource = "apple-reminders://list/4c2f31";
+    for (selection, allowed) in [
+        (json!({"list_id":"L/1"}), true),
+        (json!({"list_id":"l/1"}), false),
+        (json!({"list_id":"L/1*"}), false),
+        (json!({"list_id":"L/1\u{0}"}), false),
+        (json!({"list_name":"L/1"}), false),
+        (json!({}), false),
+        (json!({"list_id":"L/1", "list_name":"Personal"}), false),
+    ] {
+        let mut input = selection;
+        input["title"] = json!("Fixture");
+        let token = || {
+            scoped_token(
+                &key,
+                &instance,
+                OP_CREATE_REMINDER,
+                CAP_WRITE,
+                &zone,
+                resource,
+            )
+        };
+        let simulate = SimulateRequest::new(
+            connector.id().clone(),
+            OperationId::from_static(OP_CREATE_REMINDER),
+            zone.clone(),
+            input.clone(),
+            token(),
+        );
+        assert_eq!(
+            connector.simulate(simulate).await.unwrap().would_succeed,
+            allowed
+        );
+        let mut invocation =
+            invoke_request(connector.id(), OP_CREATE_REMINDER, &zone, input, token());
+        invocation.deadline_ms = Some(0);
+        let error = connector.invoke(invocation).await.unwrap_err();
+        if allowed {
+            assert!(
+                matches!(error, FcpError::External { message, .. } if message.contains("before osascript was launched"))
+            );
+        } else {
+            assert!(matches!(
+                error,
+                FcpError::ResourceNotAllowed { .. } | FcpError::InvalidRequest { .. }
+            ));
+        }
+    }
+    let input = json!({"title":"Fixture","list_name":"Personal"});
+    let broad = valid_token(&key, &instance, OP_CREATE_REMINDER, CAP_WRITE, &zone);
+    let simulate = SimulateRequest::new(
+        connector.id().clone(),
+        OperationId::from_static(OP_CREATE_REMINDER),
+        zone,
+        input,
+        broad,
+    );
+    assert!(connector.simulate(simulate).await.unwrap().would_succeed);
+}
+
+#[fcp_async_core::runtime::test]
 async fn malformed_reschedules_cannot_dispatch_or_simulate_successfully() {
     let instance = make_instance_id("invalid-schedule");
     let (connector, key) = configure_and_handshake(&instance).await;
