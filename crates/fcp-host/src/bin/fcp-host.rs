@@ -214,6 +214,8 @@ mod native_artifact;
 mod native_checkpoint;
 #[path = "fcp-host/native_cron_state.rs"]
 mod native_cron_state;
+#[path = "fcp-host/native_environment.rs"]
+mod native_environment;
 #[path = "fcp-host/native_events.rs"]
 mod native_events;
 #[path = "fcp-host/native_framing.rs"]
@@ -7116,14 +7118,9 @@ impl ConnectorProcessRunner {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        // Checkpoint authority is per child and host-owned. Never inherit a
-        // restore instruction or deployment binding from the host's shell.
-        cmd.env_remove(fcp_core::CONNECTOR_HANDOFF_DEPLOYMENT_DIGEST_ENV);
-        cmd.env_remove(fcp_core::CONNECTOR_HANDOFF_RESTORE_ID_ENV);
-
-        for (key, value) in env {
-            cmd.env(key, value);
-        }
+        // Start with a filtered snapshot for every control, cold and pooled worker.
+        cmd.env_clear()
+            .envs(native_environment::for_child(std::env::vars_os(), env));
         if let Some(directory) = cron_state_dir {
             // The host process environment may hold the shared state root.
             cmd.env(CONNECTOR_STATE_DIR_ENV, directory);
@@ -38998,6 +38995,62 @@ while IFS= read -r _request; do :; done
                 .unwrap()
                 .unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[fcp_async_core::runtime::test]
+    async fn connector_process_runner_isolates_host_environment() {
+        const MARKER: &str = "FCP_TEST_NATIVE_ENVIRONMENT_CHILD";
+        if std::env::var_os(MARKER).is_none() {
+            // Supply the host's ambient values in a separate test process.
+            // Changing this runner's environment would race parallel tests.
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::connector_process_runner_isolates_host_environment",
+                    "--nocapture",
+                ])
+                .env(MARKER, "1")
+                .env("FCP_HOST_ADMIN_BEARER_TOKEN", "fixture-admin")
+                .env("FCP_HOST_CONNECTORS_FILE", "/fixture-inventory")
+                .env("FCP_HOST_EGRESS_PROXY_URL", "unix:///fixture/egress.sock")
+                .env("PROVIDER_TOKEN", "ambient")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            return;
+        }
+        let script = r#"
+IFS= read -r _request || exit 1
+test -z "${FCP_HOST_ADMIN_BEARER_TOKEN+x}" || exit 1
+test -z "${FCP_HOST_CONNECTORS_FILE+x}" || exit 1
+test -z "${FCP_HOST_MESH_SIGNING_KEY_FILE+x}" || exit 1
+test "$FCP_HOST_EGRESS_PROXY_URL" = unix:///fixture/egress.sock || exit 1
+test "$PROVIDER_TOKEN" = managed || exit 1
+printf '%s\n' '{"jsonrpc":"2.0","id":"0:0","result":{"isolated":true}}'
+while IFS= read -r _request; do :; done
+"#;
+        let managed = BTreeMap::from([
+            ("PROVIDER_TOKEN".to_owned(), "managed".to_owned()),
+            (
+                "FCP_HOST_MESH_SIGNING_KEY_FILE".to_owned(),
+                "/fixture-key".to_owned(),
+            ),
+        ]);
+        let mut runner = ConnectorProcessRunner::spawn(
+            "/bin/sh",
+            &["-c".to_owned(), script.to_owned()],
+            &managed,
+        )
+        .await
+        .unwrap();
+        let reply = runner.request("health", json!({})).await.unwrap();
+        assert_eq!(reply["result"]["isolated"], true);
     }
 
     #[cfg(unix)]

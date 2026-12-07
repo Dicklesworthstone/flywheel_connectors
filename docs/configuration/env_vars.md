@@ -63,6 +63,22 @@ Legacy evaluation variable from the earlier V2 cutover prototype. New fcp-host
 boot behavior is controlled by `FCP_V2_INSUFFICIENT_PEERS_BEHAVIOR` and
 `FCP_TRUTH_PRECEDENCE_DEFAULT=v2`.
 
+## Native connector processes
+
+Native connectors inherit ordinary process settings such as `PATH` and provider
+configuration. Entries in the connector's managed `env` map override inherited
+values. The host reserves the `FCP_HOST_*` namespace for its own configuration
+and keeps settings such as admin credentials, webhook tokens and inventory paths
+out of native child environments. The SDK callback setting
+`FCP_HOST_EGRESS_PROXY_URL` can be supplied either way. The checkpoint protocol
+opt-in `FCP_HOST_NATIVE_CHECKPOINT_PROTOCOL` reaches the child only when supplied
+in its managed configuration.
+
+The host supplies checkpoint restore and deployment values for each launch.
+To give a state writer its own object ID or MAC keys, configure the
+connector-prefixed aliases in that connector's managed `env` map. Host-prefixed
+aliases remain available to the host's canonical store reader.
+
 ## Canonical Connector-State Store Authentication
 
 Unlike the process-wide startup settings above, these values belong to a
