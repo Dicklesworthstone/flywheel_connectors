@@ -5,7 +5,7 @@ min_mesh_version = "2.0.0"
 min_protocol = "fcp2-sym/2.0"
 protocol_features = []
 max_datagram_bytes = 65000
-interface_hash = "blake3-256:fcp.interface.v2:e8964d7b0a349020cb296fadf90ecbadabefdc11ad3ae207b818d24eb0e9edb1"
+interface_hash = "blake3-256:fcp.interface.v2:9aef5fa8a725c8ef80898863e6dd79b90d8aefbd736977313309b4868e5904d8"
 
 [connector]
 id = "fcp.apple-reminders"
@@ -339,6 +339,76 @@ type = "string"
 
 [provides.operations."apple_reminders.complete_reminder".output_schema.properties.completed]
 type = "boolean"
+
+[provides.operations."apple_reminders.get_reminder"]
+description = "Read a single reminder by its stable identifier"
+capability = "apple_reminders.read"
+risk_level = "low"
+safety_tier = "safe"
+requires_approval = "none"
+idempotency = "strict"
+
+[provides.operations."apple_reminders.get_reminder".network_constraints]
+host_allow = ["none.invalid"]
+port_allow = [0]
+ip_allow = []
+cidr_deny = []
+deny_localhost = true
+deny_private_ranges = true
+deny_tailnet_ranges = true
+require_sni = false
+spki_pins = []
+deny_ip_literals = true
+require_host_canonicalization = true
+dns_max_ips = 0
+max_redirects = 0
+connect_timeout_ms = 10000
+total_timeout_ms = 30000
+max_response_bytes = 65536
+
+[provides.operations."apple_reminders.get_reminder".ai_hints]
+when_to_use = "Read one reminder after creation or completion using the identifier returned by Reminders."
+common_mistakes = ["Using a title in place of the stable reminder_id."]
+examples = ['{"reminder_id":"x-apple-reminder://A1B2C3"}']
+related = ["apple_reminders.create_reminder", "apple_reminders.complete_reminder"]
+
+[provides.operations."apple_reminders.get_reminder".input_schema]
+required = ["reminder_id"]
+type = "object"
+
+[provides.operations."apple_reminders.get_reminder".input_schema.properties.reminder_id]
+type = "string"
+
+[provides.operations."apple_reminders.get_reminder".output_schema]
+required = ["id", "title", "completed", "due", "body", "resource_uri"]
+type = "object"
+
+[provides.operations."apple_reminders.get_reminder".output_schema.properties.id]
+type = "string"
+
+[provides.operations."apple_reminders.get_reminder".output_schema.properties.title]
+type = "string"
+
+[provides.operations."apple_reminders.get_reminder".output_schema.properties.completed]
+type = "boolean"
+
+[provides.operations."apple_reminders.get_reminder".output_schema.properties.due]
+type = "string"
+
+[provides.operations."apple_reminders.get_reminder".output_schema.properties.body]
+type = "string"
+
+[provides.operations."apple_reminders.get_reminder".output_schema.properties.resource_uri]
+type = "string"
+
+[provides.operations."apple_reminders.list_reminders".output_schema.properties.reminders.items.properties.resource_uri]
+type = "string"
+
+[provides.operations."apple_reminders.create_reminder".output_schema.properties.resource_uri]
+type = "string"
+
+[provides.operations."apple_reminders.complete_reminder".output_schema.properties.resource_uri]
+type = "string"
 
 [sandbox]
 profile = "strict"

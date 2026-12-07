@@ -36,6 +36,11 @@ on encodeResult(resultItems)
   set resultText to current application's NSString's alloc()'s initWithData:resultData encoding:(current application's NSUTF8StringEncoding)
   return resultText as text
 end encodeResult
+
+on sameId(actualId, requestedId)
+  set actualText to current application's NSString's stringWithString:actualId
+  return (actualText's isEqualToString:requestedId) as boolean
+end sameId
 "#;
 
 const LIST_LISTS_SCRIPT: &str = r#"
@@ -99,20 +104,33 @@ on run argv
 end run
 "#;
 
+const GET_REMINDER_SCRIPT: &str = r#"
+on run argv
+  set reminderId to item 1 of argv
+  tell application "Reminders"
+    set theReminder to reminder id reminderId
+    set actualId to id of theReminder as text
+    if not my sameId(actualId, reminderId) then error "Reminders returned a different identifier"
+    set dueText to ""
+    set dueValue to due date of theReminder
+    if dueValue is not missing value then set dueText to dueValue as text
+    set bodyText to body of theReminder
+    if bodyText is missing value then set bodyText to ""
+    return my encodeResult({actualId, (name of theReminder as text), ((completed of theReminder) as text), dueText, (bodyText as text)})
+  end tell
+end run
+"#;
+
 const COMPLETE_REMINDER_SCRIPT: &str = r#"
 on run argv
   set reminderId to item 1 of argv
   tell application "Reminders"
-    repeat with theList in lists
-      repeat with theReminder in reminders of theList
-        if (id of theReminder as text) is reminderId then
-          set completed of theReminder to true
-          return my encodeResult({(id of theReminder as text), (name of theReminder as text), ((completed of theReminder) as text)})
-        end if
-      end repeat
-    end repeat
+    set theReminder to reminder id reminderId
+    set actualId to id of theReminder as text
+    if not my sameId(actualId, reminderId) then error "Reminders returned a different identifier"
+    set completed of theReminder to true
+    return my encodeResult({(id of theReminder as text), (name of theReminder as text), ((completed of theReminder) as text)})
   end tell
-  error "Reminder not found"
 end run
 "#;
 
@@ -134,6 +152,21 @@ fn decode_result<T: serde::de::DeserializeOwned>(raw: &str) -> AppleRemindersRes
         .map_err(|_| AppleRemindersError::Parse("Invalid or incomplete Reminders result".into()))
 }
 
+pub(crate) fn reminder_resource_uri(id: &str) -> String {
+    format!("apple-reminders://reminder/{}", hex::encode(id.as_bytes()))
+}
+
+fn reminder_detail(raw: &str, requested: &str) -> AppleRemindersResult<Value> {
+    let [id, title, completed, due, body]: [String; 5] = decode_result(raw)?;
+    if id != requested {
+        return Err(AppleRemindersError::Parse("Reminders returned a different identifier".into()));
+    }
+    let completed = completed.parse::<bool>().map_err(|_| {
+        AppleRemindersError::Parse("Invalid completion state from Reminders".into())
+    })?;
+    Ok(json!({ "id": id, "title": title, "resource_uri": reminder_resource_uri(&id), "completed": completed, "due": due, "body": body }))
+}
+
 fn parse_list_output(raw: &str) -> AppleRemindersResult<Vec<Value>> {
     let rows: Vec<[String; 2]> = decode_result(raw)?;
     Ok(rows
@@ -150,7 +183,7 @@ fn parse_reminder_output(raw: &str) -> AppleRemindersResult<Vec<Value>> {
                 AppleRemindersError::Parse("Invalid completion state from Reminders".into())
             })?;
             Ok(json!({
-                "id": id, "title": title, "list": list, "list_id": list_id, "completed": completed, "due": due,
+                "id": id, "title": title, "resource_uri": reminder_resource_uri(&id), "list": list, "list_id": list_id, "completed": completed, "due": due,
             }))
         })
         .collect()
@@ -337,7 +370,18 @@ return my encodeResult({collectionCount})"#,
         if id.is_empty() {
             return Err(AppleRemindersError::Parse("Created reminder has no id".into()));
         }
-        Ok(json!({ "id": id, "title": title, "list": list, "list_id": actual_list }))
+        Ok(json!({ "id": id, "title": title, "resource_uri": reminder_resource_uri(&id), "list": list, "list_id": actual_list }))
+    }
+
+    pub fn get_reminder(&self, reminder_id: &str) -> AppleRemindersResult<Value> {
+        if reminder_id.trim().is_empty() {
+            return Err(AppleRemindersError::Config("reminder_id must not be empty".into()));
+        }
+        let raw = self.run_invocation(ScriptInvocation {
+            script: GET_REMINDER_SCRIPT,
+            args: vec![reminder_id.to_owned()],
+        })?;
+        reminder_detail(&raw, reminder_id)
     }
 
     pub fn complete_reminder(&self, reminder_id: &str) -> AppleRemindersResult<Value> {
@@ -351,7 +395,7 @@ return my encodeResult({collectionCount})"#,
         if id != reminder_id || completed != "true" {
             return Err(AppleRemindersError::Parse("Reminder completion was not confirmed".into()));
         }
-        Ok(json!({ "id": id, "title": title, "completed": true }))
+        Ok(json!({ "id": id, "title": title, "resource_uri": reminder_resource_uri(&id), "completed": true }))
     }
 }
 
@@ -503,6 +547,18 @@ esac
         permissions.set_mode(0o700);
         fs::set_permissions(executable, permissions).expect("chmod fake osascript");
         argv_log
+    }
+
+    #[test]
+    fn reminder_detail_binds_identity_and_preserves_provider_state() {
+        let raw = r#"["R/1","Milk","false","","notes"]"#;
+        let value = reminder_detail(raw, "R/1").unwrap();
+        assert_eq!(value["completed"], false);
+        assert_eq!(value["body"], "notes");
+        assert_eq!(value["resource_uri"], "apple-reminders://reminder/522f31");
+        assert!(reminder_detail(raw, "r/1").is_err());
+        assert!(reminder_detail(&raw.replace("false", "yes"), "R/1").is_err());
+        assert!(reminder_detail("[]", "R/1").is_err());
     }
 
     #[test]
@@ -847,7 +903,7 @@ esac
         let reminders = parse_reminder_output(&rows.to_string()).expect("complete reminders");
         assert_eq!(reminders.len(), 2);
         assert_eq!(reminders[1], json!({
-            "id": "R2", "list": name, "list_id": "L1", "title": title, "completed": true, "due": ""
+            "id": "R2", "resource_uri": "apple-reminders://reminder/5232", "list": name, "list_id": "L1", "title": title, "completed": true, "due": ""
         }));
         assert!(parse_reminder_output("[]").unwrap().is_empty());
     }

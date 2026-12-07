@@ -26,6 +26,7 @@ const OP_HEALTH: &str = "apple_reminders.health";
 const OP_LIST_LISTS: &str = "apple_reminders.list_lists";
 const OP_LIST_REMINDERS: &str = "apple_reminders.list_reminders";
 const OP_CREATE_REMINDER: &str = "apple_reminders.create_reminder";
+const OP_GET_REMINDER: &str = "apple_reminders.get_reminder";
 const OP_COMPLETE_REMINDER: &str = "apple_reminders.complete_reminder";
 const OPERATION_ORDER: &[&str] = &[
     OP_HEALTH,
@@ -33,6 +34,7 @@ const OPERATION_ORDER: &[&str] = &[
     OP_LIST_REMINDERS,
     OP_CREATE_REMINDER,
     OP_COMPLETE_REMINDER,
+    OP_GET_REMINDER,
 ];
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -113,17 +115,9 @@ impl AppleRemindersConnector {
     fn invoke_inner(&self, req: InvokeRequest) -> FcpResult<InvokeResponse> {
         self.base.check_ready()?;
         let verifier = self.verifier.as_ref().ok_or(FcpError::NotHandshaken)?;
-        let required_cap = match req.operation.as_str() {
-            OP_HEALTH | OP_LIST_LISTS | OP_LIST_REMINDERS => CapabilityId::from_static(CAP_READ),
-            OP_CREATE_REMINDER | OP_COMPLETE_REMINDER => CapabilityId::from_static(CAP_WRITE),
-            operation => {
-                return Err(FcpError::InvalidRequest {
-                    code: 1004,
-                    message: format!("Unknown operation: {operation}"),
-                });
-            }
-        };
-        verifier.verify_bound(req.capability_token, &required_cap, &req.operation, &[])?;
+        let required_cap = required_capability(req.operation.as_str())?;
+        let resources = item_resources(req.operation.as_str(), &req.input)?;
+        verifier.verify_bound(req.capability_token, &required_cap, &req.operation, &resources)?;
         let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
         let output = match req.operation.as_str() {
             OP_HEALTH => json!({
@@ -153,19 +147,12 @@ impl AppleRemindersConnector {
                     .create_reminder_in(title, list_name, list_id)
                     .map_err(|error| error.to_fcp_error())?
             }
-            OP_COMPLETE_REMINDER => {
-                let reminder_id = req
-                    .input
-                    .get("reminder_id")
-                    .and_then(|value| value.as_str())
-                    .ok_or_else(|| FcpError::InvalidRequest {
-                        code: 1005,
-                        message: "Missing reminder_id".into(),
-                    })?;
-                client
-                    .complete_reminder(reminder_id)
-                    .map_err(|error| error.to_fcp_error())?
-            }
+            OP_GET_REMINDER => client
+                .get_reminder(item_id(&req.input)?)
+                .map_err(|error| error.to_fcp_error())?,
+            OP_COMPLETE_REMINDER => client
+                .complete_reminder(item_id(&req.input)?)
+                .map_err(|error| error.to_fcp_error())?,
             operation => {
                 return Err(FcpError::InvalidRequest {
                     code: 1004,
@@ -344,8 +331,12 @@ impl FcpConnector for AppleRemindersConnector {
                 FcpError::NotHandshaken.error_code(),
             ));
         };
+        let resources = match item_resources(req.operation.as_str(), &req.input) {
+            Ok(resources) => resources,
+            Err(error) => return Ok(SimulateResponse::denied(req.id, error.to_string(), error.error_code())),
+        };
         if let Err(error) =
-            verifier.verify_bound(req.capability_token, &capability, &req.operation, &[])
+            verifier.verify_bound(req.capability_token, &capability, &req.operation, &resources)
         {
             let mut response =
                 SimulateResponse::denied(req.id, error.to_string(), error.error_code());
@@ -382,6 +373,22 @@ impl FcpConnector for AppleRemindersConnector {
     }
 }
 
+fn item_id(input: &serde_json::Value) -> FcpResult<&str> {
+    let id = input.get("reminder_id").and_then(serde_json::Value::as_str)
+        .ok_or_else(|| FcpError::InvalidRequest { code: 1005, message: "Missing reminder_id".into() })?;
+    if id.trim().is_empty() || id.chars().any(char::is_control) {
+        return Err(FcpError::InvalidRequest { code: 1003, message: "Invalid reminder_id".into() });
+    }
+    Ok(id)
+}
+
+fn item_resources(operation: &str, input: &serde_json::Value) -> FcpResult<Vec<String>> {
+    if matches!(operation, OP_GET_REMINDER | OP_COMPLETE_REMINDER) {
+        return Ok(vec![crate::client::reminder_resource_uri(item_id(input)?)]);
+    }
+    Ok(Vec::new())
+}
+
 fn list_selector(input: &serde_json::Value) -> FcpResult<(Option<&str>, Option<&str>)> {
     let invalid = || FcpError::InvalidRequest {
         code: 1005,
@@ -399,7 +406,7 @@ fn list_selector(input: &serde_json::Value) -> FcpResult<(Option<&str>, Option<&
 
 fn required_capability(operation: &str) -> FcpResult<CapabilityId> {
     match operation {
-        OP_HEALTH | OP_LIST_LISTS | OP_LIST_REMINDERS => Ok(CapabilityId::from_static(CAP_READ)),
+        OP_HEALTH | OP_LIST_LISTS | OP_LIST_REMINDERS | OP_GET_REMINDER => Ok(CapabilityId::from_static(CAP_READ)),
         OP_CREATE_REMINDER | OP_COMPLETE_REMINDER => Ok(CapabilityId::from_static(CAP_WRITE)),
         _ => Err(FcpError::InvalidRequest {
             code: 1004,
@@ -533,7 +540,7 @@ mod tests {
     #[test]
     fn operations_catalog_contains_expected_entries() {
         let operations = AppleRemindersConnector::operations_info();
-        assert_eq!(operations.len(), 5);
+        assert_eq!(operations.len(), 6);
         let operation_ids: Vec<_> = operations
             .iter()
             .map(|operation| operation.id.as_str())
@@ -613,6 +620,7 @@ mod tests {
             OP_LIST_REMINDERS,
             OP_CREATE_REMINDER,
             OP_COMPLETE_REMINDER,
+            OP_GET_REMINDER,
         ] {
             let marker = format!("[provides.operations.\"{operation}\".ai_hints]");
             let maybe_block = MANIFEST_TOML.split_once(&marker).map(|(_, remainder)| {

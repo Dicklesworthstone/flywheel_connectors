@@ -38,6 +38,27 @@ const REMINDER_TITLE: &str = "Private reminder title";
 const LIST_NAME: &str = "Private reminder list";
 
 #[fcp_async_core::runtime::test]
+async fn item_grants_allow_only_the_selected_reminder() {
+    let instance = make_instance_id("scoped");
+    let (connector, key) = configure_and_handshake(&instance).await;
+    let resource = "apple-reminders://reminder/522f31";
+    for (op, cap) in [("apple_reminders.get_reminder", CAP_READ), (OP_COMPLETE_REMINDER, CAP_WRITE)] {
+        let token = || scoped_token(&key, &instance, op, cap, &ZoneId::private(), resource);
+        for (id, allowed) in [("R/1", true), ("r/1", false), ("*", false), ("", false)] {
+            let input = json!({"reminder_id":id});
+            let request = SimulateRequest::new(connector.id().clone(), OperationId::from_static(op),
+                ZoneId::private(), input.clone(), token());
+            assert_eq!(connector.simulate(request).await.unwrap().would_succeed, allowed);
+            if !allowed {
+                let err = connector.invoke(invoke_request(connector.id(), op, &ZoneId::private(),
+                    input, token())).await.expect_err("unauthorized item reached dispatch");
+                assert!(matches!(err, FcpError::InvalidRequest { .. } | FcpError::ResourceNotAllowed { .. }));
+            }
+        }
+    }
+}
+
+#[fcp_async_core::runtime::test]
 async fn lifecycle_health_simulate_shutdown_and_jsonl_logging() {
     let instance_id = make_instance_id("lifecycle");
     let (mut connector, signing_key) = configure_and_handshake(&instance_id).await;
@@ -553,9 +574,20 @@ fn valid_token(
     capability: &'static str,
     zone_id: &ZoneId,
 ) -> CapabilityToken {
+    scoped_token(signing_key, instance_id, operation, capability, zone_id, "*")
+}
+
+fn scoped_token(
+    signing_key: &Ed25519SigningKey,
+    instance_id: &InstanceId,
+    operation: &'static str,
+    capability: &'static str,
+    zone_id: &ZoneId,
+    resource: &str,
+) -> CapabilityToken {
     let now = Utc::now();
     let constraints = CapabilityConstraints {
-        resource_allow: vec!["*".into()],
+        resource_allow: vec![resource.to_owned()],
         ..Default::default()
     };
     let mut cbor = Vec::new();

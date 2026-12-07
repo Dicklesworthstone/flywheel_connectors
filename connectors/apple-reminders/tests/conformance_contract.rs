@@ -16,6 +16,7 @@ const OP_HEALTH: &str = "apple_reminders.health";
 const OP_LIST_LISTS: &str = "apple_reminders.list_lists";
 const OP_LIST_REMINDERS: &str = "apple_reminders.list_reminders";
 const OP_CREATE_REMINDER: &str = "apple_reminders.create_reminder";
+const OP_GET_REMINDER: &str = "apple_reminders.get_reminder";
 const OP_COMPLETE_REMINDER: &str = "apple_reminders.complete_reminder";
 
 const CAP_READ: &str = "apple_reminders.read";
@@ -54,6 +55,12 @@ fn apple_reminders_schema_operation_and_error_contracts_are_advertised() {
                 capability: CAP_WRITE,
                 required_input_fields: &["title"],
                 output_fields: &["id", "title", "list"],
+            },
+            OperationContract {
+                id: OP_GET_REMINDER,
+                capability: CAP_READ,
+                required_input_fields: &["reminder_id"],
+                output_fields: &["id", "title", "completed", "body", "due", "resource_uri"],
             },
             OperationContract {
                 id: OP_COMPLETE_REMINDER,
@@ -139,6 +146,7 @@ fn apple_reminders_advertises_complete_operation_matrix_with_user_facing_metadat
             IdempotencyClass::None,
             Some(ApprovalMode::Policy),
         ),
+        (OP_GET_REMINDER, CAP_READ, RiskLevel::Low, SafetyTier::Safe, IdempotencyClass::Strict, None),
         (
             OP_COMPLETE_REMINDER,
             CAP_WRITE,

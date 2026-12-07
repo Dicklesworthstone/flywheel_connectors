@@ -22,6 +22,7 @@ The current crate exposes these runtime operation IDs:
 - `apple_reminders.list_lists`
 - `apple_reminders.list_reminders`
 - `apple_reminders.create_reminder`
+- `apple_reminders.get_reminder`
 - `apple_reminders.complete_reminder`
 
 Runtime introspection derives operation descriptions, schemas, risk, safety,
@@ -55,7 +56,7 @@ Important runtime truths the contract preserves:
 - `self_check()` reports degraded when not configured, failed on non-macOS platforms, and otherwise returns ok with an Automation permission hint. It does not touch Reminders.app.
 - Runtime `invoke()` uses the FCP `InvokeRequest` shape: `operation`, `input`, and `capability_token`.
 - Runtime `invoke()` requires configured and handshaken base state and verifies a bound capability token for the operation capability.
-- Runtime capability verification currently passes an empty resource URI list for all Apple Reminders operations.
+- Inventory and creation return a `resource_uri` for each reminder. A capability for `get_reminder` or `complete_reminder` can restrict `resource_allow` to that exact URI. Both simulation and invocation derive it from the requested ID. The URI suffix is the lowercase hexadecimal encoding of the ID’s UTF-8 bytes.
 - Runtime `simulate()` validates known operation, configured state, handshake state, and bound capability token. It does not validate full input schema, macOS platform availability, Reminders.app availability, or Automation permission.
 - Runtime `shutdown()` clears config, client, verifier, configured state, and handshaken state.
 - Runtime `subscribe()` and `unsubscribe()` are unsupported.
@@ -70,6 +71,7 @@ The runtime uses these local AppleScript request shapes:
 | `apple_reminders.list_lists` | `apple_reminders.read` | none | Run a static script that lists Reminders lists and returns id/name pairs. |
 | `apple_reminders.list_reminders` | `apple_reminders.read` | none | Run a static script that lists reminders across lists or within optional `list_name`. |
 | `apple_reminders.create_reminder` | `apple_reminders.write` | `title` | Run a static script that creates a reminder in requested `list_name`, configured default list, or first list. |
+| `apple_reminders.get_reminder` | `apple_reminders.read` | `reminder_id` | Read one reminder’s title, body, completion state, and due date. |
 | `apple_reminders.complete_reminder` | `apple_reminders.write` | `reminder_id` | Run a static script that finds a reminder by stable identifier and sets `completed` to true. |
 
 Process and parsing behavior:
