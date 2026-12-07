@@ -2197,8 +2197,9 @@ fwc watch REQUEST_ID --host http://127.0.0.1:8787 \
 ```
 
 The credential is the host admin bearer token, supplied by the file or
-`FCP_HOST_ADMIN_BEARER_TOKEN`. It is sent only to that host's invocation
-inspection endpoint with owner-zone access. `invocation` and `watch` require
+`FCP_HOST_ADMIN_BEARER_TOKEN`. The CLI sends it to the selected host's
+protected history and result endpoints with owner-zone access.
+`invocation` and `watch` require
 HTTPS, literal loopback HTTP, or a Unix socket, and disable ambient proxies,
 redirects and transport retries. Watching submits no invocation and does not
 replay or cancel work.
@@ -2221,6 +2222,22 @@ A timeout or later lookup failure preserves the last observation and marks it
 as historical. Expiry of the watch's deadline is not expiry or cancellation of
 the operation itself. Use `fwc invocation REQUEST_ID --attempt-id N` for a
 single exact lookup when reconciling a stopped watch.
+
+If a standalone invoke loses its reply, use the attempt ID from the executor's
+history to recover its output.
+
+```bash
+fwc invocation REQUEST_ID --attempt-id 7 --recover-output --json \
+    --host http://127.0.0.1:8787 --admin-token-file admin.token
+```
+
+The executor must have enabled private retention with
+`FCP_HOST_INVOCATION_RESULTS_DIR` when it finalized the call. The CLI returns
+the verified value in `output`, including an explicit JSON null, together with
+its response digest and expiration in `output_recovery`. The two reads share
+the configured host read timeout. An unavailable or invalid result leaves the
+execution history visible and returns a failing exit status. Recovery never
+resubmits the original operation.
 
 ### Cancel a Live Operation
 

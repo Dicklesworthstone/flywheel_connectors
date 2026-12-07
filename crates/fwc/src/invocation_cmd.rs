@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use clap::Args;
 use fcp_host::{
-    InvocationOutcome, InvocationQueryRequest, InvocationQueryResponse,
+    InvocationOutcome, InvocationQueryRequest, InvocationQueryResponse, InvocationResultBinding,
     InvocationResultQueryRequest, InvocationResultQueryResponse, MeshInvocationIdentity,
     MeshInvocationObservation, MeshInvocationOutcome, MeshInvocationRecord,
 };
@@ -40,6 +40,11 @@ pub(crate) struct InvocationArgs {
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     attempt_id: Option<u64>,
 
+    /// Return the private output of this exact finalized executor-local attempt.
+    /// Requires host result retention and an owner-zone admin credential.
+    #[arg(long, requires = "attempt_id")]
+    recover_output: bool,
+
     /// Read the host admin bearer secret from this file.
     ///
     /// Defaults to FCP_HOST_ADMIN_BEARER_TOKEN. Sent only to the selected host's
@@ -60,6 +65,9 @@ pub(crate) enum LookupFailure {
     Http(u16),
     InvalidResponse,
     InvalidResult,
+    ResultRequiresAttempt,
+    ResultUnbound,
+    ResultNotRetained,
     ResponseTooLarge,
     ResultTooLarge,
 }
@@ -122,6 +130,21 @@ impl LookupFailure {
                 "The private result's exact attempt, effect binding, response digest or retention period could not be verified.",
                 CliExitCode::Transport,
             ),
+            Self::ResultRequiresAttempt => (
+                "invocation-result-requires-attempt",
+                "Select an exact --attempt-id before recovering private output.",
+                CliExitCode::Validation,
+            ),
+            Self::ResultUnbound => (
+                "invocation-result-unbound",
+                "Recovery requires a durable, finalized success and its exact effect binding on the executor that ran it.",
+                CliExitCode::Validation,
+            ),
+            Self::ResultNotRetained => (
+                "invocation-result-not-retained",
+                "The executor has no private response for this attempt. The execution history still describes the observed effect.",
+                CliExitCode::Validation,
+            ),
             Self::ResponseTooLarge => (
                 "invocation-query-response-too-large",
                 "The host invocation metadata response exceeded the 512 KiB read limit.",
@@ -148,6 +171,13 @@ pub(crate) fn dispatch(
     args: &InvocationArgs,
     explicit_host: Option<&str>,
 ) -> Result<DispatchOutcome> {
+    if args.recover_output && args.attempt_id.is_none() {
+        return Ok(lookup_failure(
+            args,
+            None,
+            LookupFailure::ResultRequiresAttempt,
+        ));
+    }
     if args.operation_id.trim().is_empty()
         || args.operation_id.len() > MAX_OPERATION_ID_BYTES
         || args.operation_id.chars().any(char::is_control)
@@ -160,7 +190,7 @@ pub(crate) fn dispatch(
         Ok(None) => return Ok(lookup_failure(args, None, LookupFailure::MissingHost)),
         Err(_) => return Ok(lookup_failure(args, None, LookupFailure::InvalidHost)),
     };
-    let client = match HostAdminClient::for_invocation_inspection(&host.endpoint) {
+    let mut client = match HostAdminClient::for_invocation_inspection(&host.endpoint) {
         Ok(client) => client,
         Err(_) => {
             return Ok(lookup_failure(
@@ -178,10 +208,54 @@ pub(crate) fn dispatch(
         operation_id: args.operation_id.clone(),
         attempt_id: args.attempt_id,
     };
-    match query_invocation(&client, &request, &token) {
-        Ok(response) => Ok(lookup_result(args, &host.endpoint, response)),
-        Err(error) => Ok(lookup_failure(args, Some(&host.endpoint), error)),
+    let started = Instant::now();
+    let history = match query_invocation(&client, &request, &token) {
+        Ok(history) => history,
+        Err(error) => return Ok(lookup_failure(args, Some(&host.endpoint), error)),
+    };
+    if !args.recover_output {
+        return Ok(lookup_result(args, &host.endpoint, history));
     }
+
+    let binding = history
+        .invocation
+        .as_ref()
+        .and_then(|record| InvocationResultBinding::from_record(record).ok());
+    let mut outcome = lookup_result(args, &host.endpoint, history);
+    client.read_timeout = client.read_timeout.saturating_sub(started.elapsed());
+    let recovery = binding
+        .ok_or(LookupFailure::ResultUnbound)
+        .and_then(|binding| {
+            if client.read_timeout.is_zero() {
+                return Err(LookupFailure::Timeout);
+            }
+            query_invocation_result(&client, &InvocationResultQueryRequest { binding }, &token)?
+                .result
+                .ok_or(LookupFailure::ResultNotRetained)
+        });
+    match recovery {
+        Ok(result) => {
+            outcome.payload["output_recovery"] = json!({
+                "source": "host-private-result-api",
+                "attempt_id": result.binding.ticket.attempt_id,
+                "response_digest": result.response_digest,
+                "retained_at": result.retained_at,
+                "expires_at": result.expires_at,
+            });
+            // The retained envelope validator requires a present result, including JSON null.
+            outcome.payload["output"] = json!(result.response.result);
+        }
+        Err(failure) => {
+            let (kind, message, exit) = failure.description();
+            outcome.exit_code = exit;
+            outcome.payload["status"] = json!("error");
+            outcome.payload["error"] = json!({ "type": kind, "message": message });
+            if let LookupFailure::Http(status) = failure {
+                outcome.payload["error"]["http_status"] = json!(status);
+            }
+        }
+    }
+    Ok(outcome)
 }
 
 /// Observe one invocation without ever submitting, replaying, or cancelling it.
@@ -194,6 +268,7 @@ pub(crate) fn watch(
     let lookup = InvocationArgs {
         operation_id: args.operation_id.clone(),
         attempt_id: args.attempt_id,
+        recover_output: false,
         admin_token_file: args.admin_token_file.clone(),
     };
     let interval = Duration::from_secs(args.interval);
@@ -1409,6 +1484,7 @@ mod tests {
         InvocationArgs {
             operation_id: "req-inspect".to_owned(),
             attempt_id,
+            recover_output: false,
             admin_token_file: None,
         }
     }
@@ -1703,6 +1779,14 @@ mod tests {
         host: &str,
         attempt: Option<&str>,
     ) -> (std::process::ExitCode, Value, String) {
+        execute_lookup_with_output(host, attempt, false)
+    }
+
+    fn execute_lookup_with_output(
+        host: &str,
+        attempt: Option<&str>,
+        recover_output: bool,
+    ) -> (std::process::ExitCode, Value, String) {
         let directory = tempfile::tempdir().unwrap();
         let token_path = directory.path().join("admin.token");
         std::fs::write(&token_path, "fixture-admin-secret\n").unwrap();
@@ -1719,9 +1803,142 @@ mod tests {
         if let Some(attempt) = attempt {
             arguments.extend(["--attempt-id".to_owned(), attempt.to_owned()]);
         }
+        if recover_output {
+            arguments.push("--recover-output".to_owned());
+        }
         let outcome = crate::execute(&arguments).unwrap();
         let value = serde_json::from_str(&outcome.text).unwrap();
         (outcome.exit_code, value, outcome.text)
+    }
+
+    fn recoverable_record() -> InvocationRecord {
+        let mut record = finalized_success();
+        let identity = fcp_host::InvocationIdempotency {
+            scope_digest: "a".repeat(64),
+            effect_digest: "b".repeat(64),
+        };
+        record.admission.idempotency = Some(identity.clone());
+        record.admission.transport_idempotency = Some(identity);
+        let finalization = record.finalization.as_mut().unwrap();
+        finalization.budget_finalized = true;
+        finalization.response_status = Some(fcp_kernel::InvokeStatus::Ok);
+        record
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invocation_recovers_exact_output_and_rejects_unverified_or_missing_custody() {
+        let record = recoverable_record();
+        let binding = InvocationResultBinding::from_record(&record).unwrap();
+        let history = json!({"invocation": record, "host_job_active": false});
+        for output in [json!({"private": "recovered-sentinel"}), Value::Null] {
+            let directory = tempfile::tempdir().unwrap();
+            let store =
+                fcp_host::InvocationResultStore::open(directory.path().join("results")).unwrap();
+            let response = fcp_kernel::InvokeResponse::ok(
+                fcp_kernel::RequestId("req-inspect".to_owned()),
+                output.clone(),
+            );
+            assert!(store.retain(&record, &response, Utc::now()).unwrap());
+            let retained = store.get(&binding, Utc::now()).unwrap().unwrap();
+            let host = TestHost::start_replies(vec![
+                Reply::Json(200, history.clone()),
+                Reply::Json(200, json!({"result": retained})),
+            ]);
+            let (exit, payload, rendered) =
+                execute_lookup_with_output(&host.endpoint, Some("7"), true);
+            let lookup = host.observed.recv_timeout(Duration::from_secs(1)).unwrap();
+            let result_read = host.finish();
+            assert_eq!(lookup.line, "POST /rpc/admin/invocations HTTP/1.1");
+            assert_eq!(lookup.body["attempt_id"], 7);
+            assert_eq!(
+                result_read.line,
+                "POST /rpc/admin/invocations/result HTTP/1.1"
+            );
+            assert_eq!(
+                result_read.headers["authorization"],
+                "Bearer fixture-admin-secret"
+            );
+            assert_eq!(result_read.headers["x-fcp-zone"], "z:owner");
+            assert_eq!(result_read.body["binding"], json!(binding));
+            assert_eq!(exit, CliExitCode::Success.into());
+            assert_eq!(payload.get("output"), Some(&output));
+            assert_eq!(
+                payload["output_recovery"]["response_digest"],
+                retained.response_digest
+            );
+            assert_eq!(payload["automatic_retry_allowed"], false);
+            assert!(!rendered.contains("fixture-admin-secret"));
+
+            let mut other_attempt = json!(retained);
+            other_attempt["binding"]["ticket"]["attempt_id"] = json!(8);
+            let mut altered = json!(retained);
+            altered["response"]["result"] = json!("unverified-private-data");
+            let mut expired = json!(retained);
+            expired["expires_at"] = json!(record.admitted_at);
+            for (reply, expected) in [
+                (
+                    Reply::Json(200, json!({"result": other_attempt})),
+                    "invalid-invocation-result-response",
+                ),
+                (
+                    Reply::Json(200, json!({"result": altered})),
+                    "invalid-invocation-result-response",
+                ),
+                (
+                    Reply::Json(200, json!({"result": expired})),
+                    "invalid-invocation-result-response",
+                ),
+                (
+                    Reply::Json(200, json!({"result": null})),
+                    "invocation-result-not-retained",
+                ),
+                (
+                    Reply::Json(403, json!("unverified-private-data")),
+                    "invocation-query-denied",
+                ),
+            ] {
+                let host = TestHost::start_replies(vec![Reply::Json(200, history.clone()), reply]);
+                let (exit, payload, rendered) =
+                    execute_lookup_with_output(&host.endpoint, Some("7"), true);
+                host.finish();
+                assert_ne!(exit, CliExitCode::Success.into());
+                assert_eq!(payload["error"]["type"], expected);
+                assert_eq!(payload["execution_state"], "finalized");
+                assert!(payload.get("output").is_none());
+                assert!(!rendered.contains("unverified-private-data"));
+                assert!(!rendered.contains("recovered-sentinel"));
+            }
+        }
+    }
+
+    #[test]
+    fn invocation_private_output_requires_exact_local_finalization() {
+        let (exit, _, _) = execute_lookup_with_output("http://127.0.0.1:1", None, true);
+        assert_eq!(exit, CliExitCode::Validation.into());
+        for (attempt, history) in [
+            ("7", json!({ "invocation": null, "host_job_active": false })),
+            (
+                "7",
+                json!({ "invocation": record(None, false), "host_job_active": true }),
+            ),
+            (
+                "7",
+                json!({ "invocation": finalized_success(), "host_job_active": false }),
+            ),
+            (
+                "8",
+                json!({ "invocation": null, "mesh_invocation": forwarded_record(Some(MeshInvocationOutcome::Succeeded), true), "host_job_active": false }),
+            ),
+        ] {
+            let host = TestHost::start(Reply::Json(200, history));
+            let (exit, payload, _) =
+                execute_lookup_with_output(&host.endpoint, Some(attempt), true);
+            assert_eq!(host.finish().line, "POST /rpc/admin/invocations HTTP/1.1");
+            assert_eq!(exit, CliExitCode::Validation.into());
+            assert_eq!(payload["error"]["type"], "invocation-result-unbound");
+            assert!(payload.get("output").is_none());
+        }
     }
 
     #[test]
