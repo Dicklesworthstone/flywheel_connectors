@@ -67,7 +67,8 @@ pub(crate) struct CatalogCheckpoint {
     pub(crate) digest_sha256: String,
 }
 
-pub(crate) enum StoreEdit<'a> {    None,
+pub(crate) enum StoreEdit<'a> {
+    None,
     Create(&'a Schedule),
     Update(&'a Schedule),
     Delete(&'a str),
@@ -526,7 +527,13 @@ impl SqliteStore {
         max_executions: usize,
     ) -> FcpResult<()> {
         let result = self.commit_inner(lease_seq, edit, max_executions);
-        if result.is_err() {
+        // A capacity refusal is decided before any transaction starts. Keep
+        // serving the existing catalog. Storage and integrity failures still
+        // require recovery, and a transaction in progress has already fenced itself.
+        if result
+            .as_ref()
+            .is_err_and(|error| !matches!(error, FcpError::InvalidRequest { .. }))
+        {
             self.fenced = true;
         }
         result
@@ -1039,10 +1046,9 @@ mod tests {
             store.commit(Some(1), StoreEdit::Create(&s), 1),
             Err(FcpError::InvalidRequest { .. })
         ));
-        drop(store);
-        let (mut store, restored) = SqliteStore::open(&path).unwrap();
-        assert!(restored.schedules.is_empty());
-        assert!(restored.lease_seq.is_none());
+        store.check_ready().unwrap();
+        assert_eq!(store.schedule_count, 0);
+        assert_eq!(store.lease_seq, None);
 
         // Dense arrays fit the per-record limit but consume additional
         // catalog capacity as separately allocated JSON values.
@@ -1052,16 +1058,33 @@ mod tests {
             s.name = format!("task {n}");
             store.commit(Some(2), StoreEdit::Create(&s), 1).unwrap();
         }
+        let before_rejection = store.handoff_checkpoint().unwrap();
         s.id = "over-budget".into();
         s.name = "over-budget".into();
         assert!(matches!(
             store.commit(Some(3), StoreEdit::Create(&s), 1),
             Err(FcpError::InvalidRequest { .. })
         ));
+        // An oversized replacement must also leave the old record available
+        // for an immediate valid edit using its original revision.
+        s.id = "s0".into();
+        s.name = "task 0".into();
+        s.payload = Some(serde_json::json!({"text":"x".repeat(MAX_RECORD_BYTES)}));
+        assert!(matches!(
+            store.commit(Some(3), StoreEdit::Update(&s), 1),
+            Err(FcpError::InvalidRequest { .. })
+        ));
+        assert_eq!(store.handoff_checkpoint().unwrap(), before_rejection);
+        s.payload = None;
+        let next = s
+            .edited(0, serde_json::json!({"enabled":false}).as_object().unwrap())
+            .unwrap();
+        store.commit(Some(3), StoreEdit::Update(&next), 1).unwrap();
         drop(store);
         let (_, restored) = SqliteStore::open(&path).unwrap();
         assert_eq!(restored.schedules.len(), 2);
-        assert_eq!(restored.lease_seq, Some(2));
+        assert_eq!(restored.schedules[0], next);
+        assert_eq!(restored.lease_seq, Some(3));
     }
 
     #[test]

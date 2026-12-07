@@ -617,7 +617,8 @@ impl CronConnector {
     }
 }
 
-enum CatalogEdit {    None,
+enum CatalogEdit {
+    None,
     Create(Schedule),
     Update(usize, Schedule),
     Delete(usize),

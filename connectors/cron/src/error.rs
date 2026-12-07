@@ -12,7 +12,8 @@ pub type CronResult<T> = Result<T, CronError>;
 
 /// Cron connector errors.
 #[derive(Error, Debug)]
-pub enum CronError {    /// Invalid cron expression
+pub enum CronError {
+    /// Invalid cron expression
     #[error("Invalid cron expression: {expression}")]
     InvalidExpression { expression: String },
 
