@@ -69,7 +69,7 @@ impl LoopbackGitHubFixture {
             for _ in 0..expected_requests {
                 let (mut stream, _) = listener.accept().expect("accept GitHub loopback request");
                 let request = read_http_request(&mut stream);
-                let response = response_for_request(&request);
+                let response = response_for_request(&request, &format!("http://{address}"));
                 observations_for_thread
                     .lock()
                     .expect("record GitHub loopback request")
@@ -154,7 +154,7 @@ fn read_http_request(stream: &mut TcpStream) -> ObservedGitHubRequest {
     }
 }
 
-fn response_for_request(request: &ObservedGitHubRequest) -> HttpFixtureResponse {
+fn response_for_request(request: &ObservedGitHubRequest, base: &str) -> HttpFixtureResponse {
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/repos/octocat/hello-world") => HttpFixtureResponse {
             status: 200,
@@ -199,7 +199,8 @@ fn response_for_request(request: &ObservedGitHubRequest) -> HttpFixtureResponse 
                 "assignees": [],
                 "created_at": "2026-01-15T10:00:00Z",
                 "updated_at": "2026-01-15T10:00:01Z",
-                "html_url": "https://github.example.invalid/octocat/hello-world/issues/43",
+                "url": format!("{base}/repos/octocat/hello-world/issues/43"),
+                "html_url": format!("{base}/octocat/hello-world/issues/43"),
                 "comments": 0
             })),
         },

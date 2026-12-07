@@ -230,6 +230,31 @@ fn github_pr_response(number: u32, title: &str, state: &str) -> serde_json::Valu
     })
 }
 
+/// Canonical create response from the selected test provider.
+fn created_fixture(
+    base: &str,
+    pull: bool,
+    number: u32,
+    title: &str,
+    body: &str,
+) -> serde_json::Value {
+    let (mut response, collection, web) = if pull {
+        (github_pr_response(number, title, "open"), "pulls", "pull")
+    } else {
+        (
+            github_issue_response(number, title, "open"),
+            "issues",
+            "issues",
+        )
+    };
+    response["url"] = json!(format!(
+        "{base}/repos/octocat/hello-world/{collection}/{number}"
+    ));
+    response["html_url"] = json!(format!("{base}/octocat/hello-world/{web}/{number}"));
+    response["body"] = json!(body);
+    response
+}
+
 /// GitHub API error response.
 fn github_error_response(message: &str) -> serde_json::Value {
     json!({
@@ -250,13 +275,13 @@ async fn create_issue_happy_path() {
 
     Mock::given(method("POST"))
         .and(path("/repos/octocat/hello-world/issues"))
-        .respond_with(
-            ResponseTemplate::new(201).set_body_json(github_issue_response(
-                43,
-                "Bug report",
-                "open",
-            )),
-        )
+        .respond_with(ResponseTemplate::new(201).set_body_json(created_fixture(
+            &mock_server.uri(),
+            false,
+            43,
+            "Bug report",
+            "Found a bug",
+        )))
         .mount(&mock_server)
         .await;
 
@@ -369,9 +394,13 @@ async fn create_pull_request_happy_path() {
 
     Mock::given(method("POST"))
         .and(path("/repos/octocat/hello-world/pulls"))
-        .respond_with(
-            ResponseTemplate::new(201).set_body_json(github_pr_response(1, "Fix typo", "open")),
-        )
+        .respond_with(ResponseTemplate::new(201).set_body_json(created_fixture(
+            &mock_server.uri(),
+            true,
+            1,
+            "Fix typo",
+            "PR body",
+        )))
         .mount(&mock_server)
         .await;
 
@@ -3460,5 +3489,106 @@ async fn close_and_reopen_a_single_issue_node_and_withhold_inconsistent_receipts
         assert!(matches!(error, fcp_core::FcpError::External { retryable:false, .. }), "{error:?}");
         provider.verify().await;
         provider.reset().await;
+    }
+}
+
+#[fcp_async_core::test]
+async fn creation_receipts_verify_target_in_both_transports_and_never_repeat_an_uncertain_post() {
+    let provider = MockServer::start().await;
+    let base = provider.uri();
+    let raw = GitHubClient::new("fixture")
+        .unwrap()
+        .with_base_url(base.clone())
+        .with_retry_config(3, 1, 5);
+    let mut connector = GitHubConnector::new();
+    setup_configure(&mut connector, &base).await;
+    let operations = ["github.create_issue", "github.create_pull_request"];
+    let key = setup_handshake(&mut connector, &operations).await;
+    for (op, pull) in operations.into_iter().zip([false, true]) {
+        let title = "Boundary fixture";
+        let body = "Private fixture payload";
+        let mut input = json!({"owner":"octocat","repo":"hello-world","title":title,"body":body});
+        if pull {
+            input["head"] = json!("feature");
+            input["base"] = json!("main");
+        }
+        let token = generate_valid_bound_token(&key, &connector, op);
+        let call = json!({"operation":op,"input":input,"capability_token":token});
+        let path_name = if pull {
+            "/repos/octocat/hello-world/pulls"
+        } else {
+            "/repos/octocat/hello-world/issues"
+        };
+        let expected = created_fixture(&base, pull, 42, title, body);
+        let mut wrong_repo = expected.clone();
+        wrong_repo["url"] = json!(format!("{base}/repos/another/project/issues/42"));
+        let mut wrong_kind = expected.clone();
+        wrong_kind["html_url"] = json!(format!("{base}/octocat/hello-world/other/42"));
+        let mut wrong_identity = expected.clone();
+        if pull {
+            wrong_identity["head"]["label"] = json!("someone-else:feature");
+        } else {
+            wrong_identity["pull_request"] = json!({"url":"pull"});
+        }
+        for hosted in [false, true] {
+            for (response, outcome) in [
+                (
+                    ResponseTemplate::new(201).set_body_json(expected.clone()),
+                    "created",
+                ),
+                (
+                    ResponseTemplate::new(422)
+                        .set_body_json(github_error_response("Validation failed")),
+                    "refused",
+                ),
+                (ResponseTemplate::new(503), "unknown"),
+                (ResponseTemplate::new(201).set_body_string("{"), "unknown"),
+                (
+                    ResponseTemplate::new(201).set_body_json(wrong_repo.clone()),
+                    "unknown",
+                ),
+                (
+                    ResponseTemplate::new(201).set_body_json(wrong_kind.clone()),
+                    "unknown",
+                ),
+                (
+                    ResponseTemplate::new(201).set_body_json(wrong_identity.clone()),
+                    "unknown",
+                ),
+            ] {
+                Mock::given(method("POST"))
+                    .and(path(path_name))
+                    .respond_with(response)
+                    .expect(1)
+                    .mount(&provider)
+                    .await;
+                let result = if hosted {
+                    connector.handle_invoke(call.clone()).await.map(|_| ())
+                } else {
+                    invoke_boundary_mutation(&raw, if pull { "pull" } else { "issue" })
+                        .await
+                        .map_err(|error| error.to_fcp_error())
+                };
+                match outcome {
+                    "created" => result.expect("confirmed creation"),
+                    "refused" => assert!(
+                        matches!(result, Err(fcp_core::FcpError::InvalidRequest { .. })),
+                        "{result:?}"
+                    ),
+                    _ => assert!(
+                        matches!(
+                            result,
+                            Err(fcp_core::FcpError::External {
+                                retryable: false,
+                                ..
+                            })
+                        ),
+                        "{result:?}"
+                    ),
+                }
+                provider.verify().await;
+                provider.reset().await;
+            }
+        }
     }
 }

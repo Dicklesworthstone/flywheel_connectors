@@ -170,6 +170,8 @@ The current GitHub README slice documents the existing runtime surface:
 
 ## Pagination, Repository Refs, And Workflow Inputs
 
+Issue and pull request creation require a provider receipt with a positive ID and number and matching API and web URLs under the admitted repository. Pull request creation also confirms the requested head owner, case-sensitive head and base branches, and draft status. For either creation operation, an uncertain transport outcome, incomplete response, or mismatched receipt is terminal for automatic replay. Check the repository before deciding whether to submit another create request.
+
 To close or reopen an issue, pass its `node_id` from `github.create_issue`, `github.get_issue`, or `github.list_issues` as `issue_node_id` to `github.set_issue_state`, together with `state` set to `closed` or `open`. Grant `github:issue-node:{percent-encoded-node-id}`. The token follows that issue across a repository transfer, so issue-node authority is separate from repository-path grants. The host permits only the fixed GraphQL issue state mutation and the signed invocation's node and state. Success returns `issue.node_id`, `issue.number`, and `issue.state`. If the mutation outcome is unknown, check the issue before issuing another change.
 
 To post a conversation comment, invoke `github.add_issue_comment` with `owner`, `repo`, `issue_number`, and `body`. GitHub uses the same endpoint for an issue and a pull request conversation. The write requires `github://{owner}/{repo}/issues/{issue_number}/comments`. A successful receipt matches the requested conversation and Markdown body. Its `comment.id` and `comment.html_url` identify the posted comment. If the outcome is unknown, inspect that conversation before posting again.

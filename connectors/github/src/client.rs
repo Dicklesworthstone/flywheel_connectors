@@ -391,12 +391,38 @@ impl GitHubClient {
     ) -> GitHubResult<Issue> {
         validate_owner_repo(owner, "owner")?;
         validate_owner_repo(repo, "repo")?;
-        self.post(
-            "github.create_issue",
-            &format!("/repos/{owner}/{repo}/issues"),
-            req,
-        )
-        .await
+        let collection = format!("/repos/{owner}/{repo}/issues");
+        let created: CreatedResource<Issue> = self
+            .post("github.create_issue", &collection, req)
+            .await
+            .map_err(unconfirmed_mutation)?;
+        let issue = created.item;
+        if created.pull_request.is_some()
+            || !created_target_matches(
+                &self.base_url,
+                &collection,
+                &created.url,
+                issue.id,
+                issue.number,
+            )
+            || !created_web_target_matches(
+                &self.base_url,
+                owner,
+                repo,
+                "issues",
+                issue.number,
+                &issue.html_url,
+            )
+            || issue.state != "open"
+            || issue.title != req.title
+            || req
+                .body
+                .as_deref()
+                .is_some_and(|body| body != issue.body.as_deref().unwrap_or(""))
+        {
+            return Err(GitHubError::MutationOutcomeUnknown { status: None });
+        }
+        Ok(issue)
     }
 
     /// Post one conversation comment on an issue or pull request.
@@ -554,12 +580,43 @@ impl GitHubClient {
     ) -> GitHubResult<PullRequest> {
         validate_owner_repo(owner, "owner")?;
         validate_owner_repo(repo, "repo")?;
-        self.post(
-            "github.create_pull_request",
-            &format!("/repos/{owner}/{repo}/pulls"),
-            req,
-        )
-        .await
+        let collection = format!("/repos/{owner}/{repo}/pulls");
+        let created: CreatedResource<PullRequest> = self
+            .post("github.create_pull_request", &collection, req)
+            .await
+            .map_err(unconfirmed_mutation)?;
+        let pull = created.item;
+        let (head_owner, head_branch) = req
+            .head
+            .split_once(':')
+            .unwrap_or((owner, req.head.as_str()));
+        if !created_target_matches(
+            &self.base_url,
+            &collection,
+            &created.url,
+            pull.id,
+            pull.number,
+        ) || !created_web_target_matches(
+            &self.base_url,
+            owner,
+            repo,
+            "pull",
+            pull.number,
+            &pull.html_url,
+        ) || pull.state != "open"
+            || pull.merged
+            || pull.title != req.title
+            || pull.draft != req.draft.unwrap_or(false)
+            || req
+                .body
+                .as_deref()
+                .is_some_and(|body| body != pull.body.as_deref().unwrap_or(""))
+            || !created_ref_matches(&pull.head, head_owner, head_branch)
+            || !created_ref_matches(&pull.base, owner, &req.base)
+        {
+            return Err(GitHubError::MutationOutcomeUnknown { status: None });
+        }
+        Ok(pull)
     }
 
     /// Get a single pull request.
@@ -1337,6 +1394,61 @@ mod urlencoding {
     }
 }
 
+// GitHub's write response carries an API resource URL as well as the public read model.
+#[derive(serde::Deserialize)]
+struct CreatedResource<T> {
+    url: String,
+    #[serde(default)]
+    pull_request: Option<serde_json::Value>,
+    #[serde(flatten)]
+    item: T,
+}
+
+fn created_target_matches(base: &str, collection: &str, url: &str, id: u64, number: u32) -> bool {
+    id != 0
+        && number != 0
+        && url.eq_ignore_ascii_case(&format!(
+            "{}{collection}/{number}",
+            base.trim_end_matches('/')
+        ))
+}
+
+fn created_web_target_matches(
+    base: &str,
+    owner: &str,
+    repo: &str,
+    kind: &str,
+    number: u32,
+    url: &str,
+) -> bool {
+    let base = base.trim_end_matches('/');
+    let web = if base.eq_ignore_ascii_case(DEFAULT_BASE_URL) {
+        "https://github.com".to_owned()
+    } else if let Some(domain) = base.strip_prefix("https://api.")
+        && domain.ends_with(".ghe.com")
+        && !domain.contains('/')
+    {
+        format!("https://{domain}")
+    } else {
+        base.strip_suffix("/api/v3").unwrap_or(base).to_owned()
+    };
+    url.eq_ignore_ascii_case(&format!("{web}/{owner}/{repo}/{kind}/{number}"))
+}
+
+fn created_ref_matches(
+    reference: &crate::types::PullRequestRef,
+    owner: &str,
+    branch: &str,
+) -> bool {
+    reference.ref_name == branch
+        && reference
+            .label
+            .split_once(':')
+            .is_some_and(|(reported_owner, reported_branch)| {
+                owner.eq_ignore_ascii_case(reported_owner) && reported_branch == branch
+            })
+}
+
 // GHES exposes REST under /api/v3 and GraphQL under /api/graphql.
 fn github_operation_url(base: &str, operation: &str, endpoint: &str) -> String {
     if operation == "github.set_issue_state" {
@@ -1531,8 +1643,13 @@ mod tests {
 
     impl TestApiServer {
         fn respond(response: TestHttpResponse) -> Self {
+            Self::respond_with(|_| response)
+        }
+
+        fn respond_with(build: impl FnOnce(&str) -> TestHttpResponse) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
             let base_url = format!("http://{}", listener.local_addr().expect("local address"));
+            let response = build(&base_url);
             listener.set_nonblocking(true).expect("nonblocking fixture");
             let handle = thread::spawn(move || {
                 for _ in 0..response.request_count {
@@ -1776,24 +1893,28 @@ mod tests {
 
     #[fcp_async_core::runtime::test]
     async fn test_create_issue_success() {
-        let server = TestApiServer::respond(TestHttpResponse::json(
-            "POST",
-            "/repos/octocat/hello-world/issues",
-            201,
-            serde_json::json!({
-                "id": 2,
-                "number": 43,
-                "title": "New issue",
-                "state": "open",
-                "user": { "login": "octocat", "id": 1, "avatar_url": "", "type": "User" },
-                "labels": [],
-                "assignees": [],
-                "created_at": "2024-01-01T00:00:00Z",
-                "updated_at": "2024-01-01T00:00:00Z",
-                "html_url": "https://github.com/octocat/hello-world/issues/43",
-                "comments": 0
-            }),
-        ));
+        let server = TestApiServer::respond_with(|base| {
+            TestHttpResponse::json(
+                "POST",
+                "/repos/octocat/hello-world/issues",
+                201,
+                serde_json::json!({
+                    "id": 2,
+                    "number": 43,
+                    "title": "New issue",
+                    "state": "open",
+                    "user": { "login": "octocat", "id": 1, "avatar_url": "", "type": "User" },
+                    "labels": [],
+                    "assignees": [],
+                    "created_at": "2024-01-01T00:00:00Z",
+                    "updated_at": "2024-01-01T00:00:00Z",
+                    "url": format!("{base}/repos/octocat/hello-world/issues/43"),
+                    "html_url": format!("{base}/octocat/hello-world/issues/43"),
+                    "body": "Description",
+                    "comments": 0
+                }),
+            )
+        });
 
         let client = GitHubClient::new("test_token")
             .unwrap()
