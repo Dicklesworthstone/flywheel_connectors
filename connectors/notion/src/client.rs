@@ -455,6 +455,16 @@ impl NotionClient {
         query: Option<&str>,
         filter: Option<serde_json::Value>,
     ) -> NotionResult<PaginatedResponse> {
+        self.search_page(query, filter, None).await
+    }
+
+    /// Search from an optional continuation cursor returned by Notion.
+    pub async fn search_page(
+        &self,
+        query: Option<&str>,
+        filter: Option<serde_json::Value>,
+        start_cursor: Option<&str>,
+    ) -> NotionResult<PaginatedResponse> {
         let url = format!("{}/search", self.api_url);
         let mut body = serde_json::json!({});
         if let Some(q) = query {
@@ -462,6 +472,10 @@ impl NotionClient {
         }
         if let Some(f) = filter {
             body["filter"] = f;
+        }
+        if let Some(cursor) = start_cursor {
+            validate_pagination_cursor(cursor, "start_cursor")?;
+            body["start_cursor"] = serde_json::Value::String(cursor.to_owned());
         }
         // `/search` is a read-only POST.
         let data = self.post(&url, Some(body), true).await?;
@@ -472,11 +486,19 @@ impl NotionClient {
 
     /// Get child blocks of a block or page.
     pub async fn get_block_children(&self, block_id: &str) -> NotionResult<PaginatedResponse> {
+        self.get_block_children_page(block_id, None).await
+    }
+
+    /// Get a page of children following an optional continuation cursor.
+    pub async fn get_block_children_page(
+        &self,
+        block_id: &str,
+        start_cursor: Option<&str>,
+    ) -> NotionResult<PaginatedResponse> {
         validate_notion_id(block_id, "block_id")?;
         let seg = encode_path_segment(block_id);
         let url = format!("{}/blocks/{seg}/children", self.api_url);
-        let data = self.get(&url).await?;
-        Ok(serde_json::from_value(data)?)
+        self.get_page_of_results(url, start_cursor).await
     }
 
     /// Get a single block by ID.
@@ -535,14 +557,36 @@ impl NotionClient {
 
     /// List comments on a block or page.
     pub async fn list_comments(&self, block_id: &str) -> NotionResult<PaginatedResponse> {
+        self.list_comments_page(block_id, None).await
+    }
+
+    /// List a page of comments following an optional continuation cursor.
+    pub async fn list_comments_page(
+        &self,
+        block_id: &str,
+        start_cursor: Option<&str>,
+    ) -> NotionResult<PaginatedResponse> {
         validate_notion_id(block_id, "block_id")?;
         let encoded_id = utf8_percent_encode(block_id, PATH_SEGMENT_ENCODE_SET).to_string();
         let url = format!("{}/comments?block_id={encoded_id}", self.api_url);
-        let data = self.get(&url).await?;
-        Ok(serde_json::from_value(data)?)
+        self.get_page_of_results(url, start_cursor).await
     }
 
     // ── HTTP helpers ──────────────────────────────────────────────
+
+    async fn get_page_of_results(
+        &self,
+        mut url: String,
+        cursor: Option<&str>,
+    ) -> NotionResult<PaginatedResponse> {
+        if let Some(cursor) = cursor {
+            validate_pagination_cursor(cursor, "start_cursor")?;
+            url.push(if url.contains('?') { '&' } else { '?' });
+            url.push_str("start_cursor=");
+            url.push_str(&encode_path_segment(cursor));
+        }
+        Ok(serde_json::from_value(self.get(&url).await?)?)
+    }
 
     async fn get(&self, url: &str) -> NotionResult<serde_json::Value> {
         self.execute(|| self.http.get(url), true).await

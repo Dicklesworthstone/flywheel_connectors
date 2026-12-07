@@ -124,6 +124,101 @@ fn page_json(id: &str, title: &str) -> serde_json::Value {
     })
 }
 
+#[fcp_async_core::runtime::test]
+async fn paginated_invocations_follow_opaque_cursors_without_losing_the_resource_or_filter() {
+    const CURSOR: &str = "page+ two/%?&=é";
+    let filter = json!({"property": "object", "value": "page"});
+    for (operation, verb, route, input) in [
+        (
+            "notion.search",
+            "POST",
+            "/search",
+            json!({"query": "notes", "filter": filter}),
+        ),
+        (
+            "notion.query_database",
+            "POST",
+            "/databases/db-1/query",
+            json!({"database_id": "db-1", "filter": filter}),
+        ),
+        (
+            "notion.get_block_children",
+            "GET",
+            "/blocks/block-1/children",
+            json!({"block_id": "block-1"}),
+        ),
+        (
+            "notion.list_comments",
+            "GET",
+            "/comments",
+            json!({"block_id": "block-1"}),
+        ),
+    ] {
+        let provider = MockServer::start().await;
+        Mock::given(method(verb))
+            .and(path(route))
+            .respond_with(|request: &wiremock::Request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(&request.body).unwrap_or_default();
+                let on_second_page = body["start_cursor"] == CURSOR
+                    || request
+                        .url
+                        .query_pairs()
+                        .any(|(key, value)| key == "start_cursor" && value == CURSOR);
+                let id = if on_second_page { "second" } else { "first" };
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "object": "list", "results": [{"object": "page", "id": id}],
+                    "has_more": !on_second_page, "next_cursor": (!on_second_page).then_some(CURSOR)
+                }))
+            })
+            .expect(2)
+            .mount(&provider)
+            .await;
+        let mut connector = NotionConnector::new();
+        setup_configure(&mut connector, &provider.uri()).await;
+        let key = setup_handshake(&mut connector, &[operation]).await;
+        let token = generate_valid_token(&key, operation, &connector);
+        let mut invoke = json!({
+            "type": "invoke", "id": "page-one", "connector_id": "fcp.notion", "zone_id": "z:work",
+            "operation": operation, "capability_token": token, "input": input
+        });
+        for bad in [json!("bad\ncursor"), json!("é".repeat(257)), json!(42)] {
+            let mut invalid = invoke.clone();
+            invalid["id"] = json!("invalid-page");
+            invalid["input"]["start_cursor"] = bad;
+            assert!(
+                connector.handle_invoke(invalid).await.is_err(),
+                "{operation}"
+            );
+        }
+        let first = connector.handle_invoke(invoke.clone()).await.unwrap();
+        assert_eq!(first["results"][0]["id"], "first");
+        invoke["id"] = json!("page-two");
+        invoke["input"]["start_cursor"] = first["next_cursor"].clone();
+        let second = connector.handle_invoke(invoke).await.unwrap();
+        assert_eq!(second["results"][0]["id"], "second", "{operation}");
+        assert_eq!(second["has_more"], false);
+        assert!(second["next_cursor"].is_null());
+        let requests = provider.received_requests().await.unwrap();
+        if verb == "POST" {
+            let body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+            assert_eq!(body["filter"], filter);
+            if operation == "notion.search" {
+                assert_eq!(body["query"], "notes");
+            }
+        } else {
+            let query = requests[1]
+                .url
+                .query_pairs()
+                .collect::<std::collections::BTreeMap<_, _>>();
+            assert_eq!(query["start_cursor"], CURSOR);
+            if operation == "notion.list_comments" {
+                assert_eq!(query["block_id"], "block-1");
+            }
+        }
+    }
+}
+
 // ============================================================================
 // Error taxonomy mapping tests
 // ============================================================================

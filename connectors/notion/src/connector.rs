@@ -672,7 +672,13 @@ impl NotionConnector {
                 operation: operation.as_str().to_owned(),
             })?;
         operation_contracts()?.validate_input(operation, input)?;
-        if operation.as_str() == "notion.query_database" {
+        if matches!(
+            operation.as_str(),
+            "notion.query_database"
+                | "notion.search"
+                | "notion.get_block_children"
+                | "notion.list_comments"
+        ) {
             optional_safe_cursor(input, "start_cursor")?;
         }
         resource_uris_for_operation(operation.as_str(), input)
@@ -914,7 +920,7 @@ impl NotionClient {
         let filter = input.get("filter").cloned();
 
         let result = self
-            .search(query, filter)
+            .search_page(query, filter, input["start_cursor"].as_str())
             .await
             .map_err(|e: NotionError| e.to_fcp_error())?;
 
@@ -987,7 +993,7 @@ impl NotionClient {
         let block_id = require_str(&input, "block_id")?;
 
         let result = self
-            .get_block_children(block_id)
+            .get_block_children_page(block_id, input["start_cursor"].as_str())
             .await
             .map_err(|e: NotionError| e.to_fcp_error())?;
 
@@ -1037,7 +1043,7 @@ impl NotionClient {
         let block_id = require_str(&input, "block_id")?;
 
         let result = self
-            .list_comments(block_id)
+            .list_comments_page(block_id, input["start_cursor"].as_str())
             .await
             .map_err(|e: NotionError| e.to_fcp_error())?;
 

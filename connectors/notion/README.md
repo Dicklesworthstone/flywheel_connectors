@@ -96,18 +96,17 @@ The runtime uses these request shapes:
 | `notion.get_block` | `GET /blocks/{block_id}` | `block_id` | Returns `{ "block": ... }`. |
 | `notion.update_block` | `PATCH /blocks/{block_id}` | `block_id` | Removes `block_id` from the input and sends all remaining fields. |
 | `notion.delete_block` | `PATCH /blocks/{block_id}` with `{ "archived": true }` | `block_id` | Soft archives the block and returns `{ "block": ... }`. |
-| `notion.get_block_children` | `GET /blocks/{block_id}/children` | `block_id` | Returns `results`, `has_more`, and `next_cursor`. Runtime does not accept `start_cursor` here. |
+| `notion.get_block_children` | `GET /blocks/{block_id}/children` | `block_id` | Pass the returned `next_cursor` as `start_cursor` to read the next page of children. |
 | `notion.append_blocks` | `PATCH /blocks/{block_id}/children` | `block_id`, `children` | Sends `{ "children": ... }` and returns `results`. |
 | `notion.add_comment` | `POST /comments` | `parent`, `rich_text` | Returns `{ "comment": ... }`. |
-| `notion.list_comments` | `GET /comments?block_id={block_id}` | `block_id` | Returns `results`, `has_more`, and `next_cursor`. Runtime does not accept `start_cursor` here. |
+| `notion.list_comments` | `GET /comments?block_id={block_id}` | `block_id` | Pass the returned `next_cursor` as `start_cursor` to read the next page of comments. |
 
 Identifier and cursor handling is deliberately restrictive:
 
 - Page, database, block, and comment IDs reject empty strings, slashes, backslashes, query markers, fragments, ampersands, equals signs, percent signs, spaces, tabs, newlines, and null bytes.
 - Accepted ID path segments are percent encoded before being placed into request paths.
 - Pagination cursors reject empty strings, control characters, and values longer than 512 bytes.
-- `query_database` accepts an optional safe `start_cursor`.
-- `search` accepts optional `query`, `filter`, and safe `start_cursor`.
+- When `has_more` is true, repeat the same search, database query, child-block listing, or comment listing with the returned `next_cursor` in `start_cursor`. Keep the same target, search text and filters for each page.
 
 ## Drift Visible In This Checkout
 

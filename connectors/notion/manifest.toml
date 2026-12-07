@@ -5,7 +5,7 @@ min_mesh_version = "2.0.0"
 min_protocol = "fcp2-sym/2.0"
 protocol_features = []
 max_datagram_bytes = 65000
-interface_hash = "blake3-256:fcp.interface.v2:72a307eba16662cff1aae0e06cfa3423424286e3b38e5d76179523572fe0a4bb"
+interface_hash = "blake3-256:fcp.interface.v2:ac265fc9d3b5c3fc54faa127678cf4fef0c42b30b0eb1684d924486c795308bb"
 
 [connector]
 id = "fcp.notion"
@@ -369,6 +369,11 @@ type = "object"
 type = "string"
 [provides.operations."notion.query_database".input_schema.properties.filter]
 type = "object"
+[provides.operations."notion.query_database".input_schema.properties.start_cursor]
+type = "string"
+minLength = 1
+maxLength = 512
+description = "Opaque next_cursor from the previous page"
 
 [provides.operations."notion.query_database".output_schema]
 required = ["results", "has_more"]
@@ -377,6 +382,8 @@ type = "object"
 type = "array"
 [provides.operations."notion.query_database".output_schema.properties.has_more]
 type = "boolean"
+[provides.operations."notion.query_database".output_schema.properties.next_cursor]
+type = ["string", "null"]
 
 [provides.operations."notion.query_database".network_constraints]
 host_allow = ["api.notion.com"]
@@ -418,6 +425,11 @@ description = "Text query to search for"
 [provides.operations."notion.search".input_schema.properties.filter]
 type = "object"
 description = "Optional filter (e.g. {value: 'page', property: 'object'} to restrict to pages)"
+[provides.operations."notion.search".input_schema.properties.start_cursor]
+type = "string"
+minLength = 1
+maxLength = 512
+description = "Opaque next_cursor from the previous page"
 
 [provides.operations."notion.search".output_schema]
 required = ["results", "has_more", "sensitivity", "provenance", "taint"]
@@ -427,6 +439,8 @@ type = "array"
 description = "Redacted search results with PII stripped"
 [provides.operations."notion.search".output_schema.properties.has_more]
 type = "boolean"
+[provides.operations."notion.search".output_schema.properties.next_cursor]
+type = ["string", "null"]
 [provides.operations."notion.search".output_schema.properties.result_count]
 type = "integer"
 [provides.operations."notion.search".output_schema.properties.sensitivity]
@@ -603,6 +617,11 @@ required = ["block_id"]
 type = "object"
 [provides.operations."notion.get_block_children".input_schema.properties.block_id]
 type = "string"
+[provides.operations."notion.get_block_children".input_schema.properties.start_cursor]
+type = "string"
+minLength = 1
+maxLength = 512
+description = "Opaque next_cursor from the previous page"
 
 [provides.operations."notion.get_block_children".output_schema]
 required = ["results", "has_more"]
@@ -611,6 +630,8 @@ type = "object"
 type = "array"
 [provides.operations."notion.get_block_children".output_schema.properties.has_more]
 type = "boolean"
+[provides.operations."notion.get_block_children".output_schema.properties.next_cursor]
+type = ["string", "null"]
 
 [provides.operations."notion.get_block_children".network_constraints]
 host_allow = ["api.notion.com"]
@@ -738,6 +759,11 @@ required = ["block_id"]
 type = "object"
 [provides.operations."notion.list_comments".input_schema.properties.block_id]
 type = "string"
+[provides.operations."notion.list_comments".input_schema.properties.start_cursor]
+type = "string"
+minLength = 1
+maxLength = 512
+description = "Opaque next_cursor from the previous page"
 
 [provides.operations."notion.list_comments".output_schema]
 required = ["results", "has_more"]
@@ -746,6 +772,8 @@ type = "object"
 type = "array"
 [provides.operations."notion.list_comments".output_schema.properties.has_more]
 type = "boolean"
+[provides.operations."notion.list_comments".output_schema.properties.next_cursor]
+type = ["string", "null"]
 
 [provides.operations."notion.list_comments".network_constraints]
 host_allow = ["api.notion.com"]
