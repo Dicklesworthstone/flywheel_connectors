@@ -93,6 +93,7 @@ async fn setup_handshake(connector: &mut GitHubConnector, caps: &[&str]) -> Ed25
             "github.create_issue" | "github.create_pull_request" => "github.write",
             "github.merge_pull_request" | "github.trigger_workflow" => "github.admin",
             "github.get_issue"
+            | "github.list_issues"
             | "github.search_issues"
             | "github.get_pull_request"
             | "github.get_repo"
@@ -1267,6 +1268,7 @@ async fn invalid_pagination_fails_before_network_or_simulation() {
         "github.search_issues",
         "github.search_repos",
         "github.search_code",
+        "github.list_issues",
         "github.list_workflows",
     ];
     let key = setup_handshake(&mut connector, &operations).await;
@@ -1365,6 +1367,7 @@ async fn pagination_and_content_schemas_match_manifest_and_introspection() {
         "github.search_issues",
         "github.search_repos",
         "github.search_code",
+        "github.list_issues",
         "github.list_workflows",
         "github.get_file_content",
     ] {
@@ -2062,7 +2065,7 @@ async fn lifecycle_introspect_all_operations() {
     for expected in &expected_ops {
         assert!(op_ids.contains(expected), "missing operation: {expected}");
     }
-    assert_eq!(ops.len(), 13);
+    assert_eq!(ops.len(), 14);
 
     for op in ops {
         assert!(
@@ -3245,4 +3248,70 @@ async fn introspect_risk_and_safety() {
         .find(|o| o["id"].as_str() == Some("github.merge_pull_request"))
         .unwrap();
     assert_eq!(merge_op["risk_level"].as_str(), Some("high"));
+}
+
+#[fcp_async_core::test]
+async fn repository_issues_follow_cursor_across_an_all_pr_page() {
+    let server = MockServer::start().await;
+    let mut pr = github_issue_response(9, "Pull request", "closed");
+    pr["pull_request"] = json!({"url":"https://api.github.com/repos/octocat/hello-world/pulls/9"});
+    Mock::given(method("GET"))
+        .and(path("/repos/octocat/hello-world/issues"))
+        .and(query_param("state","closed"))
+        .and(query_param("page","1001"))
+        .and(query_param("per_page","1"))
+        .respond_with(ResponseTemplate::new(200)
+            .insert_header("Link", "<https://api.github.com/repositories/123/issues?per_page=1&page=1002&after=next%2F%2B%3D>; rel=\"next\"")
+            .set_body_json(json!([pr])))
+        .expect(1).mount(&server).await;
+    let mut issue = github_issue_response(4, "A real issue", "closed");
+    issue["user"] = serde_json::Value::Null;
+    Mock::given(method("GET"))
+        .and(path("/repos/octocat/hello-world/issues"))
+        .and(query_param("state", "closed"))
+        .and(query_param("page", "1002"))
+        .and(query_param("per_page", "1"))
+        .and(query_param("after", "next/+="))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([issue])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut connector = GitHubConnector::new();
+    setup_configure(&mut connector, &server.uri()).await;
+    let key = setup_handshake(&mut connector, &["github.list_issues"]).await;
+    let token = generate_bound_token_with_resources(
+        &key,
+        &connector,
+        "github.list_issues",
+        &["github://octocat/hello-world/issues"],
+    );
+    let mut req = json!({"operation":"github.list_issues","capability_token":token,
+        "input":{"owner":"octocat","repo":"hello-world","state":"closed","page":1001,"per_page":1}});
+    let mut wrong_repo = req.clone();
+    wrong_repo["input"]["repo"] = json!("other");
+    wrong_repo["input"]["resource_uri"] = json!("github://octocat/hello-world/issues");
+    assert!(connector.handle_invoke(wrong_repo).await.is_err());
+    for (field, value) in [
+        ("state", json!("ready")),
+        ("after", json!("")),
+        ("after", json!(false)),
+        ("after", json!("x\nc")),
+    ] {
+        let mut bad = req.clone();
+        bad["input"][field] = value;
+        assert!(connector.handle_invoke(bad).await.is_err());
+    }
+    let first = connector.handle_invoke(req.clone()).await.unwrap();
+    assert_eq!(first["issues"], json!([]));
+    assert_eq!(first["pagination"]["returned"], 0);
+    assert_eq!(first["pagination"]["next_page"], 1002);
+    assert_eq!(first["pagination"]["next_after"], "next/+=");
+    req["input"]["page"] = first["pagination"]["next_page"].clone();
+    req["input"]["after"] = first["pagination"]["next_after"].clone();
+    let last = connector.handle_invoke(req).await.unwrap();
+    assert_eq!(last["issues"][0]["number"], 4);
+    assert_eq!(last["pagination"]["returned"], 1);
+    assert!(last["pagination"]["next_page"].is_null());
+    assert!(last["pagination"]["next_after"].is_null());
+    server.verify().await;
 }

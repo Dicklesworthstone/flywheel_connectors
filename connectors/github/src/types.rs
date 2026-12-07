@@ -58,6 +58,20 @@ pub struct Issue {
     pub comments: u32,
 }
 
+/// Repository issue list entry. GitHub can return null or additional fields
+/// (for example, a deleted author) while retaining the issue identity.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RepositoryIssue {
+    pub id: u64,
+    pub number: u32,
+    pub title: String,
+    pub state: String,
+    #[serde(skip_serializing)]
+    pub(crate) pull_request: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(flatten)]
+    pub fields: serde_json::Map<String, serde_json::Value>,
+}
+
 /// GitHub pull request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PullRequest {

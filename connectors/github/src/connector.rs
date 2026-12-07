@@ -707,6 +707,50 @@ impl GitHubConnector {
                     },
                 ),
                 op_info(
+                    "github.list_issues",
+                    "List repository issues, excluding pull requests",
+                    json!({
+                        "type": "object",
+                        "required": ["owner", "repo"],
+                        "properties": {
+                            "owner": {"type": "string"},
+                            "repo": {"type": "string"},
+                            "state": {"type": "string", "enum": ["open", "closed", "all"], "default": "open"},
+                            "page": {"type": "integer", "minimum": 1, "default": 1},
+                            "per_page": {"type": "integer", "minimum": 1, "maximum": 100, "default": 100},
+                            "after": {"type": "string", "minLength": 1, "maxLength": 4096}
+                        }
+                    }),
+                    json!({
+                        "type": "object",
+                        "required": ["issues", "pagination"],
+                        "properties": {
+                            "issues": {"type": "array"},
+                            "pagination": {
+                                "type": "object",
+                                "required": ["page", "per_page", "returned", "next_page", "next_after"],
+                                "properties": {
+                                    "page": {"type": "integer", "minimum": 1},
+                                    "per_page": {"type": "integer", "minimum": 1, "maximum": 100},
+                                    "returned": {"type": "integer", "minimum": 0},
+                                    "next_page": {"type": ["integer", "null"]},
+                                    "next_after": {"type": ["string", "null"]}
+                                }
+                            }
+                        }
+                    }),
+                    "github.read",
+                    RiskLevel::Low,
+                    SafetyTier::Safe,
+                    IdempotencyClass::Strict,
+                    AgentHint {
+                        when_to_use: "List a repository's issues without the search result limit. Pass next_page and any next_after to continue, even when a page contains no issues.".into(),
+                        common_mistakes: vec![],
+                        examples: vec![r#"{"owner":"octocat","repo":"Hello-World","state":"all"}"#.into()],
+                        related: vec![CapabilityId::from_static("github.get_issue")],
+                    },
+                ),
+                op_info(
                     "github.search_issues",
                     "Search issues and pull requests",
                     search_input_schema(),
@@ -1188,6 +1232,7 @@ impl GitHubConnector {
         match operation {
             "github.create_issue" => Self::invoke_create_issue(&client, input).await,
             "github.get_issue" => Self::invoke_get_issue(&client, input).await,
+            "github.list_issues" => Self::invoke_list_issues(&client, input).await,
             "github.search_issues" => Self::invoke_search_issues(&client, input).await,
             "github.create_pull_request" => Self::invoke_create_pull_request(&client, input).await,
             "github.get_pull_request" => Self::invoke_get_pull_request(&client, input).await,
@@ -1251,6 +1296,24 @@ impl GitHubConnector {
             .map_err(|e: GitHubError| e.to_fcp_error())?;
 
         Ok(json!({ "issue": issue }))
+    }
+
+    async fn invoke_list_issues(
+        client: &GitHubClient,
+        input: serde_json::Value,
+    ) -> FcpResult<serde_json::Value> {
+        let owner = require_str(&input, "owner")?;
+        let repo = require_str(&input, "repo")?;
+        let page = page_request(&input, false)?;
+        let (state, after) = issue_filters(&input)?;
+        let (issues, next_page, next_after) = client
+            .list_issues(owner, repo, state, page, after)
+            .await
+            .map_err(|error| error.to_fcp_error())?;
+        Ok(json!({"issues": issues, "pagination": {
+            "page": page.page, "per_page": page.per_page, "returned": issues.len(),
+            "next_page": next_page, "next_after": next_after
+        }}))
     }
 
     async fn invoke_search_issues(
@@ -1703,6 +1766,20 @@ fn page_request(input: &serde_json::Value, search: bool) -> FcpResult<PageReques
         .map_err(|error| error.to_fcp_error())
 }
 
+fn issue_filters(input: &serde_json::Value) -> FcpResult<(&str, Option<&str>)> {
+    let state = if input.get("state").is_some() {
+        require_str(input, "state")?
+    } else {
+        "open"
+    };
+    let after = input
+        .get("after")
+        .map(|_| require_str(input, "after"))
+        .transpose()?;
+    crate::client::validate_issue_filters(state, after).map_err(|error| error.to_fcp_error())?;
+    Ok((state, after))
+}
+
 fn optional_content_ref(input: &serde_json::Value) -> FcpResult<Option<&str>> {
     let Some(value) = input.get("ref") else {
         return Ok(None);
@@ -1788,6 +1865,7 @@ fn github_capability_for_operation(operation: &str) -> FcpResult<CapabilityId> {
         }
         "github.process_webhook" => Ok(CapabilityId::from_static("github.process_webhook")),
         "github.get_issue"
+        | "github.list_issues"
         | "github.search_issues"
         | "github.get_pull_request"
         | "github.get_repo"
@@ -1832,6 +1910,12 @@ fn validate_github_input(operation: &str, input: &serde_json::Value) -> FcpResul
         "github.get_repo" => {
             require_str(input, "owner")?;
             require_str(input, "repo")?;
+        }
+        "github.list_issues" => {
+            require_str(input, "owner")?;
+            require_str(input, "repo")?;
+            issue_filters(input)?;
+            page_request(input, false)?;
         }
         "github.list_workflows" => {
             require_str(input, "owner")?;
@@ -1891,7 +1975,7 @@ fn resource_uris_for_operation(
     };
 
     let uris = match operation {
-        "github.create_issue" => {
+        "github.create_issue" | "github.list_issues" => {
             let owner = require_str(input, "owner")?;
             let repo = require_str(input, "repo")?;
             vec![format!("{}/issues", repo_uri(owner, repo)?)]
@@ -2531,7 +2615,7 @@ mod tests {
         assert!(op_ids.contains(&"github.get_file_content"));
         assert!(op_ids.contains(&"github.search_code"));
         assert!(op_ids.contains(&"github.process_webhook"));
-        assert_eq!(ops.len(), 13);
+        assert_eq!(ops.len(), 14);
     }
 
     #[fcp_async_core::runtime::test]
@@ -3430,7 +3514,7 @@ mod tests {
         let connector = GitHubConnector::new();
         let result = connector.handle_introspect().await.unwrap();
         let ops = result["operations"].as_array().unwrap();
-        assert_eq!(ops.len(), 13, "Expected 13 operations");
+        assert_eq!(ops.len(), 14, "Expected 14 operations");
     }
 
     #[fcp_async_core::runtime::test]

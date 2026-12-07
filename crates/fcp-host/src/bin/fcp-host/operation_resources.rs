@@ -10,6 +10,7 @@ pub(super) fn for_invocation(
 ) -> HostResult<Option<String>> {
     let family = connector.split(':').next().unwrap_or(connector);
     let (field, prefix) = match (family, operation) {
+        ("fcp.github", _) => return fcp_host::GitHubHttpResourceBinding::invocation_resource(connector, operation, input),
         ("fcp.linear" | "fcp.notion", _) => {
             return fcp_host::provider_invocation_resource(family, operation, input);
         }

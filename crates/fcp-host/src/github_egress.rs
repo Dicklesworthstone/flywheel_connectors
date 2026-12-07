@@ -70,6 +70,35 @@ impl GitHubHttpResourceBinding {
         )
     }
 
+    /// Determine the connector's logical resource for a gateway admission check.
+    ///
+    /// # Errors
+    /// Rejects unsupported operations and malformed selectors.
+    pub fn invocation_resource(
+        connector: &str,
+        operation: &str,
+        input: &Value,
+    ) -> HostResult<Option<String>> {
+        if !Self::applies_to(connector) {
+            return Err(refused());
+        }
+        if operation == "github.process_webhook" {
+            let payload = &input["payload"];
+            let full_name = required_str(&payload["repository"], "full_name")?;
+            let (owner, repo) = full_name.split_once('/').ok_or_else(refused)?;
+            validate_repo_segment(owner)?;
+            validate_repo_segment(repo)?;
+            let delivery = required_str(payload, "delivery_id")?;
+            validate_repo_segment(delivery)?;
+            return Ok(Some(format!(
+                "github://{owner}/{repo}/webhooks/deliveries/{delivery}"
+            )));
+        }
+        Ok(Self::from_operation(connector, operation, input)?
+            .ok_or_else(refused)?
+            .resource)
+    }
+
     fn from_operation(connector: &str, operation: &str, input: &Value) -> HostResult<Option<Self>> {
         if !Self::applies_to(connector) {
             return Ok(None);
@@ -100,6 +129,7 @@ impl GitHubHttpResourceBinding {
             "github.get_repo"
                 | "github.create_issue"
                 | "github.get_issue"
+                | "github.list_issues"
                 | "github.create_pull_request"
                 | "github.get_pull_request"
                 | "github.merge_pull_request"
@@ -116,6 +146,19 @@ impl GitHubHttpResourceBinding {
         let repository = format!("github://{owner}/{repo}");
         let prefix = format!("/repos/{owner}/{repo}");
         let (method, suffix, resource_suffix) = match operation {
+            "github.list_issues" => {
+                let state = input.get("state").map_or(Ok("open"), |value| {
+                    value.as_str().filter(|s| matches!(*s, "open" | "closed" | "all")).ok_or_else(refused)
+                })?;
+                let (page, per_page) = pagination(input, false)?;
+                let mut suffix = format!("/issues?state={state}&page={page}&per_page={per_page}");
+                if let Some(after) = input.get("after") {
+                    let cursor = after.as_str().filter(|s| !s.is_empty() && s.len() <= 4096 && !s.chars().any(char::is_control)).ok_or_else(refused)?;
+                    suffix.push_str("&after=");
+                    suffix.push_str(&encode(cursor));
+                }
+                ("GET", suffix, "/issues".to_owned())
+            }
             "github.create_issue" => ("POST", "/issues".to_owned(), "/issues".to_owned()),
             "github.get_issue" => {
                 let suffix = format!("/issues/{}", required_u32(input, "issue_number")?);
@@ -446,6 +489,8 @@ mod tests {
     fn github_egress_maps_every_repository_operation_to_its_logical_scope() {
         let cases = [
             ("github.get_repo", json!({}), "GET", "", "", None),
+            ("github.list_issues", json!({"state":"all", "page":2, "after":"next/+=="}),
+                "GET", "/issues?state=all&page=2&per_page=100&after=next%2F%2B%3D%3D", "/issues", None),
             (
                 "github.get_issue",
                 json!({"issue_number": 42}),
@@ -525,6 +570,41 @@ mod tests {
                 binding.resource_uris(&request, None).unwrap(),
                 [format!("github://octocat/hello-world{resource}")],
                 "{operation}"
+            );
+        }
+    }
+
+    #[test]
+    fn repository_issue_listing_binds_repository_state_page_and_cursor() {
+        let op = "github.list_issues";
+        let input = json!({"owner":"a","repo":"b","state":"closed","page":2,"per_page":1,"after":"opaque/+", "resource_uri":"github://other/repo/issues"});
+        let binding = binding(op, input.clone());
+        let url = format!(
+            "{DEFAULT_API}/repos/a/b/issues?state=closed&page=2&per_page=1&after=opaque%2F%2B"
+        );
+        assert_eq!(
+            GitHubHttpResourceBinding::invocation_resource("fcp.github:work:1", op, &input)
+                .unwrap()
+                .as_deref(),
+            Some("github://a/b/issues")
+        );
+        assert_eq!(
+            binding
+                .resource_uris(&request(op, "GET", &url, None), None)
+                .unwrap(),
+            ["github://a/b/issues"]
+        );
+        for replacement in [
+            url.replace("closed", "all"),
+            url.replace("page=2", "page=10"),
+            url.replace("per_page=1", "per_page=2"),
+            url.replace("opaque", "changed"),
+            url.replace("/a/b/", "/x/y/"),
+        ] {
+            assert!(
+                binding
+                    .resource_uris(&request(op, "GET", &replacement, None), None)
+                    .is_err()
             );
         }
     }

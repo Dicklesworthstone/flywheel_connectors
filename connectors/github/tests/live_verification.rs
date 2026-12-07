@@ -321,7 +321,7 @@ async fn live_introspect_operations() {
         .await
         .expect("introspect should succeed");
 
-    // Should list all 13 operations
+    // Should list all 14 operations
     let ops = introspection["operations"]
         .as_array()
         .or_else(|| introspection["provides"].as_array());

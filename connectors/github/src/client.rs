@@ -24,7 +24,7 @@ use crate::{
     types::{
         ApiErrorResponse, CodeSearchItem, CreateIssueRequest, CreatePullRequestRequest, Issue,
         MergePullRequestRequest, MergeResult, PageRequest, PullRequest, Repository,
-        RepositoryContent, SearchResults, WorkflowsResponse,
+        RepositoryContent, RepositoryIssue, SearchResults, WorkflowsResponse,
     },
 };
 
@@ -36,6 +36,7 @@ pub const DEFAULT_BASE_URL: &str = "https://api.github.com";
 fn response_limit(operation: &str) -> usize {
     match operation {
         "github.search_issues"
+        | "github.list_issues"
         | "github.search_repos"
         | "github.search_code"
         | "github.get_file_content" => 10 * 1024 * 1024,
@@ -415,6 +416,39 @@ impl GitHubClient {
         .await
     }
 
+    /// Fetch one repository page, excluding pull requests from the issue results.
+    ///
+    /// # Errors
+    /// Rejects invalid selectors, responses and unusable continuation metadata.
+    pub async fn list_issues(
+        &self,
+        owner: &str,
+        repo: &str,
+        state: &str,
+        pagination: PageRequest,
+        after: Option<&str>,
+    ) -> GitHubResult<(Vec<RepositoryIssue>, Option<u32>, Option<String>)> {
+        validate_owner_repo(owner, "owner")?;
+        validate_owner_repo(repo, "repo")?;
+        let PageRequest { page, per_page } = pagination.validate(false)?;
+        validate_issue_filters(state, after)?;
+        let mut endpoint =
+            format!("/repos/{owner}/{repo}/issues?state={state}&page={page}&per_page={per_page}");
+        if let Some(cursor) = after {
+            endpoint.push_str("&after=");
+            endpoint.push_str(&urlencoding::encode(cursor));
+        }
+
+        let (entries, links): (Vec<RepositoryIssue>, _) =
+            self.get_with_links("github.list_issues", &endpoint).await?;
+        let (next_page, next_after) = issue_continuation(&links, page, after)?;
+        let issues = entries
+            .into_iter()
+            .filter(|entry| entry.pull_request.is_none())
+            .collect();
+        Ok((issues, next_page, next_after))
+    }
+
     /// Search issues and pull requests.
     ///
     /// # Errors
@@ -725,9 +759,22 @@ impl GitHubClient {
     where
         R: serde::de::DeserializeOwned + Send,
     {
+        self.get_with_links(operation, endpoint)
+            .await
+            .map(|(data, _)| data)
+    }
+
+    async fn get_with_links<R>(
+        &self,
+        operation: &str,
+        endpoint: &str,
+    ) -> GitHubResult<(R, Vec<String>)>
+    where
+        R: serde::de::DeserializeOwned + Send,
+    {
         if self.auth.is_secretless() {
-            let bytes = self.host_request(operation, "GET", endpoint, None).await?;
-            return serde_json::from_slice(&bytes).map_err(GitHubError::Json);
+            let (bytes, links) = self.host_request_with_links(operation, "GET", endpoint, None).await?;
+            return Ok((serde_json::from_slice(&bytes)?, links));
         }
         let url = format!("{}{endpoint}", self.base_url);
         self.total_requests.fetch_add(1, Ordering::Relaxed);
@@ -749,14 +796,19 @@ impl GitHubClient {
                     .send()
                     .await
                 {
-                    Ok(response) => match self.handle_response(response).await {
-                        Ok(data) => AttemptOutcome::Success(data),
-                        Err(e) if e.is_retryable() => AttemptOutcome::Retryable {
-                            retry_after: e.retry_after(),
-                            error: e,
-                        },
-                        Err(e) => AttemptOutcome::Terminal(e),
-                    },
+                    Ok(response) => {
+                        let links = response.headers().get_all("link").iter()
+                            .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
+                            .collect();
+                        match self.handle_response(response).await {
+                            Ok(data) => AttemptOutcome::Success((data, links)),
+                            Err(e) if e.is_retryable() => AttemptOutcome::Retryable {
+                                retry_after: e.retry_after(),
+                                error: e,
+                            },
+                            Err(e) => AttemptOutcome::Terminal(e),
+                        }
+                    }
                     Err(e) if e.is_timeout() || e.is_connect() => AttemptOutcome::Retryable {
                         error: GitHubError::Http(e),
                         retry_after: None,
@@ -895,6 +947,18 @@ impl GitHubClient {
         endpoint: &str,
         body: Option<Vec<u8>>,
     ) -> GitHubResult<Bytes> {
+        self.host_request_with_links(operation, method, endpoint, body)
+            .await
+            .map(|(bytes, _)| bytes)
+    }
+
+    async fn host_request_with_links(
+        &self,
+        operation: &str,
+        method: &str,
+        endpoint: &str,
+        body: Option<Vec<u8>>,
+    ) -> GitHubResult<(Bytes, Vec<String>)> {
         let proxy = self
             .proxy
             .as_ref()
@@ -987,7 +1051,11 @@ impl GitHubClient {
             };
             let bytes = Bytes::copy_from_slice(response.body.as_bytes());
             if status.is_success() {
-                return AttemptOutcome::Success(bytes);
+                let links = response.headers.iter()
+                    .filter(|header| header.name.eq_ignore_ascii_case("link"))
+                    .map(|header| header.value.clone())
+                    .collect();
+                return AttemptOutcome::Success((bytes, links));
             }
             let header_number = |name: &str| {
                 response
@@ -1198,6 +1266,83 @@ mod urlencoding {
     }
 }
 
+pub(crate) fn validate_issue_filters(state: &str, after: Option<&str>) -> GitHubResult<()> {
+    if !matches!(state, "open" | "closed" | "all") {
+        return Err(GitHubError::ValidationError {
+            message: "issue state must be open, closed or all".into(),
+        });
+    }
+    if after.is_some_and(|cursor| {
+        cursor.is_empty() || cursor.len() > 4096 || cursor.chars().any(char::is_control)
+    }) {
+        return Err(GitHubError::ValidationError {
+            message: "after must contain 1 to 4096 bytes without control characters".into(),
+        });
+    }
+    Ok(())
+}
+
+// Only continuation parameters cross the boundary. The next invocation rebuilds
+// its own endpoint from the authorized repository, state and page arguments.
+fn issue_continuation(
+    links: &[String],
+    page: u32,
+    after: Option<&str>,
+) -> GitHubResult<(Option<u32>, Option<String>)> {
+    let invalid = || GitHubError::ValidationError {
+        message: "GitHub returned an invalid issue pagination link".into(),
+    };
+    let mut more = None;
+    for link in links.iter().flat_map(|value| value.split(',')) {
+        let (target, attrs) = link.trim().split_once('>').ok_or_else(invalid)?;
+        let next = attrs
+            .split(';')
+            .filter_map(|part| part.trim().split_once('='))
+            .any(|(key, value)| {
+                key.eq_ignore_ascii_case("rel")
+                    && value
+                        .trim()
+                        .trim_matches('"')
+                        .split_ascii_whitespace()
+                        .any(|rel| rel == "next")
+            });
+        if !next {
+            continue;
+        }
+        if more.is_some() {
+            return Err(invalid());
+        }
+        let url = reqwest::Url::parse(target.strip_prefix('<').ok_or_else(invalid)?)
+            .map_err(|_| invalid())?;
+        let next_page = page.checked_add(1).ok_or_else(invalid)?;
+        let mut seen_page = false;
+        let mut cursor = None;
+        for (key, value) in url.query_pairs() {
+            match key.as_ref() {
+                "page" => {
+                    if seen_page || value.parse::<u32>().ok() != Some(next_page) {
+                        return Err(invalid());
+                    }
+                    seen_page = true;
+                }
+                "after" => {
+                    if cursor.is_some() || Some(value.as_ref()) == after {
+                        return Err(invalid());
+                    }
+                    validate_issue_filters("all", Some(&value)).map_err(|_| invalid())?;
+                    cursor = Some(value.into_owned());
+                }
+                _ => {}
+            }
+        }
+        if !seen_page && cursor.is_none() {
+            return Err(invalid());
+        }
+        more = Some((Some(next_page), cursor));
+    }
+    Ok(more.unwrap_or((None, None)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1379,6 +1524,59 @@ mod tests {
         }
         write!(stream, "\r\n{body}").expect("write response body");
         stream.flush().expect("flush response");
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn repository_issue_list_uses_direct_response_links() {
+        let server = TestApiServer::respond(
+            TestHttpResponse::json(
+                "GET",
+                "/repos/o/r/issues?state=open&page=1&per_page=100",
+                200,
+                serde_json::json!([{"id":1,"number":8,"title":"hello","state":"open","user":null}]),
+            )
+            .with_response_header(
+                "Link",
+                r#"<https://api.github.com/repositories/1/issues?page=2>; rel="next""#,
+            ),
+        );
+        let client = GitHubClient::new("test_token")
+            .unwrap()
+            .with_base_url(server.uri());
+        let (issues, page, after) = client
+            .list_issues("o", "r", "open", PageRequest::default(), None)
+            .await
+            .unwrap();
+        server.finish();
+        assert_eq!(issues[0].number, 8);
+        assert_eq!(page, Some(2));
+        assert_eq!(after, None);
+    }
+
+    #[test]
+    fn issue_links_preserve_opaque_cursors_and_reject_stalled_pages() {
+        let link = |params: &str| {
+            format!(r#"<https://api.github.com/repositories/1/issues?{params}>; rel="next""#)
+        };
+        assert_eq!(
+            issue_continuation(&[link("page=2&after=next%2F%2B%3D")], 1, None).unwrap(),
+            (Some(2), Some("next/+=".into()))
+        );
+        assert_eq!(
+            issue_continuation(&[], 2, Some("old")).unwrap(),
+            (None, None)
+        );
+        for params in [
+            "page=1",
+            "page=2&page=3",
+            "after=",
+            "after=old",
+            "after=a&after=b",
+            "before=b",
+        ] {
+            assert!(issue_continuation(&[link(params)], 1, Some("old")).is_err());
+        }
+        assert!(issue_continuation(&[link("page=2"), link("page=2")], 1, None).is_err());
     }
 
     #[fcp_async_core::runtime::test]

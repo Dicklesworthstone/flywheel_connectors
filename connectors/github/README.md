@@ -25,6 +25,7 @@ The current crate exposes these operations:
 
 - `github.create_issue`
 - `github.get_issue`
+- `github.list_issues`
 - `github.search_issues`
 - `github.create_pull_request`
 - `github.get_pull_request`
@@ -149,6 +150,7 @@ The current GitHub README slice documents the existing runtime surface:
 |-----------|----------------|------------|------------|-----------|-------------|-----------|
 | `github.create_issue` | `POST /repos/{owner}/{repo}/issues` | `github.write` | `Risky` | `Medium` | `None` | Creates a new issue in a repository. |
 | `github.get_issue` | `GET /repos/{owner}/{repo}/issues/{issue_number}` | `github.read` | `Safe` | `Low` | `Strict` | Reads one issue by repository-local issue number. |
+| `github.list_issues` | `GET /repos/{owner}/{repo}/issues` | `github.read` | `Safe` | `Low` | `Strict` | Lists issues in one repository and excludes pull requests. |
 | `github.search_issues` | `GET /search/issues?q={query}` | `github.read` | `Safe` | `Low` | `Strict` | Searches issues and pull requests using GitHub search syntax. |
 | `github.create_pull_request` | `POST /repos/{owner}/{repo}/pulls` | `github.write` | `Risky` | `Medium` | `None` | Opens a new pull request from `head` to `base`. |
 | `github.get_pull_request` | `GET /repos/{owner}/{repo}/pulls/{pull_number}` | `github.read` | `Safe` | `Low` | `Strict` | Reads one pull request by repository-local pull number. |
@@ -162,6 +164,8 @@ The current GitHub README slice documents the existing runtime surface:
 | `github.process_webhook` | local only, no provider egress | `github.process_webhook` | `Safe` | `Low` | `Strict` | Converts a host-verified webhook payload into a typed event object. |
 
 ## Pagination, Repository Refs, And Workflow Inputs
+
+For a repository issue inventory, call `github.list_issues` with `owner`, `repo`, and an optional `state` of `open` (default), `closed`, or `all`. The signed scope is `github://{owner}/{repo}/issues`. This endpoint supports inventories beyond GitHub Search’s 1,000-result window. Each call reads one provider page and filters out pull requests. For the next call, keep the repository, state, and page size, pass `pagination.next_page` as `page`, and pass any non-null `pagination.next_after` as `after`. A page containing only pull requests can return an empty `issues` array with a continuation. Stop when `next_page` is null.
 
 `github.search_issues`, `github.search_repos`, `github.search_code`, and
 `github.list_workflows` return one provider page per invocation. All four accept

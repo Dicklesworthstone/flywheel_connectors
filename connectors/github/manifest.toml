@@ -5,7 +5,7 @@ min_mesh_version = "2.0.0"
 min_protocol = "fcp2-sym/2.0"
 protocol_features = []
 max_datagram_bytes = 65000
-interface_hash = "blake3-256:fcp.interface.v2:0e6aa36f668c7f1a78b06a14de078511d4e9a779c480e87305e929974102e9bc"
+interface_hash = "blake3-256:fcp.interface.v2:cd5865bfe33340ff37049731c145101d43aa47d75feba6a5011f3f80c0a748e2"
 
 [connector]
 id = "fcp.github"
@@ -136,6 +136,74 @@ when_to_use = "Retrieve details about a specific issue."
 common_mistakes = ["Using the issue ID (numeric database ID) instead of the issue number — the API expects the human-readable issue_number shown in the UI."]
 examples = ['{"owner": "octocat", "repo": "hello-world", "issue_number": 42}']
 related = ["github.create_issue", "github.search_issues"]
+
+# ────────────────────────────────────────────────────────────────
+
+[provides.operations."github.list_issues"]
+description = "List repository issues, excluding pull requests"
+capability = "github.read"
+risk_level = "low"
+safety_tier = "safe"
+requires_approval = "none"
+idempotency = "strict"
+revocation_freshness = "safe"
+
+[provides.operations."github.list_issues".input_schema]
+required = ["owner", "repo"]
+type = "object"
+[provides.operations."github.list_issues".input_schema.properties.owner]
+type = "string"
+[provides.operations."github.list_issues".input_schema.properties.repo]
+type = "string"
+[provides.operations."github.list_issues".input_schema.properties.page]
+type = "integer"
+minimum = 1
+default = 1
+[provides.operations."github.list_issues".input_schema.properties.per_page]
+type = "integer"
+minimum = 1
+maximum = 100
+default = 100
+
+[provides.operations."github.list_issues".input_schema.properties.state]
+type = "string"
+enum = ["open", "closed", "all"]
+default = "open"
+[provides.operations."github.list_issues".input_schema.properties.after]
+type = "string"
+minLength = 1
+maxLength = 4096
+
+[provides.operations."github.list_issues".output_schema]
+type = "object"
+required = ["issues", "pagination"]
+[provides.operations."github.list_issues".output_schema.properties.issues]
+type = "array"
+[provides.operations."github.list_issues".output_schema.properties.pagination]
+type = "object"
+required = ["page", "per_page", "returned", "next_page", "next_after"]
+properties = { page = { type = "integer", minimum = 1 }, per_page = { type = "integer", minimum = 1, maximum = 100 }, returned = { type = "integer", minimum = 0 }, next_page = { type = ["integer", "null"] }, next_after = { type = ["string", "null"] } }
+
+[provides.operations."github.list_issues".network_constraints]
+host_allow = ["api.github.com"]
+port_allow = [443]
+deny_localhost = true
+deny_private_ranges = true
+deny_tailnet_ranges = true
+require_sni = true
+deny_ip_literals = true
+require_host_canonicalization = true
+dns_max_ips = 16
+max_redirects = 0
+connect_timeout_ms = 10000
+total_timeout_ms = 30000
+max_response_bytes = 10485760
+
+[provides.operations."github.list_issues".ai_hints]
+when_to_use = "List a repository's issues without the search result limit. Pass next_page and any next_after to continue, even when a page contains no issues."
+common_mistakes = []
+examples = ['{"owner":"octocat","repo":"Hello-World","state":"all"}']
+related = ["github.get_issue"]
 
 # ────────────────────────────────────────────────────────────────
 
