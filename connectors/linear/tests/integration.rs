@@ -331,6 +331,89 @@ async fn graphql_empty_data_returns_error() {
     assert!(result.is_err());
 }
 
+async fn client_with_graphql_data(data: serde_json::Value) -> (MockServer, LinearClient) {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(graphql_success(&data))
+        .mount(&server)
+        .await;
+    let client = LinearClient::new("test-key")
+        .unwrap()
+        .with_api_url(&format!("{}/graphql", server.uri()))
+        .with_retry_config(0);
+    (server, client)
+}
+
+#[fcp_async_core::runtime::test]
+async fn malformed_collections_never_return_partial_results() {
+    let (_server, client) = client_with_graphql_data(json!({
+        "searchIssues": {"nodes": [issue_json("one", "ENG-1", "first"), null]},
+        "teams": {"nodes": [{"id":"one", "name":"Engineering", "key":"ENG"}, {}]},
+        "team": {"cycles": {"nodes": [{"id":"one", "number":1}, {"id":"two", "number":"bad"}]}},
+        "projects": {"nodes": [{"id":"one", "name":"first"}, {"id":"two"}]}
+    }))
+    .await;
+
+    assert!(client.search_issues("query").await.is_err());
+    assert!(client.list_teams().await.is_err());
+    assert!(client.list_cycles("team-id").await.is_err());
+    assert!(client.list_projects().await.is_err());
+}
+
+#[fcp_async_core::runtime::test]
+async fn missing_connection_fields_are_errors_and_null_team_is_not_found() {
+    let (_server, client) = client_with_graphql_data(json!({
+        "searchIssues": null, "teams": {}, "projects": {"nodes": {}}
+    }))
+    .await;
+    assert!(client.search_issues("query").await.is_err());
+    assert!(client.list_teams().await.is_err());
+    assert!(client.list_projects().await.is_err());
+    assert!(matches!(
+        client.list_cycles("team-id").await,
+        Err(LinearError::Api { .. })
+    ));
+    assert!(matches!(
+        client.get_issue("issue-id").await,
+        Err(LinearError::Json(_))
+    ));
+
+    let (_null_server, client) = client_with_graphql_data(json!({"team": null})).await;
+    assert!(matches!(
+        client.list_cycles("team-id").await,
+        Err(LinearError::NotFound { .. })
+    ));
+}
+
+#[fcp_async_core::runtime::test]
+async fn failed_mutations_reject_attached_entities_without_retry() {
+    let issue = issue_json("one", "ENG-1", "first");
+    let (server, client) = client_with_graphql_data(json!({
+        "issueCreate": {"success": false, "issue": issue},
+        "issueUpdate": {"success": false, "issue": issue},
+        "commentCreate": {"success": false, "comment": {"id":"one", "body":"note"}}
+    }))
+    .await;
+    let client = client.with_retry_config(2);
+    let errors = [
+        client
+            .create_issue("first", "team-id", None)
+            .await
+            .unwrap_err(),
+        client
+            .update_issue("one", Some("new"), None, None)
+            .await
+            .unwrap_err(),
+        client.add_comment("one", "note").await.unwrap_err(),
+    ];
+    for error in errors {
+        assert!(matches!(error, LinearError::Api { .. }));
+        assert!(!error.to_fcp_error().is_retryable());
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+}
+
 /// Issue not found returns `NotFound` when data.issue is null.
 #[fcp_async_core::runtime::test]
 async fn issue_not_found_returns_not_found() {

@@ -258,10 +258,7 @@ impl LinearClient {
             Ok(data) => {
                 let payload: IssueCreatePayload =
                     serde_json::from_value(data["issueCreate"].clone())?;
-                payload.issue.ok_or(LinearError::Api {
-                    message: "Issue creation returned no issue".into(),
-                    status_code: None,
-                })
+                mutation_result(payload.success, payload.issue, "issueCreate")
             }
             Err(err) if !self.auth.is_secretless() && is_duplicate_entity_conflict(&err) => {
                 self.get_issue(&issue_id).await
@@ -277,7 +274,7 @@ impl LinearClient {
         let variables = serde_json::json!({ "id": issue_id });
         let data = self.execute_graphql(query, Some(variables), true).await?;
 
-        if data["issue"].is_null() {
+        if data.get("issue").is_some_and(serde_json::Value::is_null) {
             return Err(LinearError::NotFound {
                 resource: format!("issue:{issue_id}"),
             });
@@ -317,10 +314,7 @@ impl LinearClient {
         let data = self.execute_graphql(query, Some(variables), true).await?;
         let payload: IssueUpdatePayload = serde_json::from_value(data["issueUpdate"].clone())?;
 
-        payload.issue.ok_or(LinearError::Api {
-            message: "Issue update returned no issue".into(),
-            status_code: None,
-        })
+        mutation_result(payload.success, payload.issue, "issueUpdate")
     }
 
     /// Search issues by text query.
@@ -330,17 +324,7 @@ impl LinearClient {
         let variables = serde_json::json!({ "query": query_text });
         let data = self.execute_graphql(query, Some(variables), true).await?;
 
-        let nodes = data["searchIssues"]["nodes"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-
-        let issues: Vec<Issue> = nodes
-            .into_iter()
-            .filter_map(|v| serde_json::from_value(v).ok())
-            .collect();
-
-        Ok(issues)
+        connection_nodes(&data["searchIssues"])
     }
 
     /// List all teams.
@@ -349,17 +333,7 @@ impl LinearClient {
 
         let data = self.execute_graphql(query, None, true).await?;
 
-        let nodes = data["teams"]["nodes"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-
-        let teams: Vec<Team> = nodes
-            .into_iter()
-            .filter_map(|v| serde_json::from_value(v).ok())
-            .collect();
-
-        Ok(teams)
+        connection_nodes(&data["teams"])
     }
 
     /// List cycles for a team.
@@ -369,23 +343,13 @@ impl LinearClient {
         let variables = serde_json::json!({ "teamId": team_id });
         let data = self.execute_graphql(query, Some(variables), true).await?;
 
-        if data["team"].is_null() {
+        if data.get("team").is_some_and(serde_json::Value::is_null) {
             return Err(LinearError::NotFound {
                 resource: format!("team:{team_id}"),
             });
         }
 
-        let nodes = data["team"]["cycles"]["nodes"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-
-        let cycles: Vec<Cycle> = nodes
-            .into_iter()
-            .filter_map(|v| serde_json::from_value(v).ok())
-            .collect();
-
-        Ok(cycles)
+        connection_nodes(&data["team"]["cycles"])
     }
 
     /// Add a comment to an issue.
@@ -410,10 +374,7 @@ impl LinearClient {
         let data = self.execute_graphql(query, Some(variables), true).await?;
         let payload: CommentCreatePayload = serde_json::from_value(data["commentCreate"].clone())?;
 
-        payload.comment.ok_or(LinearError::Api {
-            message: "Comment creation returned no comment".into(),
-            status_code: None,
-        })
+        mutation_result(payload.success, payload.comment, "commentCreate")
     }
 
     /// List projects.
@@ -422,17 +383,7 @@ impl LinearClient {
 
         let data = self.execute_graphql(query, None, true).await?;
 
-        let nodes = data["projects"]["nodes"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-
-        let projects: Vec<Project> = nodes
-            .into_iter()
-            .filter_map(|v| serde_json::from_value(v).ok())
-            .collect();
-
-        Ok(projects)
+        connection_nodes(&data["projects"])
     }
 
     // ── Internal GraphQL helpers ─────────────────────────────────
@@ -634,6 +585,29 @@ impl LinearClient {
             }),
         }
     }
+}
+
+// A malformed connection must not become a successful empty or partial result.
+fn connection_nodes<T: serde::de::DeserializeOwned>(
+    connection: &serde_json::Value,
+) -> LinearResult<Vec<T>> {
+    serde::Deserialize::deserialize(&connection["nodes"]).map_err(|_| LinearError::Api {
+        message: "Invalid Linear connection nodes".into(),
+        status_code: None,
+    })
+}
+
+fn mutation_result<T>(success: bool, entity: Option<T>, operation: &str) -> LinearResult<T> {
+    if !success {
+        return Err(LinearError::Api {
+            message: format!("Linear reported {operation} failed"),
+            status_code: None,
+        });
+    }
+    entity.ok_or_else(|| LinearError::Api {
+        message: format!("Linear {operation} returned no entity"),
+        status_code: None,
+    })
 }
 
 fn graphql_data(body: &[u8]) -> LinearResult<serde_json::Value> {
