@@ -61540,6 +61540,7 @@ input = { query = "{{steps.first-read.output.title}}" }
                 }),
                 mesh_invocation: None,
                 host_job_active: false,
+                selected_attempt_active: None,
             };
             assert!(matches!(
                 checkpoint

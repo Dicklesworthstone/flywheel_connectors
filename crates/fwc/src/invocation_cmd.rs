@@ -429,9 +429,7 @@ fn watch_terminal_exit(
     response: &InvocationQueryResponse,
     exact_attempt: bool,
 ) -> Option<CliExitCode> {
-    // Liveness belongs to the operation ID, not to an exact historical ticket.
-    // A newer active job cannot keep an orphaned old attempt "running".
-    let latest_job_active = response.host_job_active && !exact_attempt;
+    let active = observed_job_active(response, exact_attempt);
     if let Some(record) = &response.mesh_invocation {
         return match record.terminal.as_ref().map(|terminal| terminal.outcome) {
             Some(MeshInvocationOutcome::Succeeded) => Some(CliExitCode::Success),
@@ -439,7 +437,7 @@ fn watch_terminal_exit(
             Some(MeshInvocationOutcome::NotDelivered | MeshInvocationOutcome::OutcomeUnknown) => {
                 Some(CliExitCode::Transport)
             }
-            None if latest_job_active => None,
+            None if active => None,
             None => Some(CliExitCode::Transport),
         };
     }
@@ -447,7 +445,7 @@ fn watch_terminal_exit(
         return exact_attempt.then_some(CliExitCode::Transport);
     };
     let Some(terminal) = record.terminal.as_ref() else {
-        return (!latest_job_active).then_some(CliExitCode::Transport);
+        return (!active).then_some(CliExitCode::Transport);
     };
     if terminal.outcome == InvocationOutcome::OutcomeUnknown {
         return Some(CliExitCode::Transport);
@@ -457,7 +455,7 @@ fn watch_terminal_exit(
             && finalization.sampling_completed != Some(false)
     });
     let Some(finalized) = finalized else {
-        return (!latest_job_active).then_some(CliExitCode::Transport);
+        return (!active).then_some(CliExitCode::Transport);
     };
     Some(match terminal.outcome {
         InvocationOutcome::Succeeded => {
@@ -475,6 +473,10 @@ fn watch_terminal_exit(
         | InvocationOutcome::DeadlineExceeded
         | InvocationOutcome::OutcomeUnknown => CliExitCode::Transport,
     })
+}
+
+fn observed_job_active(response: &InvocationQueryResponse, exact_attempt: bool) -> bool {
+    response.host_job_active && response.selected_attempt_active.unwrap_or(!exact_attempt)
 }
 
 fn annotate_watch(
@@ -576,7 +578,12 @@ pub(crate) fn query_invocation(
         MAX_INVOCATION_RESPONSE_BYTES,
         LookupFailure::ResponseTooLarge,
     )?;
-    if response.invocation.is_some() && response.mesh_invocation.is_some() {
+    if (response.invocation.is_some() && response.mesh_invocation.is_some())
+        || (response.selected_attempt_active == Some(true) && !response.host_job_active)
+        || (response.selected_attempt_active.is_some()
+            && response.invocation.is_none()
+            && response.mesh_invocation.is_none())
+    {
         return Err(LookupFailure::InvalidResponse);
     }
     if response.invocation.as_ref().is_some_and(|record| {
@@ -764,8 +771,9 @@ fn lookup_result(
     endpoint: &str,
     response: InvocationQueryResponse,
 ) -> DispatchOutcome {
+    let active = observed_job_active(&response, args.attempt_id.is_some());
     if let Some(record) = response.mesh_invocation.as_ref() {
-        return mesh_lookup_result(args, endpoint, record, response.host_job_active);
+        return mesh_lookup_result(args, endpoint, record, &response, active);
     }
     let record = response.invocation.as_ref();
     let terminal = record.and_then(|record| record.terminal.as_ref());
@@ -777,18 +785,15 @@ fn lookup_result(
             finalization.response_http_status.is_some()
                 && finalization.sampling_completed != Some(false)
         });
-    // Host liveness is keyed by operation ID, not by durable attempt ID.
-    // An exact historical attempt must never borrow a newer job's liveness.
-    let latest_job_active = response.host_job_active && args.attempt_id.is_none();
     let state = match (record, terminal) {
-        (None, _) if latest_job_active => "active-record-unavailable",
+        (None, _) if active => "active-record-unavailable",
         (None, _) => "not-retained",
-        (Some(_), None) if latest_job_active => "running",
+        (Some(_), None) if active => "running",
         (Some(_), None) => "outcome-unknown",
         (_, Some(terminal)) if terminal.outcome == InvocationOutcome::OutcomeUnknown => {
             "outcome-unknown"
         }
-        _ if !finalization_complete && latest_job_active => "source-observed-finalizing",
+        _ if !finalization_complete && active => "source-observed-finalizing",
         _ if !finalization_complete => "source-observed-finalization-incomplete",
         _ => "finalized",
     };
@@ -826,6 +831,7 @@ fn lookup_result(
         "lookup_succeeded": true,
         "host_job_active": response.host_job_active,
         "host_job_active_scope": "operation-id",
+        "selected_attempt_active": response.selected_attempt_active,
         "found": record.is_some(),
         "execution_state": state,
         "source_outcome_known": source_outcome_known,
@@ -856,11 +862,9 @@ fn mesh_lookup_result(
     args: &InvocationArgs,
     endpoint: &str,
     record: &MeshInvocationRecord,
-    host_job_active: bool,
+    response: &InvocationQueryResponse,
+    active: bool,
 ) -> DispatchOutcome {
-    // Operation-ID liveness cannot establish that an exact historical attempt
-    // is still running, even when a newer job uses the same request ID.
-    let latest_job_active = host_job_active && args.attempt_id.is_none();
     let terminal = record.terminal.as_ref();
     let source_outcome_known = terminal.is_some_and(|terminal| {
         matches!(
@@ -869,7 +873,7 @@ fn mesh_lookup_result(
         )
     });
     let (state, message) = match terminal.map(|terminal| terminal.outcome) {
-        None if latest_job_active => (
+        None if active => (
             "mesh-forwarding",
             "The origin reports an active forwarding job with a retained intent. No final executor outcome has been established.",
         ),
@@ -923,8 +927,9 @@ fn mesh_lookup_result(
             "attempt_id": args.attempt_id,
         },
         "lookup_succeeded": true,
-        "host_job_active": host_job_active,
+        "host_job_active": response.host_job_active,
         "host_job_active_scope": "operation-id",
+        "selected_attempt_active": response.selected_attempt_active,
         "found": true,
         "execution_state": state,
         "source_outcome_known": source_outcome_known,
@@ -1748,6 +1753,50 @@ mod tests {
     }
 
     #[test]
+    fn watch_follows_a_live_exact_attempt_through_executor_and_forwarding_completion() {
+        let local = json!({"invocation": record(None, false)});
+        let local_done = json!({"invocation": finalized_success()});
+        let mesh = json!({"mesh_invocation": forwarded_record(None, true)});
+        let mesh_done = json!({"mesh_invocation": forwarded_record(Some(MeshInvocationOutcome::Succeeded), true)});
+        for (id, mut running, mut finished) in [(7, local, local_done), (8, mesh, mesh_done)] {
+            running["selected_attempt_active"] = json!(true);
+            running["host_job_active"] = json!(true);
+            finished["selected_attempt_active"] = json!(false);
+            finished["host_job_active"] = json!(false);
+            let host = TestHost::start_replies(vec![
+                Reply::Json(200, running),
+                Reply::Json(200, finished),
+            ]);
+            let outcome = execute_watch_for_attempt(&host.endpoint, 1, 5, Some(id));
+            let first = host.observed.recv_timeout(Duration::from_secs(1)).unwrap();
+            let second = host.finish();
+            assert_eq!(first.body["attempt_id"], id);
+            assert_eq!(first.body, second.body);
+            assert_eq!(first.line, second.line);
+            assert_eq!(outcome.exit_code, CliExitCode::Success);
+            assert_eq!(outcome.payload["watch"]["polls"], 2);
+            assert_eq!(outcome.payload["selected_attempt_active"], false);
+        }
+    }
+
+    #[test]
+    fn lookup_rejects_impossible_attempt_ownership() {
+        for history in [
+            json!({"invocation": record(None, false), "host_job_active": false, "selected_attempt_active": true}),
+            json!({"invocation": null, "host_job_active": true, "selected_attempt_active": true}),
+        ] {
+            let host = TestHost::start(Reply::Json(200, history));
+            let (exit, payload, _) = execute_lookup(&host.endpoint, Some("7"));
+            host.finish();
+            assert_eq!(exit, CliExitCode::Transport.into());
+            assert_eq!(
+                payload["error"]["type"],
+                "invalid-invocation-query-response"
+            );
+        }
+    }
+
+    #[test]
     fn watch_rejects_wrong_request_identity_and_redacts_lookup_failure() {
         let mut wrong = finalized_success();
         wrong.ticket.operation_id = "req-inspect-suffix".to_owned();
@@ -2157,6 +2206,7 @@ mod tests {
                     invocation: None,
                     mesh_invocation: Some(forwarded_record(None, false)),
                     host_job_active: active,
+                    selected_attempt_active: None,
                 },
             );
             assert_eq!(outcome.exit_code, CliExitCode::Success);
@@ -2269,6 +2319,7 @@ mod tests {
                     invocation: Some(record(terminal, false)),
                     mesh_invocation: None,
                     host_job_active: active,
+                    selected_attempt_active: None,
                 },
             );
             assert_eq!(outcome.exit_code, CliExitCode::Success);
@@ -2295,6 +2346,7 @@ mod tests {
                     invocation: Some(incomplete),
                     mesh_invocation: None,
                     host_job_active: active,
+                    selected_attempt_active: None,
                 },
             );
             assert_eq!(outcome.payload["execution_state"], expected);
@@ -2313,6 +2365,7 @@ mod tests {
                 invocation: Some(record(None, false)),
                 mesh_invocation: None,
                 host_job_active: true,
+                selected_attempt_active: None,
             },
         );
         assert_eq!(historical.payload["execution_state"], "outcome-unknown");

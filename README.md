@@ -2210,6 +2210,10 @@ budget covers all polling requests, response-body reads, and inter-poll waits.
 `--timeout 0` disables the overall deadline; individual reads remain bounded.
 Once an attempt is observed, a different attempt ID or a switch between local
 and mesh journals stops the watch instead of substituting another execution.
+With `--attempt-id`, the watch waits while the selected host reports ownership
+of that exact attempt and journal in `selected_attempt_active`. Older hosts
+report only operation-wide activity, so a pending historical attempt on those
+hosts remains uncertain.
 
 The final output retains source outcome and host finalization as separate
 evidence. Exit success requires a successful finalized local response or a

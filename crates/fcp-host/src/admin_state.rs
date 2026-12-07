@@ -1122,6 +1122,10 @@ pub struct InvocationQueryResponse {
     /// an unknown outcome; clients must not keep presenting it as running.
     #[serde(default)]
     pub host_job_active: bool,
+    /// Whether the current host job owns this selected record's journal and exact
+    /// attempt ID. Absent on older hosts and when there is no selected record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_attempt_active: Option<bool>,
 }
 
 const MAX_RETAINED_INVOCATIONS: usize = 10_000;

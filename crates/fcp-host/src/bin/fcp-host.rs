@@ -21370,29 +21370,32 @@ async fn invocation_query_handler(
     // ID or route kind. Before reservation finishes, an older completed local
     // or forwarded attempt cannot masquerade as the new job's result.
     let active = state.invoke_jobs.active_observation(&request.operation_id);
+    let owner = active.and_then(|(kind, attempt)| attempt.map(|id| (kind, id)));
+    let selected = observation
+        .invocation
+        .as_ref()
+        .map(|record| {
+            (
+                invoke_jobs::InvocationJobKind::Local,
+                record.ticket.attempt_id,
+            )
+        })
+        .or_else(|| {
+            observation.mesh_invocation.as_ref().map(|record| {
+                (
+                    invoke_jobs::InvocationJobKind::Forward,
+                    record.ticket.attempt_id,
+                )
+            })
+        });
+    observation.selected_attempt_active = selected.map(|identity| Some(identity) == owner);
     if request.attempt_id.is_none()
-        && let Some((kind, attempt_id)) = active
+        && active.is_some()
+        && observation.selected_attempt_active != Some(true)
     {
-        let selected_attempt = match kind {
-            invoke_jobs::InvocationJobKind::Local => {
-                observation.mesh_invocation = None;
-                observation
-                    .invocation
-                    .as_ref()
-                    .map(|record| record.ticket.attempt_id)
-            }
-            invoke_jobs::InvocationJobKind::Forward => {
-                observation.invocation = None;
-                observation
-                    .mesh_invocation
-                    .as_ref()
-                    .map(|record| record.ticket.attempt_id)
-            }
-        };
-        if attempt_id.is_none() || selected_attempt != attempt_id {
-            observation.invocation = None;
-            observation.mesh_invocation = None;
-        }
+        observation.invocation = None;
+        observation.mesh_invocation = None;
+        observation.selected_attempt_active = None;
     }
     observation.host_job_active = active.is_some();
     Ok(Json(observation))
@@ -26557,6 +26560,7 @@ unit = {unit:?}
         )
         .await?;
         assert_eq!(active["host_job_active"], true);
+        assert_eq!(active["selected_attempt_active"], true);
         assert!(
             active["invocation"].is_null(),
             "older local completion must not masquerade as the active remote result"
@@ -26575,6 +26579,23 @@ unit = {unit:?}
             .as_u64()
             .expect("current forwarding attempt");
         assert!(active_attempt > previous.ticket.attempt_id);
+        let exact_active = response_body_json_ok(
+            send_json_request(
+                admin_app.clone(),
+                axum::http::Method::POST,
+                "/rpc/admin/invocations",
+                json!({"operation_id": OPERATION_ID, "attempt_id": active_attempt}),
+                &auth,
+            )
+            .await?,
+            "exact active forwarding attempt",
+        )
+        .await?;
+        assert_eq!(exact_active["selected_attempt_active"], true);
+        assert_eq!(
+            exact_active["mesh_invocation"]["ticket"]["attempt_id"],
+            active_attempt
+        );
         assert_eq!(
             state.invoke_jobs.active_observation(OPERATION_ID),
             Some((
@@ -26598,6 +26619,7 @@ unit = {unit:?}
         )
         .await?;
         assert_eq!(historical["host_job_active"], true);
+        assert_eq!(historical["selected_attempt_active"], false);
         assert_eq!(
             historical["invocation"]["ticket"]["attempt_id"],
             previous.ticket.attempt_id
@@ -26632,6 +26654,7 @@ unit = {unit:?}
         )
         .await?;
         assert_eq!(completed["host_job_active"], false);
+        assert_eq!(completed["selected_attempt_active"], false);
         assert!(completed["invocation"].is_null());
         assert_eq!(
             completed["mesh_invocation"]["ticket"]["attempt_id"],

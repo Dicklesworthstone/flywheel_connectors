@@ -921,6 +921,7 @@ impl HostAdminStateStore {
             invocation: if mesh_is_latest { None } else { local.cloned() },
             mesh_invocation: if mesh_is_latest { mesh.cloned() } else { None },
             host_job_active: false,
+            selected_attempt_active: None,
         }
     }
 }

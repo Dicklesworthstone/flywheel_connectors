@@ -744,6 +744,7 @@ mod tests {
             }),
             mesh_invocation: None,
             host_job_active: false,
+            selected_attempt_active: None,
         }
     }
 
@@ -1822,6 +1823,7 @@ mod tests {
                 durable: true,
             }),
             host_job_active: false,
+            selected_attempt_active: None,
         };
         let server = serve_history(
             listener,
