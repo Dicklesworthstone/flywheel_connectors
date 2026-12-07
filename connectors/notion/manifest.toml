@@ -5,7 +5,7 @@ min_mesh_version = "2.0.0"
 min_protocol = "fcp2-sym/2.0"
 protocol_features = []
 max_datagram_bytes = 65000
-interface_hash = "blake3-256:fcp.interface.v2:ac265fc9d3b5c3fc54faa127678cf4fef0c42b30b0eb1684d924486c795308bb"
+interface_hash = "blake3-256:fcp.interface.v2:343dc40836924a34a4eda65bb665bf96b36ebf24376c22e04250d0ecf5180e90"
 
 [connector]
 id = "fcp.notion"
@@ -251,10 +251,10 @@ total_timeout_ms = 30000
 max_response_bytes = 1048576
 
 [provides.operations."notion.get_database".ai_hints]
-when_to_use = "Retrieve a database schema and properties."
-common_mistakes = ["This returns the database schema and metadata, not the rows — use query_database to retrieve entries", "Database IDs look similar to page IDs; using a page ID here returns a 404 or validation error"]
+when_to_use = "Retrieve database metadata. On Notion-Version 2025-09-03 and newer, select a data source ID from database.data_sources and pass it to get_data_source or query_data_source."
+common_mistakes = ["A database can contain several data sources. Use the selected source ID to read its schema or rows."]
 examples = ['{"database_id": "abc123-def456"}']
-related = ["notion.query_database", "notion.update_database"]
+related = ["notion.get_data_source", "notion.query_data_source", "notion.query_database", "notion.update_database"]
 
 # ────────────────────────────────────────────────────────────────
 
@@ -355,7 +355,7 @@ related = ["notion.get_database"]
 # ────────────────────────────────────────────────────────────────
 
 [provides.operations."notion.query_database"]
-description = "Query a Notion database with filters and sorts"
+description = "Query rows through the legacy Notion database endpoint"
 capability = "notion.read"
 risk_level = "low"
 safety_tier = "safe"
@@ -401,10 +401,118 @@ total_timeout_ms = 60000
 max_response_bytes = 10485760
 
 [provides.operations."notion.query_database".ai_hints]
-when_to_use = "Query a database with optional filters."
+when_to_use = "Query a database with a legacy API version before 2025-09-03. For current versions select a source from get_database and call query_data_source."
 common_mistakes = ["Not handling pagination with start_cursor"]
 examples = ['{"database_id": "abc123"}']
 related = ["notion.get_page", "notion.search"]
+
+# ────────────────────────────────────────────────────────────────
+
+[provides.operations."notion.get_data_source"]
+description = "Retrieve a Notion data source and its schema by ID"
+capability = "notion.read"
+risk_level = "low"
+safety_tier = "safe"
+requires_approval = "none"
+idempotency = "strict"
+
+[provides.operations."notion.get_data_source".input_schema]
+additionalProperties = false
+required = ["data_source_id"]
+type = "object"
+[provides.operations."notion.get_data_source".input_schema.properties.data_source_id]
+type = "string"
+minLength = 1
+
+[provides.operations."notion.get_data_source".output_schema]
+required = ["data_source"]
+type = "object"
+[provides.operations."notion.get_data_source".output_schema.properties.data_source]
+type = "object"
+
+[provides.operations."notion.get_data_source".network_constraints]
+host_allow = ["api.notion.com"]
+port_allow = [443]
+deny_localhost = true
+deny_private_ranges = true
+deny_tailnet_ranges = true
+require_sni = true
+deny_ip_literals = true
+require_host_canonicalization = true
+dns_max_ips = 16
+max_redirects = 0
+connect_timeout_ms = 10000
+total_timeout_ms = 30000
+max_response_bytes = 1048576
+
+[provides.operations."notion.get_data_source".ai_hints]
+when_to_use = "Retrieve the schema of a data source listed by get_database."
+common_mistakes = ["Use the data source ID from the database's data_sources array."]
+examples = ['{"data_source_id": "1e48a900-0000-4000-8000-000000000001"}']
+related = ["notion.get_database", "notion.query_data_source"]
+
+# ────────────────────────────────────────────────────────────────
+
+[provides.operations."notion.query_data_source"]
+description = "Query one page of a Notion data source with optional filters and sorts"
+capability = "notion.read"
+risk_level = "low"
+safety_tier = "safe"
+requires_approval = "none"
+idempotency = "strict"
+
+[provides.operations."notion.query_data_source".input_schema]
+additionalProperties = false
+required = ["data_source_id"]
+type = "object"
+[provides.operations."notion.query_data_source".input_schema.properties.data_source_id]
+type = "string"
+minLength = 1
+[provides.operations."notion.query_data_source".input_schema.properties.filter]
+type = "object"
+[provides.operations."notion.query_data_source".input_schema.properties.sorts]
+type = "array"
+items = { type = "object" }
+[provides.operations."notion.query_data_source".input_schema.properties.page_size]
+type = "integer"
+minimum = 1
+maximum = 100
+[provides.operations."notion.query_data_source".input_schema.properties.start_cursor]
+type = "string"
+minLength = 1
+maxLength = 512
+description = "Opaque next_cursor from the previous page"
+
+[provides.operations."notion.query_data_source".output_schema]
+required = ["results", "has_more"]
+type = "object"
+[provides.operations."notion.query_data_source".output_schema.properties.results]
+type = "array"
+[provides.operations."notion.query_data_source".output_schema.properties.has_more]
+type = "boolean"
+[provides.operations."notion.query_data_source".output_schema.properties.next_cursor]
+type = ["string", "null"]
+
+[provides.operations."notion.query_data_source".network_constraints]
+host_allow = ["api.notion.com"]
+port_allow = [443]
+deny_localhost = true
+deny_private_ranges = true
+deny_tailnet_ranges = true
+require_sni = true
+deny_ip_literals = true
+require_host_canonicalization = true
+dns_max_ips = 16
+max_redirects = 0
+connect_timeout_ms = 10000
+total_timeout_ms = 30000
+max_response_bytes = 10485760
+
+[provides.operations."notion.query_data_source".ai_hints]
+when_to_use = "Read rows from a data source. Continue with next_cursor when has_more is true."
+common_mistakes = ["Pass data_source_id from get_database and keep filter and sorts consistent across pages."]
+examples = ['{"data_source_id": "1e48a900-0000-4000-8000-000000000001", "page_size": 50}']
+related = ["notion.get_data_source", "notion.get_database"]
 
 # ────────────────────────────────────────────────────────────────
 
@@ -854,6 +962,8 @@ scope = "instance"
 "notion.create_database" = ["notion.write"]
 "notion.update_database" = ["notion.write"]
 "notion.query_database" = ["notion.read"]
+"notion.get_data_source" = ["notion.read"]
+"notion.query_data_source" = ["notion.read"]
 "notion.search" = ["notion.search"]
 "notion.get_block" = ["notion.read"]
 "notion.update_block" = ["notion.write"]

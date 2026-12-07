@@ -34,7 +34,7 @@ const MAX_PAGINATION_CURSOR_BYTES: usize = 512;
 /// Upstream body limits from the Notion operation network constraints.
 fn response_limit(operation: &str) -> usize {
     match operation {
-        "notion.search" | "notion.query_database" => 10 * 1024 * 1024,
+        "notion.search" | "notion.query_database" | "notion.query_data_source" => 10 * 1024 * 1024,
         "notion.get_block_children" | "notion.list_comments" => 5 * 1024 * 1024,
         _ => 1024 * 1024,
     }
@@ -435,6 +435,91 @@ impl NotionClient {
         Ok(serde_json::from_value(data)?)
     }
 
+    /// Data source endpoints were introduced by the 2025-09-03 API version.
+    pub(crate) fn require_data_source_version(&self) -> NotionResult<()> {
+        if self.notion_version.as_str() < "2025-09-03" {
+            return Err(NotionError::Validation {
+                message: "Data source operations require Notion-Version 2025-09-03 or newer".into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Retrieve one explicitly selected data source, including its property schema.
+    pub async fn get_data_source(&self, data_source_id: &str) -> NotionResult<serde_json::Value> {
+        self.require_data_source_version()?;
+        validate_notion_id(data_source_id, "data_source_id")?;
+        let seg = encode_path_segment(data_source_id);
+        let url = format!("{}/data_sources/{seg}", self.api_url);
+        let data = self.get(&url).await?;
+        if data["object"] != "data_source" || !data["id"].is_string() {
+            return Err(NotionError::Api {
+                message: "Notion returned an invalid data source".into(),
+                status_code: None,
+            });
+        }
+        Ok(data)
+    }
+
+    /// Query one page without following the provider's cursor implicitly.
+    pub async fn query_data_source(
+        &self,
+        data_source_id: &str,
+        filter: Option<&serde_json::Value>,
+        sorts: Option<&[serde_json::Value]>,
+        page_size: Option<u64>,
+        start_cursor: Option<&str>,
+    ) -> NotionResult<PaginatedResponse> {
+        self.require_data_source_version()?;
+        validate_notion_id(data_source_id, "data_source_id")?;
+        let mut body = serde_json::json!({});
+        if let Some(filter) = filter {
+            if !filter.is_object() {
+                return Err(NotionError::Validation {
+                    message: "filter must be an object".into(),
+                });
+            }
+            body["filter"] = filter.clone();
+        }
+        if let Some(sorts) = sorts {
+            if !sorts.iter().all(serde_json::Value::is_object) {
+                return Err(NotionError::Validation {
+                    message: "sorts must contain objects".into(),
+                });
+            }
+            body["sorts"] = serde_json::Value::Array(sorts.to_vec());
+        }
+        if let Some(size) = page_size {
+            if !(1..=100).contains(&size) {
+                return Err(NotionError::Validation {
+                    message: "page_size must be between 1 and 100".into(),
+                });
+            }
+            body["page_size"] = size.into();
+        }
+        if let Some(cursor) = start_cursor {
+            validate_pagination_cursor(cursor, "start_cursor")?;
+            body["start_cursor"] = cursor.into();
+        }
+        let seg = encode_path_segment(data_source_id);
+        let url = format!("{}/data_sources/{seg}/query", self.api_url);
+        let result: PaginatedResponse =
+            serde_json::from_value(self.post(&url, Some(body), true).await?)?;
+        if result.object != "list"
+            || (result.has_more
+                && result.next_cursor.as_deref().is_none_or(|cursor| {
+                    Some(cursor) == start_cursor
+                        || validate_pagination_cursor(cursor, "next_cursor").is_err()
+                }))
+        {
+            return Err(NotionError::Api {
+                message: "Notion returned an invalid data source result page".into(),
+                status_code: None,
+            });
+        }
+        Ok(result)
+    }
+
     /// Get a database by ID.
     pub async fn get_database(&self, database_id: &str) -> NotionResult<serde_json::Value> {
         validate_notion_id(database_id, "database_id")?;
@@ -817,7 +902,7 @@ impl NotionClient {
             && (request.method() == reqwest::Method::GET
                 || matches!(
                     authority.operation_id.as_str(),
-                    "notion.search" | "notion.query_database"
+                    "notion.search" | "notion.query_database" | "notion.query_data_source"
                 ));
         let policy = self.retry_config.to_retry_policy();
         let envelope = &envelope;

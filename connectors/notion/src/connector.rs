@@ -25,7 +25,7 @@ use crate::{
 const MAX_NOTION_CURSOR_BYTES: usize = 512;
 const MAX_INVOKE_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 const MANIFEST_TOML: &str = include_str!("../manifest.toml");
-const OPERATION_IDS: [&str; 16] = [
+const OPERATION_IDS: [&str; 18] = [
     "notion.create_page",
     "notion.get_page",
     "notion.update_page",
@@ -34,6 +34,8 @@ const OPERATION_IDS: [&str; 16] = [
     "notion.create_database",
     "notion.update_database",
     "notion.query_database",
+    "notion.get_data_source",
+    "notion.query_data_source",
     "notion.search",
     "notion.get_block",
     "notion.update_block",
@@ -673,12 +675,23 @@ impl NotionConnector {
                 operation: operation.as_str().to_owned(),
             })?;
         operation_contracts()?.validate_input(operation, input)?;
+        if matches!(
+            operation.as_str(),
+            "notion.get_data_source" | "notion.query_data_source"
+        ) {
+            self.client
+                .as_ref()
+                .ok_or(FcpError::NotConfigured)?
+                .require_data_source_version()
+                .map_err(|error| error.to_fcp_error())?;
+        }
         if operation.as_str() == "notion.update_block" {
             validate_block_content(input).map_err(|error| error.to_fcp_error())?;
         }
         if matches!(
             operation.as_str(),
             "notion.query_database"
+                | "notion.query_data_source"
                 | "notion.search"
                 | "notion.get_block_children"
                 | "notion.list_comments"
@@ -765,6 +778,8 @@ impl NotionClient {
             "notion.create_database" => self.invoke_create_database(input).await,
             "notion.update_database" => self.invoke_update_database(input).await,
             "notion.query_database" => self.invoke_query_database(input).await,
+            "notion.get_data_source" => self.invoke_get_data_source(input).await,
+            "notion.query_data_source" => self.invoke_query_data_source(input).await,
             "notion.search" => self.invoke_search(input).await,
             "notion.get_block" => self.invoke_get_block(input).await,
             "notion.update_block" => self.invoke_update_block(input).await,
@@ -912,6 +927,39 @@ impl NotionClient {
             .await
             .map_err(|e: NotionError| e.to_fcp_error())?;
 
+        Ok(json!({
+            "results": result.results,
+            "has_more": result.has_more,
+            "next_cursor": result.next_cursor
+        }))
+    }
+
+    async fn invoke_get_data_source(
+        &self,
+        input: serde_json::Value,
+    ) -> FcpResult<serde_json::Value> {
+        let source = self
+            .get_data_source(require_str(&input, "data_source_id")?)
+            .await
+            .map_err(|error| error.to_fcp_error())?;
+        Ok(json!({ "data_source": source }))
+    }
+
+    async fn invoke_query_data_source(
+        &self,
+        input: serde_json::Value,
+    ) -> FcpResult<serde_json::Value> {
+        let cursor = optional_safe_cursor(&input, "start_cursor")?;
+        let result = self
+            .query_data_source(
+                require_str(&input, "data_source_id")?,
+                input.get("filter"),
+                input["sorts"].as_array().map(Vec::as_slice),
+                input["page_size"].as_u64(),
+                cursor.as_deref(),
+            )
+            .await
+            .map_err(|error| error.to_fcp_error())?;
         Ok(json!({
             "results": result.results,
             "has_more": result.has_more,
@@ -1125,6 +1173,9 @@ fn resource_uris_for_operation(
         }
         "notion.get_page" | "notion.update_page" | "notion.delete_page" => {
             resource_uri("page", require_str(input, "page_id")?)?
+        }
+        "notion.get_data_source" | "notion.query_data_source" => {
+            resource_uri("data_source", require_str(input, "data_source_id")?)?
         }
         "notion.get_database" | "notion.update_database" | "notion.query_database" => {
             resource_uri("database", require_str(input, "database_id")?)?
@@ -2018,6 +2069,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn data_source_resources_use_the_explicit_id_and_canonical_scope() {
+        let compact = "1e48a900000040008000000000000001";
+        let expected = "notion://data_source/1e48a900-0000-4000-8000-000000000001";
+        for operation in ["notion.get_data_source", "notion.query_data_source"] {
+            assert_eq!(
+                resource_uris_for_operation(operation, &json!({"data_source_id": compact}))
+                    .unwrap(),
+                vec![expected.to_owned()]
+            );
+            assert!(
+                resource_uris_for_operation(operation, &json!({"database_id": compact})).is_err()
+            );
+        }
+    }
+
     #[fcp_async_core::runtime::test]
     async fn test_introspect_has_all_operations() {
         let connector = NotionConnector::new();
@@ -2034,6 +2101,8 @@ mod tests {
         assert!(op_ids.contains(&"notion.create_database"));
         assert!(op_ids.contains(&"notion.update_database"));
         assert!(op_ids.contains(&"notion.query_database"));
+        assert!(op_ids.contains(&"notion.get_data_source"));
+        assert!(op_ids.contains(&"notion.query_data_source"));
         assert!(op_ids.contains(&"notion.search"));
         assert!(op_ids.contains(&"notion.get_block"));
         assert!(op_ids.contains(&"notion.update_block"));
@@ -2042,7 +2111,7 @@ mod tests {
         assert!(op_ids.contains(&"notion.append_blocks"));
         assert!(op_ids.contains(&"notion.add_comment"));
         assert!(op_ids.contains(&"notion.list_comments"));
-        assert_eq!(ops.len(), 16);
+        assert_eq!(ops.len(), 18);
     }
 
     // ── Invoke missing-field tests for new operations ──────────────
@@ -2322,6 +2391,8 @@ mod tests {
             "notion.get_page",
             "notion.get_database",
             "notion.query_database",
+            "notion.get_data_source",
+            "notion.query_data_source",
             "notion.get_block",
             "notion.get_block_children",
             "notion.list_comments",

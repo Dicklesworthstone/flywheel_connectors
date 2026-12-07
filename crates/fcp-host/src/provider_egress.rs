@@ -303,6 +303,7 @@ fn notion(operation: &str, input: &Value, version: &str) -> HostResult<Projectio
     let cursor = match operation {
         "notion.search"
         | "notion.query_database"
+        | "notion.query_data_source"
         | "notion.get_block_children"
         | "notion.list_comments" => input
             .get("start_cursor")
@@ -347,6 +348,9 @@ fn notion(operation: &str, input: &Value, version: &str) -> HostResult<Projectio
                 "notion.get_database" | "notion.update_database" | "notion.query_database" => {
                     ("database", "database_id", "databases")
                 }
+                "notion.get_data_source" | "notion.query_data_source" if version >= "2025-09-03" => {
+                    ("data_source", "data_source_id", "data_sources")
+                }
                 "notion.get_block"
                 | "notion.update_block"
                 | "notion.delete_block"
@@ -360,7 +364,7 @@ fn notion(operation: &str, input: &Value, version: &str) -> HostResult<Projectio
             let segment = encode(id);
             let path = format!("/{collection}/{segment}");
             let (method, path, body) = match operation {
-                "notion.get_page" | "notion.get_block" | "notion.get_database" => {
+                "notion.get_page" | "notion.get_block" | "notion.get_database" | "notion.get_data_source" => {
                     ("GET", path, None)
                 }
                 "notion.delete_block" | "notion.delete_page" => {
@@ -396,6 +400,23 @@ fn notion(operation: &str, input: &Value, version: &str) -> HostResult<Projectio
                     format!("{path}/query"),
                     Some(fields(input, &["filter", "start_cursor"])),
                 ),
+                "notion.query_data_source" => {
+                    if input.get("filter").is_some_and(|filter| !filter.is_object())
+                        || input.get("sorts").is_some_and(|sorts| {
+                            !sorts.as_array().is_some_and(|list| list.iter().all(Value::is_object))
+                        })
+                        || input.get("page_size").is_some_and(|size| {
+                            !size.as_u64().is_some_and(|n| (1..=100).contains(&n))
+                        })
+                    {
+                        return Err(refused());
+                    }
+                    (
+                        "POST",
+                        format!("{path}/query"),
+                        Some(fields(input, &["filter", "sorts", "page_size", "start_cursor"])),
+                    )
+                }
                 "notion.get_block_children" => (
                     "GET",
                     format!(
@@ -468,6 +489,41 @@ mod tests {
             headers,
             credential_id: Some(CREDENTIAL.into()),
             body: body.map(|b| fcp_manifest::Base64Bytes::from_vec(serde_json::to_vec(b).unwrap())),
+        }
+    }
+
+    #[test]
+    fn notion_data_source_query_binds_the_source_and_query_arguments() {
+        let id = "f441ff715c2f4af7a275f587b8cfeb89";
+        let args = json!({
+            "filter": {"property": "Done", "checkbox": {"equals": false}},
+            "sorts": [{"property": "Name", "direction": "ascending"}],
+            "start_cursor": "opaque/+==", "page_size": 25,
+        });
+        let mut input = args.clone();
+        input["data_source_id"] = json!(id);
+        let binding = ProviderHttpBinding(Provider::Notion(input.clone()));
+        let config = json!({"credential_id": CREDENTIAL});
+        let endpoint = format!("https://api.notion.com/v1/data_sources/{id}");
+        for (op, url, method, body) in [
+            ("notion.get_data_source", endpoint.clone(), "GET", None),
+            ("notion.query_data_source", format!("{endpoint}/query"), "POST", Some(&args)),
+        ] {
+            let mut request = callback("notion", op, &url, method, body);
+            assert_eq!(
+                binding.resource_uris(&request, Some(&config), None).unwrap(),
+                ["notion://data_source/f441ff71-5c2f-4af7-a275-f587b8cfeb89"]
+            );
+            request.url = request.url.replace("/data_sources/", "/databases/");
+            assert!(binding.resource_uris(&request, Some(&config), None).is_err());
+            assert!(notion(op, &input, "2022-06-28").is_err());
+        }
+        let url = format!("{endpoint}/query");
+        for field in ["filter", "sorts", "page_size", "start_cursor"] {
+            let mut altered = args.clone();
+            altered.as_object_mut().unwrap().remove(field);
+            let request = callback("notion", "notion.query_data_source", &url, "POST", Some(&altered));
+            assert!(binding.resource_uris(&request, Some(&config), None).is_err(), "{field}");
         }
     }
 

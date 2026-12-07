@@ -35,6 +35,15 @@ fn generate_valid_token(
     op: &str,
     connector: &NotionConnector,
 ) -> CapabilityToken {
+    generate_scoped_token(signing_key, op, connector, "*")
+}
+
+fn generate_scoped_token(
+    signing_key: &Ed25519SigningKey,
+    op: &str,
+    connector: &NotionConnector,
+    resource: &str,
+) -> CapabilityToken {
     let cap = match op {
         "notion.create_page"
         | "notion.update_page"
@@ -50,7 +59,7 @@ fn generate_valid_token(
     let now = Utc::now();
     // C3.4: tokens MUST include constraints (default-deny)
     let constraints = CapabilityConstraints {
-        resource_allow: vec!["*".into()],
+        resource_allow: vec![resource.into()],
         ..Default::default()
     };
     let mut cbor = Vec::new();
@@ -142,6 +151,17 @@ async fn paginated_invocations_follow_opaque_cursors_without_losing_the_resource
             json!({"database_id": "db-1", "filter": filter}),
         ),
         (
+            "notion.query_data_source",
+            "POST",
+            "/data_sources/source-1/query",
+            json!({
+                "data_source_id": "source-1",
+                "filter": {"property":"Status", "status":{"equals":"Open"}},
+                "sorts": [{"property":"Priority", "direction":"ascending"}],
+                "page_size": 25
+            }),
+        ),
+        (
             "notion.get_block_children",
             "GET",
             "/blocks/block-1/children",
@@ -202,7 +222,13 @@ async fn paginated_invocations_follow_opaque_cursors_without_losing_the_resource
         let requests = provider.received_requests().await.unwrap();
         if verb == "POST" {
             let body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
-            assert_eq!(body["filter"], filter);
+            assert_eq!(body["filter"], input["filter"]);
+            if operation == "notion.query_data_source" {
+                assert_eq!(body["sorts"], input["sorts"]);
+                assert_eq!(body["page_size"], 25);
+                assert_eq!(body["start_cursor"], CURSOR);
+                assert!(body.get("data_source_id").is_none());
+            }
             if operation == "notion.search" {
                 assert_eq!(body["query"], "notes");
             }
@@ -726,6 +752,74 @@ async fn invoke_get_page_through_connector() {
         .unwrap();
 
     assert_eq!(result["page"]["id"], "pg-42");
+}
+
+#[fcp_async_core::runtime::test]
+async fn retrieve_explicit_data_source_with_versioned_scope_and_metadata() {
+    let provider = MockServer::start().await;
+    let schema = json!({
+        "object":"data_source", "id":"source-1", "properties":{"Name":{"type":"title"}}
+    });
+    Mock::given(method("GET"))
+        .and(path("/v1/data_sources/source-1"))
+        .and(header("notion-version", DEFAULT_NOTION_VERSION))
+        .respond_with(ResponseTemplate::new(200).set_body_json(schema.clone()))
+        .expect(1)
+        .mount(&provider)
+        .await;
+
+    let mut connector = NotionConnector::new();
+    setup_configure(&mut connector, &format!("{}/v1", provider.uri())).await;
+    let operation = "notion.get_data_source";
+    let key = setup_handshake(&mut connector, &[operation]).await;
+    let token = generate_scoped_token(&key, operation, &connector, "notion://data_source/source-1");
+    let mut request = json!({
+        "type": "invoke", "id":"wrong-id", "connector_id":"fcp.notion", "zone_id":"z:work",
+        "operation":operation, "capability_token":token, "input":{"database_id":"source-1"}
+    });
+    assert!(connector.handle_invoke(request.clone()).await.is_err());
+    request["id"] = json!("other-source");
+    request["input"] = json!({"data_source_id":"source-2"});
+    assert!(connector.handle_invoke(request.clone()).await.is_err());
+    request["id"] = json!("explicit-source");
+    request["input"] = json!({"data_source_id":"source-1"});
+    let result = connector.handle_invoke(request).await.unwrap();
+    assert_eq!(result["data_source"], schema);
+}
+
+#[fcp_async_core::runtime::test]
+async fn data_source_query_rejects_invalid_options_and_legacy_versions_before_io() {
+    use fcp_notion::client::NotionAuth;
+    let provider = MockServer::start().await;
+    let auth = NotionAuth::Token("secret".into());
+    let client = NotionClient::new_with_version(auth.clone(), Some("2025-09-03"))
+        .unwrap()
+        .with_api_url(&provider.uri());
+    for size in [0, 101] {
+        assert!(
+            client
+                .query_data_source("source", None, None, Some(size), None)
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        client
+            .query_data_source("source", None, Some(&[json!(false)]), None, None)
+            .await
+            .is_err()
+    );
+
+    let old = NotionClient::new_with_version(auth, Some("2022-06-28"))
+        .unwrap()
+        .with_api_url(&provider.uri());
+    assert!(old.get_data_source("source").await.is_err());
+    assert!(
+        old.query_data_source("source", None, None, None, None)
+            .await
+            .is_err()
+    );
+    assert!(provider.received_requests().await.unwrap().is_empty());
 }
 
 /// Invoke `notion.query_database` through the connector.
