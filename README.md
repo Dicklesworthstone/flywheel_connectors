@@ -2442,6 +2442,8 @@ On Unix, `FCP_HOST_EGRESS_SOCKET` binds a second host listener dedicated to `POS
 
 Both listeners share the egress request limit. Calls require a live invocation permit, and previously admitted work can continue to use the callback socket during shutdown drain. The host sets the socket mode to `0600` and refuses occupied paths. Strict native launch still requires a working OS sandbox handoff.
 
+During shutdown, the operator listener stops accepting connections and lets active HTTP responses finish. HTTP/1 keep-alive connections close after their response and HTTP/2 streams drain through GOAWAY. The egress callback listener stays available while operator requests and invocation jobs finish. Each listener allows 65 seconds for active connections to finish. If the deadline expires, the host cancels the remaining connection workers, reports the failure, and proceeds with connector retirement.
+
 ```
 Connector ──HTTP request──> Egress Proxy
                               │

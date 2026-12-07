@@ -95,6 +95,7 @@ rustix = { version = "1.1.4", features = ["fs", "process"] }
 mach2 = "0.4"
 
 [dev-dependencies]
+hyper = { version = "1.8.1", features = ["client", "http2"] }
 toml.workspace = true
 fcp-testkit = { path = "../fcp-testkit" }
 fcp-crypto-pq = { path = "../fcp-crypto-pq" }

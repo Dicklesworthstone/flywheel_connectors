@@ -34,7 +34,7 @@ use axum::{
 use base64::Engine;
 use chrono::{DateTime, SecondsFormat, Utc};
 use fcp_async_core::channel::{mpsc, oneshot};
-use fcp_async_core::hyper_bridge::{HyperExecutor, HyperIo};
+use fcp_async_core::hyper_bridge::HyperIo;
 use fcp_async_core::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use fcp_async_core::net::TcpListener;
 #[cfg(unix)]
@@ -157,13 +157,10 @@ use fcp_telemetry::{TelemetryConfig, TelemetryError, metrics, otlp_readiness};
 #[cfg(test)]
 use futures_util::future::join_all;
 use futures_util::future::{AbortHandle, Abortable};
-use hyper::body::Incoming;
-use hyper_util::{
-    server::conn::auto::Builder as HyperConnectionBuilder, service::TowerToHyperService,
-};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
+#[cfg(test)]
 use tower::ServiceExt;
 
 #[path = "fcp-host/admitted_rate_limits.rs"]
@@ -187,6 +184,8 @@ mod egress_socket;
 mod event_follow;
 #[path = "fcp-host/guarded_invoke.rs"]
 mod guarded_invoke;
+#[path = "fcp-host/http_drain.rs"]
+mod http_drain;
 #[path = "fcp-host/http_batch.rs"]
 mod http_batch;
 #[path = "fcp-host/invoke_jobs.rs"]
@@ -7357,95 +7356,54 @@ async fn handle_accept_error(err: std::io::Error) {
     fcp_async_core::time::sleep(Duration::from_secs(1)).await;
 }
 
-fn hyper_executor() -> HyperExecutor {
-    HyperExecutor::with_spawn_fn(|future| {
-        task::spawn_detached(future);
-    })
-}
-
-fn spawn_http_connection<IO>(io: IO, app: Router)
-where
-    IO: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
-{
-    let tower_service = app.map_request(|request: hyper::Request<Incoming>| request.map(Body::new));
-    let hyper_service = TowerToHyperService::new(tower_service);
-
-    task::spawn_detached(async move {
-        let mut builder = HyperConnectionBuilder::new(hyper_executor());
-        builder.http2().enable_connect_protocol();
-
-        let mut connection = pin!(builder.serve_connection_with_upgrades(io, hyper_service));
-        if let Err(err) = connection.as_mut().await {
-            tracing::debug!(error = %err, "failed to serve connection");
-        }
-    });
-}
+/// Connection drain is bounded independently of durable invocation settlement.
+const HTTP_CONNECTION_SHUTDOWN_GRACE: Duration = invoke_jobs::SHUTDOWN_GRACE;
 
 async fn serve_tcp(
     listener: TcpListener,
     app: Router,
-    mut shutdown_rx: fcp_async_core::channel::watch::Receiver<bool>,
+    shutdown_rx: fcp_async_core::channel::watch::Receiver<bool>,
 ) -> HostResult<()> {
-    while !*shutdown_rx.borrow() {
-        let accept = listener.accept();
-        let shutdown = shutdown_rx.changed();
-        let mut accept = pin!(accept);
-        let mut shutdown = pin!(shutdown);
-        match futures_util::future::select(accept.as_mut(), shutdown.as_mut()).await {
-            futures_util::future::Either::Left((result, _)) => match result {
-                Ok((stream, addr)) => {
-                    tracing::debug!(transport = "tcp", remote_addr = %addr, "accepted connection");
-                    spawn_http_connection(
-                        HyperIo::new(stream),
-                        app.clone()
-                            .layer(axum::Extension(webhook_ingress::PeerAddress(addr))),
-                    );
-                }
-                Err(err) => handle_accept_error(err).await,
-            },
-            futures_util::future::Either::Right(_) => {
-                tracing::info!(
-                    event = "shutdown_signal",
-                    transport = "tcp",
-                    "stopping accept loop"
+    let mut connections = http_drain::Connections::new(shutdown_rx);
+    while let Some(result) = connections.accept(listener.accept()).await {
+        match result {
+            Ok((stream, addr)) => {
+                tracing::debug!(transport = "tcp", remote_addr = %addr, "accepted connection");
+                connections.spawn(
+                    HyperIo::new(stream),
+                    app.clone()
+                        .layer(axum::Extension(webhook_ingress::PeerAddress(addr))),
                 );
-                break;
             }
+            Err(error) => handle_accept_error(error).await,
         }
     }
-    Ok(())
+    drop(listener);
+    connections
+        .drain("tcp", HTTP_CONNECTION_SHUTDOWN_GRACE)
+        .await
 }
 
 #[cfg(unix)]
 async fn serve_unix(
     listener: UnixListener,
     app: Router,
-    mut shutdown_rx: fcp_async_core::channel::watch::Receiver<bool>,
+    shutdown_rx: fcp_async_core::channel::watch::Receiver<bool>,
 ) -> HostResult<()> {
-    while !*shutdown_rx.borrow() {
-        let accept = listener.accept();
-        let shutdown = shutdown_rx.changed();
-        let mut accept = pin!(accept);
-        let mut shutdown = pin!(shutdown);
-        match futures_util::future::select(accept.as_mut(), shutdown.as_mut()).await {
-            futures_util::future::Either::Left((result, _)) => match result {
-                Ok((stream, addr)) => {
-                    tracing::debug!(transport = "unix", remote_addr = ?addr, "accepted connection");
-                    spawn_http_connection(HyperIo::new(stream), app.clone());
-                }
-                Err(err) => handle_accept_error(err).await,
-            },
-            futures_util::future::Either::Right(_) => {
-                tracing::info!(
-                    event = "shutdown_signal",
-                    transport = "unix",
-                    "stopping accept loop"
-                );
-                break;
+    let mut connections = http_drain::Connections::new(shutdown_rx);
+    while let Some(result) = connections.accept(listener.accept()).await {
+        match result {
+            Ok((stream, addr)) => {
+                tracing::debug!(transport = "unix", remote_addr = ?addr, "accepted connection");
+                connections.spawn(HyperIo::new(stream), app.clone());
             }
+            Err(error) => handle_accept_error(error).await,
         }
     }
-    Ok(())
+    drop(listener);
+    connections
+        .drain("unix", HTTP_CONNECTION_SHUTDOWN_GRACE)
+        .await
 }
 
 #[derive(Clone)]
