@@ -8558,6 +8558,7 @@ fn host_discovered_connector(
     DiscoveredConnector {
         slug,
         manifest_path: String::new(),
+        manifest_file: None,
         cohort: categories
             .first()
             .cloned()
@@ -8888,8 +8889,11 @@ fn update_metadata_cache_hash_component(hasher: &mut blake3::Hasher, value: &str
 }
 
 fn metadata_manifest_hash(connector: &DiscoveredConnector) -> Result<String> {
-    let manifest_path = readiness::workspace_root().join(&connector.manifest_path);
-    let manifest_bytes = std::fs::read(&manifest_path).with_context(|| {
+    let manifest_path = connector
+        .manifest_file
+        .as_deref()
+        .context("connector has no offline manifest file")?;
+    let manifest_bytes = std::fs::read(manifest_path).with_context(|| {
         format!(
             "failed to read connector manifest for metadata cache key: {}",
             manifest_path.display()
@@ -8902,13 +8906,14 @@ fn metadata_manifest_set_hash<'a>(
     connectors: impl IntoIterator<Item = &'a DiscoveredConnector>,
 ) -> Result<String> {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"FWC-METADATA-MANIFEST-SET-V1");
+    hasher.update(b"FWC-METADATA-MANIFEST-SET-V2");
     let mut count = 0_u64;
 
     for connector in connectors {
         count = count.saturating_add(1);
         update_metadata_cache_hash_component(&mut hasher, &connector.slug);
         update_metadata_cache_hash_component(&mut hasher, &connector.detail.summary.id);
+        update_metadata_cache_hash_component(&mut hasher, &connector.manifest_path);
         update_metadata_cache_hash_component(&mut hasher, &metadata_manifest_hash(connector)?);
     }
 
@@ -8946,7 +8951,10 @@ fn offline_connector_cache_key(
         metadata_manifest_hash(connector)?,
         output_format,
         KnowledgeState::Offline,
-        metadata_request_fingerprint(request),
+        metadata_request_fingerprint(&json!({
+            "request": request,
+            "manifest_path": &connector.manifest_path,
+        })),
     ))
 }
 
@@ -24874,7 +24882,10 @@ fn resolve_package_output(
                 .unwrap_or_else(|| "unknown".to_owned())
         );
     }
-    let manifest_path = readiness::workspace_root().join(&connector.manifest_path);
+    let manifest_path = connector
+        .manifest_file
+        .as_deref()
+        .context("connector has no offline manifest file")?;
     let crate_path = manifest_path.parent().with_context(|| {
         format!(
             "workspace manifest `{}` has no parent directory",

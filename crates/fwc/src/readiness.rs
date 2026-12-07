@@ -1546,6 +1546,12 @@ pub struct RateLimitSummary {
     pub window: String,
 }
 
+mod catalog_root;
+
+pub(crate) fn connector_manifest_dir() -> std::io::Result<PathBuf> {
+    catalog_root::connectors_dir(&workspace_root())
+}
+
 // ── Manifest-backed discovery catalog ──────────────────────────────────
 
 #[derive(Clone, Debug)]
@@ -1582,7 +1588,7 @@ impl DiscoveryCatalog {
     }
 
     fn load_matching_slug(requested_slug: Option<&str>) -> Result<Self> {
-        let connectors_dir = workspace_root().join("connectors");
+        let connectors_dir = connector_manifest_dir()?;
         let mut manifests = Vec::new();
 
         for entry in fs::read_dir(&connectors_dir)
@@ -1742,6 +1748,8 @@ fn load_connector_manifests(manifests: &[(String, PathBuf)]) -> Vec<DiscoveredCo
 pub struct DiscoveredConnector {
     pub slug: String,
     pub manifest_path: String,
+    /// Exact filesystem path selected by offline discovery. Host records have no manifest file.
+    pub manifest_file: Option<PathBuf>,
     pub cohort: String,
     pub manifest_status: Option<ConnectorStatus>,
     pub hidden_by_default: bool,
@@ -1966,6 +1974,7 @@ impl DiscoveredConnector {
         Ok(Self {
             slug: slug.to_owned(),
             manifest_path: relative_to_workspace(manifest_path),
+            manifest_file: Some(manifest_path.to_owned()),
             cohort,
             manifest_status: Some(manifest_status),
             hidden_by_default,
@@ -2661,6 +2670,7 @@ fn discovered_connector_from_toml(
     Ok(DiscoveredConnector {
         slug: slug.to_owned(),
         manifest_path: relative_to_workspace(manifest_path),
+        manifest_file: Some(manifest_path.to_owned()),
         cohort,
         manifest_status: Some(manifest_status),
         hidden_by_default,

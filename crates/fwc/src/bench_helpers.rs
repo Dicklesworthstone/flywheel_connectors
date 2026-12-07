@@ -178,6 +178,7 @@ mod tests {
         DiscoveredConnector {
             slug: slug.to_owned(),
             manifest_path: format!("connectors/{slug}/manifest.toml"),
+            manifest_file: None,
             cohort: "dev-tools".to_owned(),
             manifest_status: Some(fcp_manifest::ConnectorStatus::Ready),
             hidden_by_default: false,

@@ -178,7 +178,10 @@ fwc --host http://127.0.0.1:8787 invoke   github issues.create --file payload.js
 # See which truth source backs the answer
 fwc --host http://127.0.0.1:8787 mesh explain-availability github
 
-# Offline mode: artifact-backed data without a running host
+# Offline discovery uses the nearest Flywheel checkout, then the build checkout.
+# To use a standalone catalog, point FWC_CONNECTORS_DIR at a directory containing
+# <connector>/manifest.toml files. This setting takes precedence over checkouts.
+# export FWC_CONNECTORS_DIR=/path/to/connectors
 fwc list --offline
 fwc search "send message" --offline
 fwc show github --offline

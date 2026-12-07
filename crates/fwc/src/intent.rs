@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::{Path, PathBuf},
+    path::Path,
     sync::OnceLock,
 };
 
@@ -2191,18 +2191,10 @@ fn generic_connector_profile(id: &str) -> ConnectorProfile {
 }
 
 fn workspace_connector_ids() -> Vec<String> {
-    connectors_dir()
-        .filter(|path| path.exists())
+    crate::readiness::connector_manifest_dir()
+        .ok()
         .and_then(|path| read_directory_names(&path).ok())
         .unwrap_or_default()
-}
-
-fn connectors_dir() -> Option<PathBuf> {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir
-        .parent()?
-        .parent()
-        .map(|root| root.join("connectors"))
 }
 
 fn read_directory_names(path: &Path) -> std::io::Result<Vec<String>> {

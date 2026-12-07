@@ -68,6 +68,7 @@ fn stub_connector(slug: &str, op_count: usize) -> DiscoveredConnector {
     DiscoveredConnector {
         slug: slug.to_owned(),
         manifest_path: format!("connectors/{slug}/manifest.toml"),
+        manifest_file: None,
         cohort: "dev-tools".to_owned(),
         manifest_status: None,
         hidden_by_default: false,
