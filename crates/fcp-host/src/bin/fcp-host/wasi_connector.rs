@@ -621,7 +621,7 @@ impl WasiConnector {
             .ok_or_else(|| unavailable("host capability verification is not configured"))?;
         // The ordinary gateway checks are intentionally unbound. This is the
         // actual selected guest boundary: enforce the original signed binding.
-        let resources = live_constraint_resource_uri(input)
+        let resources = operation_resources::for_invocation(connector.as_str(), operation.as_str(), input)?
             .into_iter()
             .collect::<Vec<_>>();
         CapabilityVerifier::new(key, zone.clone(), instance.clone())

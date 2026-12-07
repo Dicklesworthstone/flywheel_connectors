@@ -202,6 +202,8 @@ mod cutover_placement;
 mod lifecycle_runtime;
 #[path = "fcp-host/live_authority.rs"]
 mod live_authority;
+#[path = "fcp-host/operation_resources.rs"]
+mod operation_resources;
 #[path = "fcp-host/mesh_cancel.rs"]
 mod mesh_cancel;
 #[path = "fcp-host/mesh_forward_intake.rs"]
@@ -1416,9 +1418,13 @@ impl NativeWarmPoolConnector {
         let key = self.capability_verifying_key.ok_or_else(|| {
             HostError::PreflightFailed("host capability verification is not configured".to_owned())
         })?;
-        let resources = live_constraint_resource_uri(request.input)
-            .into_iter()
-            .collect::<Vec<_>>();
+        let resources = operation_resources::for_invocation(
+            request.connector_id.as_str(),
+            request.operation.as_str(),
+            request.input,
+        )?
+        .into_iter()
+        .collect::<Vec<_>>();
         let denied = || {
             HostError::PreflightFailed(
                 "capability does not authorize the requested prepared native warm-pool instance"
@@ -8229,19 +8235,6 @@ fn capability_constraints_from_claims(
     })
 }
 
-fn live_constraint_resource_uri(input: &Value) -> Option<String> {
-    ["resource_uri", "resource", "uri", "url"]
-        .iter()
-        .find_map(|key| {
-            input
-                .get(*key)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned)
-        })
-}
-
 fn enforce_live_capability_constraints(
     request: &InvokeRequest,
     claims: &fcp_crypto::cose::CwtClaims,
@@ -9682,7 +9675,11 @@ async fn verify_live_request_for_target(
                 .to_string(),
         )
     })?;
-    let constraint_resource_uri = live_constraint_resource_uri(&request.input);
+    let constraint_resource_uri = operation_resources::for_invocation(
+        request.connector_id.as_str(),
+        request.operation.as_str(),
+        &request.input,
+    )?;
     let constraint_resource_uris = constraint_resource_uri
         .iter()
         .cloned()
@@ -36845,6 +36842,94 @@ output_schema = { type = "object" }
             selection.degraded_from.as_deref(),
             Some("v2-insufficient-peers-explicit-opt-in")
         );
+    }
+
+    #[fcp_async_core::runtime::test(flavor = "multi_thread")]
+    async fn signed_live_admission_uses_the_actual_linear_issue_and_refuses_unscoped_search() {
+        const CONNECTOR: &str = "fcp.linear:utility:1.0.0";
+        const CAPABILITY: &str = "linear.read";
+        let key = fcp_crypto::ed25519::Ed25519SigningKey::generate();
+        let lifecycle = Arc::new(HostAdminStateStore::new());
+        let mut catalog =
+            dispatcher_introspection("linear.get_issue", CAPABILITY, SafetyTier::Safe);
+        catalog.operations.extend(
+            dispatcher_introspection("linear.search_issues", CAPABILITY, SafetyTier::Safe)
+                .operations,
+        );
+        for op in ["linear.get_issue", "linear.search_issues"] {
+            register_test_capability_issuer(&lifecycle, &key, CONNECTOR, CAPABILITY, op, "z:work")
+                .await;
+        }
+
+        let (tx, mut rx) = mpsc::channel::<ConnectorRpcRequest>(4);
+        let task = task::spawn(async move {
+            while let Some(request) = rx.recv().await {
+                assert!(request.rpc.try_begin());
+                let response = match request.method.as_str() {
+                    "introspect" => serde_json::to_value(&catalog).expect("operation catalog"),
+                    "health" => dispatcher_health_result(),
+                    other => panic!("admission must not dispatch {other}"),
+                };
+                assert!(request.rpc.try_settle_reply());
+                let _ = request.response_tx.send(Ok(json!({"result":response})));
+            }
+        });
+        let registry = dispatcher_registry_with_connector(
+            CONNECTOR,
+            dispatcher_test_connector(CONNECTOR, tx, task),
+            dispatcher_test_config(CONNECTOR),
+        );
+        let state = dispatcher_app_state(
+            registry,
+            lifecycle,
+            Some(key.verifying_key()),
+            HashMap::from([(ZoneId::work(), host_runtime_policy(ZoneId::work()))]),
+        );
+        let constraints = fcp_core::CapabilityConstraints {
+            resource_allow: vec!["linear://issue/ENG-1".into()],
+            ..Default::default()
+        };
+
+        for (op, input, allowed) in [
+            ("linear.get_issue", json!({"issue_id":"ENG-1"}), true),
+            (
+                "linear.get_issue",
+                json!({"issue_id":"ENG-2","resource_uri":"linear://issue/ENG-1"}),
+                false,
+            ),
+            (
+                "linear.search_issues",
+                json!({"query":"work","resource_uri":"linear://issue/ENG-1"}),
+                false,
+            ),
+        ] {
+            let token = test_capability_token_with_constraints(
+                &key,
+                CAPABILITY,
+                op,
+                "z:work",
+                &constraints,
+            );
+            let request: InvokeRequest = serde_json::from_value(json!({
+                "type":"invoke","id":RequestId::random(),"connector_id":CONNECTOR,
+                "operation":op,"zone_id":"z:work","input":input,"capability_token":token,
+                "approval_tokens":[]
+            }))
+            .expect("typed signed request");
+            let result = verify_live_request(&state, &request, None).await;
+            if allowed {
+                result.expect("the token authorizes its issue ID without a resource_uri input");
+            } else {
+                let message = result
+                    .expect_err("token cannot authorize this target")
+                    .to_string();
+                assert!(
+                    message.contains("capability token rejected")
+                        || message.contains("capability constraint denied"),
+                    "{message}"
+                );
+            }
+        }
     }
 
     #[fcp_async_core::runtime::test(flavor = "multi_thread")]

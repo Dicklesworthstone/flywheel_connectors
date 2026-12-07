@@ -1,9 +1,11 @@
 //! Project the original invocation onto the one provider request it authorizes.
 
 use crate::github_egress::{UniqueJson, encode};
+use crate::provider_resource::{
+    linear_resource, notion_object_selector, notion_resource_for_operation,
+};
 use crate::{GitHubHttpResourceBinding, HostError, HostResult};
 use fcp_core::InvokeRequest;
-use fcp_manifest::notion_parent::{CreationParent, creation_parent};
 use fcp_manifest::{HostEgressHttpRequest, linear_graphql as gql};
 use serde_json::{Value, json};
 use url::Url;
@@ -197,7 +199,8 @@ fn linear(operation: &str, input: &Value, permit: &str) -> HostResult<Projection
             .map(|page| page.variables(argument))
             .map_err(|_| refused())
     };
-    let (query, variables, resource) = match operation {
+    let resource = linear_resource(operation, input)?;
+    let (query, variables) = match operation {
         "linear.create_issue" => {
             let team = id("team_id")?;
             let mut vars =
@@ -205,15 +208,10 @@ fn linear(operation: &str, input: &Value, permit: &str) -> HostResult<Projection
             if let Some(desc) = input.get("description").and_then(Value::as_str) {
                 vars["description"] = json!(desc);
             }
-            (
-                gql::CREATE_ISSUE,
-                Some(vars),
-                Some(format!("linear://team/{team}/issues")),
-            )
+            (gql::CREATE_ISSUE, Some(vars))
         }
         "linear.get_issue" | "linear.update_issue" => {
             let issue = id("issue_id")?;
-            let resource = Some(format!("linear://issue/{issue}"));
             let mut vars = json!({"id": issue});
             let query = if operation == "linear.update_issue" {
                 let mut changes = json!({});
@@ -231,22 +229,17 @@ fn linear(operation: &str, input: &Value, permit: &str) -> HostResult<Projection
             } else {
                 gql::GET_ISSUE
             };
-            (query, Some(vars), resource)
+            (query, Some(vars))
         }
         "linear.search_issues" => (
             gql::SEARCH_ISSUES,
             page_variables(Some(("query", id("query")?)))?,
-            None,
         ),
-        "linear.list_projects" => (gql::LIST_PROJECTS, page_variables(None)?, None),
-        "linear.list_teams" => (gql::LIST_TEAMS, page_variables(None)?, None),
+        "linear.list_projects" => (gql::LIST_PROJECTS, page_variables(None)?),
+        "linear.list_teams" => (gql::LIST_TEAMS, page_variables(None)?),
         "linear.list_cycles" => {
             let team = id("team_id")?;
-            (
-                gql::LIST_CYCLES,
-                page_variables(Some(("teamId", team)))?,
-                Some(format!("linear://team/{team}/cycles")),
-            )
+            (gql::LIST_CYCLES, page_variables(Some(("teamId", team)))?)
         }
         "linear.add_comment" => {
             let issue = id("issue_id")?;
@@ -255,7 +248,6 @@ fn linear(operation: &str, input: &Value, permit: &str) -> HostResult<Projection
                 Some(
                     json!({"id": gql::mutation_id(permit), "issueId": issue, "body": id("body")?}),
                 ),
-                Some(format!("linear://issue/{issue}/comments")),
             )
         }
         _ => return Err(refused()),
@@ -270,20 +262,6 @@ fn linear(operation: &str, input: &Value, permit: &str) -> HostResult<Projection
         resource,
         body: Some(body),
     })
-}
-
-fn notion_resource(kind: &str, id: &str) -> HostResult<String> {
-    if id.is_empty()
-        || matches!(id, "." | "..")
-        || id
-            .chars()
-            .any(|c| c.is_control() || "/\\?#&=% ".contains(c))
-    {
-        return Err(refused());
-    }
-    let canonical =
-        Uuid::parse_str(id).map_or_else(|_| id.to_string(), |u| u.hyphenated().to_string());
-    Ok(format!("notion://{kind}/{}", encode(&canonical)))
 }
 
 fn notion(operation: &str, input: &Value, version: &str) -> HostResult<Projection> {
@@ -307,7 +285,8 @@ fn notion(operation: &str, input: &Value, version: &str) -> HostResult<Projectio
             .transpose()?,
         _ => None,
     };
-    let (method, suffix, resource, body) = match operation {
+    let resource = notion_resource_for_operation(operation, input)?;
+    let (method, suffix, body) = match operation {
         "notion.create_page" | "notion.create_database" | "notion.add_comment" => {
             let path = match operation {
                 "notion.create_page" => "/pages",
@@ -317,10 +296,6 @@ fn notion(operation: &str, input: &Value, version: &str) -> HostResult<Projectio
             (
                 "POST",
                 path.to_string(),
-                match creation_parent(operation, input).map_err(|_| refused())? {
-                    CreationParent::Workspace => "notion://workspace".into(),
-                    CreationParent::Object { kind, id } => notion_resource(kind, id)?,
-                },
                 Some(if operation == "notion.create_database" {
                     fcp_manifest::notion_database::database_creation_body(input.clone(), version)
                         .map_err(|_| refused())?
@@ -332,34 +307,14 @@ fn notion(operation: &str, input: &Value, version: &str) -> HostResult<Projectio
         "notion.search" => (
             "POST",
             "/search".to_string(),
-            "notion://workspace/search".to_string(),
             Some(fields(input, &["query", "filter", "start_cursor"])),
         ),
         _ => {
-            let (kind, field, collection) = match operation {
-                "notion.get_page" | "notion.update_page" | "notion.delete_page" => {
-                    ("page", "page_id", "pages")
-                }
-                "notion.get_database" | "notion.update_database" | "notion.query_database" => {
-                    ("database", "database_id", "databases")
-                }
-                "notion.get_data_source"
-                | "notion.query_data_source"
-                | "notion.update_data_source"
-                    if version >= "2025-09-03" =>
-                {
-                    ("data_source", "data_source_id", "data_sources")
-                }
-                "notion.get_block"
-                | "notion.update_block"
-                | "notion.delete_block"
-                | "notion.append_blocks"
-                | "notion.get_block_children"
-                | "notion.list_comments" => ("block", "block_id", "blocks"),
-                _ => return Err(refused()),
-            };
+            let (kind, field, collection) = notion_object_selector(operation)?;
+            if kind == "data_source" && version < "2025-09-03" {
+                return Err(refused());
+            }
             let id = required(input, field)?;
-            let resource = notion_resource(kind, id)?;
             let segment = encode(id);
             let path = format!("/{collection}/{segment}");
             let (method, path, body) = match operation {
@@ -449,7 +404,7 @@ fn notion(operation: &str, input: &Value, version: &str) -> HostResult<Projectio
                 ),
                 _ => return Err(refused()),
             };
-            (method, path, resource, body)
+            (method, path, body)
         }
     };
     Ok(Projection {
