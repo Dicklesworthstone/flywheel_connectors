@@ -23,7 +23,7 @@ use crate::{
     error::{GitHubError, GitHubResult},
     types::{
         ApiErrorResponse, CodeSearchItem, CreateIssueRequest, CreatePullRequestRequest, Issue,
-        MergePullRequestRequest, MergeResult, PageRequest, PullRequest, Repository,
+        IssueComment, MergePullRequestRequest, MergeResult, PageRequest, PullRequest, Repository,
         RepositoryContent, RepositoryIssue, SearchResults, WorkflowsResponse,
     },
 };
@@ -394,6 +394,58 @@ impl GitHubClient {
             req,
         )
         .await
+    }
+
+    /// Post one conversation comment on an issue or pull request.
+    ///
+    /// # Errors
+    /// Rejects invalid arguments before dispatch. An unconfirmed write is not replayable.
+    pub async fn add_issue_comment(
+        &self,
+        owner: &str,
+        repo: &str,
+        issue_number: u32,
+        body: &str,
+    ) -> GitHubResult<IssueComment> {
+        validate_owner_repo(owner, "owner")?;
+        validate_owner_repo(repo, "repo")?;
+        validate_comment_input(issue_number, body)?;
+        let target = format!("/repos/{owner}/{repo}/issues/{issue_number}");
+        let result = self
+            .post::<_, IssueComment>(
+                "github.add_issue_comment",
+                &format!("{target}/comments"),
+                &serde_json::json!({"body": body}),
+            )
+            .await;
+        let comment = match result {
+            Ok(comment) => comment,
+            Err(GitHubError::Json(_)) => {
+                return Err(GitHubError::MutationOutcomeUnknown { status: None });
+            }
+            Err(GitHubError::Http(error)) if transport_error_reached_service(&error) => {
+                return Err(GitHubError::MutationOutcomeUnknown {
+                    status: error.status().map(|s| s.as_u16()),
+                });
+            }
+            Err(GitHubError::Api {
+                status_code: Some(status @ (408 | 499 | 500..=599)),
+                ..
+            }) => {
+                return Err(GitHubError::MutationOutcomeUnknown {
+                    status: Some(status),
+                });
+            }
+            Err(other) => return Err(other),
+        };
+        let expected = format!("{}{target}", self.base_url);
+        if comment.id == 0
+            || comment.body != body
+            || !comment.issue_url.eq_ignore_ascii_case(&expected)
+        {
+            return Err(GitHubError::MutationOutcomeUnknown { status: None });
+        }
+        Ok(comment)
     }
 
     /// Get a single issue.
@@ -1264,6 +1316,15 @@ mod urlencoding {
         }
         encoded
     }
+}
+
+pub(crate) fn validate_comment_input(issue_number: u32, body: &str) -> GitHubResult<()> {
+    if issue_number == 0 || body.trim().is_empty() {
+        return Err(GitHubError::ValidationError {
+            message: "issue_number must be positive and the comment body must contain text".into(),
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_issue_filters(state: &str, after: Option<&str>) -> GitHubResult<()> {

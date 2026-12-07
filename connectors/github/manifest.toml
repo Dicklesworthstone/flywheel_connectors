@@ -5,7 +5,7 @@ min_mesh_version = "2.0.0"
 min_protocol = "fcp2-sym/2.0"
 protocol_features = []
 max_datagram_bytes = 65000
-interface_hash = "blake3-256:fcp.interface.v2:cd5865bfe33340ff37049731c145101d43aa47d75feba6a5011f3f80c0a748e2"
+interface_hash = "blake3-256:fcp.interface.v2:042d9bfa4a65c3b23d07811c6b7deecffee0ae94997697890f7a2a12bfbf896f"
 
 [connector]
 id = "fcp.github"
@@ -88,6 +88,59 @@ when_to_use = "Create a new issue in a GitHub repository."
 common_mistakes = ["Forgetting to specify both owner and repo"]
 examples = ['{"owner": "octocat", "repo": "hello-world", "title": "Bug report"}']
 related = ["github.get_issue", "github.search_issues"]
+
+# ────────────────────────────────────────────────────────────────
+
+[provides.operations."github.add_issue_comment"]
+description = "Add a conversation comment to an issue or pull request"
+capability = "github.write"
+risk_level = "medium"
+safety_tier = "risky"
+requires_approval = "policy"
+idempotency = "none"
+revocation_freshness = "risky"
+
+[provides.operations."github.add_issue_comment".input_schema]
+required = ["owner", "repo", "issue_number", "body"]
+type = "object"
+[provides.operations."github.add_issue_comment".input_schema.properties.owner]
+type = "string"
+[provides.operations."github.add_issue_comment".input_schema.properties.repo]
+type = "string"
+[provides.operations."github.add_issue_comment".input_schema.properties.issue_number]
+type = "integer"
+minimum = 1
+maximum = 4294967295
+[provides.operations."github.add_issue_comment".input_schema.properties.body]
+type = "string"
+minLength = 1
+
+[provides.operations."github.add_issue_comment".output_schema]
+required = ["comment"]
+type = "object"
+[provides.operations."github.add_issue_comment".output_schema.properties.comment]
+type = "object"
+
+[provides.operations."github.add_issue_comment".network_constraints]
+host_allow = ["api.github.com"]
+port_allow = [443]
+deny_localhost = true
+deny_private_ranges = true
+deny_tailnet_ranges = true
+require_sni = true
+deny_ip_literals = true
+require_host_canonicalization = true
+dns_max_ips = 16
+max_redirects = 0
+connect_timeout_ms = 10000
+total_timeout_ms = 30000
+max_response_bytes = 1048576
+
+[provides.operations."github.add_issue_comment".ai_hints]
+when_to_use = "Post a Markdown comment to the conversation on a known issue or pull request."
+common_mistakes = ["Pull request file and line review comments use a different endpoint."]
+examples = ['{"owner": "octocat", "repo": "hello-world", "issue_number": 42, "body": "Confirmed in the latest release."}']
+related = ["github.get_issue", "github.list_issues"]
 
 # ────────────────────────────────────────────────────────────────
 

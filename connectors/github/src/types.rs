@@ -58,6 +58,15 @@ pub struct Issue {
     pub comments: u32,
 }
 
+/// A conversation comment posted on a GitHub issue or pull request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IssueComment {
+    pub id: u64,
+    pub body: String,
+    pub html_url: String,
+    pub issue_url: String,
+}
+
 /// Repository issue list entry. GitHub can return null or additional fields
 /// (for example, a deleted author) while retaining the issue identity.
 #[derive(Debug, Serialize, Deserialize)]

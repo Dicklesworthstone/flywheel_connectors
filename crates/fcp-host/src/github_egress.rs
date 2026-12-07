@@ -128,6 +128,7 @@ impl GitHubHttpResourceBinding {
             operation,
             "github.get_repo"
                 | "github.create_issue"
+                | "github.add_issue_comment"
                 | "github.get_issue"
                 | "github.list_issues"
                 | "github.create_pull_request"
@@ -158,6 +159,14 @@ impl GitHubHttpResourceBinding {
                     suffix.push_str(&encode(cursor));
                 }
                 ("GET", suffix, "/issues".to_owned())
+            }
+            "github.add_issue_comment" => {
+                let number = required_u32(input, "issue_number")?;
+                if number == 0 || required_str(input, "body")?.trim().is_empty() {
+                    return Err(refused());
+                }
+                let suffix = format!("/issues/{number}/comments");
+                ("POST", suffix.clone(), suffix)
             }
             "github.create_issue" => ("POST", "/issues".to_owned(), "/issues".to_owned()),
             "github.get_issue" => {
@@ -333,6 +342,7 @@ fn pagination(input: &Value, search: bool) -> HostResult<(u32, u32)> {
 
 fn mutation_body(operation: &str, input: &Value) -> HostResult<Option<Value>> {
     let (required, optional): (&[&'static str], &[&'static str]) = match operation {
+        "github.add_issue_comment" => (&["body"], &[]),
         "github.create_issue" => (&["title"], &["body", "assignees", "labels", "milestone"]),
         "github.create_pull_request" => (&["title", "head", "base"], &["body", "draft"]),
         "github.merge_pull_request" => (
@@ -605,6 +615,62 @@ mod tests {
                 binding
                     .resource_uris(&request(op, "GET", &replacement, None), None)
                     .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn conversation_comment_binds_the_issue_and_exact_markdown_body() {
+        let op = "github.add_issue_comment";
+        let input = json!({
+            "owner": "org",
+            "repo": "project",
+            "issue_number": 42,
+            "body": "reviewed",
+            "resource_uri": "forged"
+        });
+        let binding = binding(op, input.clone());
+        let endpoint = format!("{DEFAULT_API}/repos/org/project/issues/42/comments");
+        assert_eq!(
+            GitHubHttpResourceBinding::invocation_resource("fcp.github", op, &input)
+                .unwrap()
+                .as_deref(),
+            Some("github://org/project/issues/42/comments")
+        );
+        assert_eq!(
+            binding
+                .resource_uris(
+                    &request(op, "POST", &endpoint, Some(json!({"body":"reviewed"}))),
+                    None
+                )
+                .unwrap(),
+            ["github://org/project/issues/42/comments"]
+        );
+        for (url, body) in [
+            (endpoint.replace("/42/", "/7/"), json!({"body":"reviewed"})),
+            (
+                endpoint.replace("/issues/", "/pulls/"),
+                json!({"body":"reviewed"}),
+            ),
+            (endpoint.clone(), json!({"body":"substituted"})),
+            (endpoint, json!({"body":"reviewed","path":"src/lib.rs"})),
+        ] {
+            assert!(
+                binding
+                    .resource_uris(&request(op, "POST", &url, Some(body)), None)
+                    .is_err()
+            );
+        }
+        for (field, bad) in [
+            ("issue_number", json!(0)),
+            ("issue_number", json!(-1)),
+            ("body", json!("  ")),
+            ("body", json!(null)),
+        ] {
+            let mut request = input.clone();
+            request[field] = bad;
+            assert!(
+                GitHubHttpResourceBinding::invocation_resource("fcp.github", op, &request).is_err()
             );
         }
     }

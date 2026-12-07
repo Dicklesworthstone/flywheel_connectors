@@ -52,7 +52,9 @@ fn generate_bound_token_with_resources(
     resources: &[&str],
 ) -> fcp_core::CapabilityToken {
     let cap = match op {
-        "github.create_issue" | "github.create_pull_request" => "github.write",
+        "github.create_issue" | "github.add_issue_comment" | "github.create_pull_request" => {
+            "github.write"
+        }
         "github.merge_pull_request" | "github.trigger_workflow" => "github.admin",
         "github.process_webhook" => "github.process_webhook",
         _ => "github.read",
@@ -90,7 +92,9 @@ async fn setup_handshake(connector: &mut GitHubConnector, caps: &[&str]) -> Ed25
     let capabilities: Vec<&str> = caps
         .iter()
         .map(|cap| match *cap {
-            "github.create_issue" | "github.create_pull_request" => "github.write",
+            "github.create_issue" | "github.add_issue_comment" | "github.create_pull_request" => {
+                "github.write"
+            }
             "github.merge_pull_request" | "github.trigger_workflow" => "github.admin",
             "github.get_issue"
             | "github.list_issues"
@@ -1370,6 +1374,7 @@ async fn pagination_and_content_schemas_match_manifest_and_introspection() {
         "github.list_issues",
         "github.list_workflows",
         "github.get_file_content",
+        "github.add_issue_comment",
     ] {
         let runtime = introspection["operations"]
             .as_array()
@@ -2065,7 +2070,7 @@ async fn lifecycle_introspect_all_operations() {
     for expected in &expected_ops {
         assert!(op_ids.contains(expected), "missing operation: {expected}");
     }
-    assert_eq!(ops.len(), 14);
+    assert_eq!(ops.len(), 15);
 
     for op in ops {
         assert!(
@@ -3313,5 +3318,94 @@ async fn repository_issues_follow_cursor_across_an_all_pr_page() {
     assert_eq!(last["pagination"]["returned"], 1);
     assert!(last["pagination"]["next_page"].is_null());
     assert!(last["pagination"]["next_after"].is_null());
+    server.verify().await;
+}
+
+#[fcp_async_core::test]
+async fn issue_conversation_comment_is_scoped_and_never_replayed_after_uncertain_ack() {
+    let server = MockServer::start().await;
+    let op = "github.add_issue_comment";
+    let base = server.uri();
+    let success = json!({
+        "id": 91,
+        "body": "A **Markdown** note.\n",
+        "html_url": "https://github.com/octocat/project/issues/42#issuecomment-91",
+        "issue_url": format!("{base}/repos/octocat/project/issues/42")
+    });
+    Mock::given(method("POST"))
+        .and(path("/repos/octocat/project/issues/42/comments"))
+        .and(body_json(json!({"body":"A **Markdown** note.\n"})))
+        .and(header("authorization", PROVIDER_AUTHORIZATION))
+        .respond_with(ResponseTemplate::new(201).set_body_json(success.clone()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut connector = GitHubConnector::new();
+    setup_configure(&mut connector, &base).await;
+    let key = setup_handshake(&mut connector, &[op]).await;
+    let token = generate_bound_token_with_resources(
+        &key,
+        &connector,
+        op,
+        &["github://octocat/project/issues/42/comments"],
+    );
+    let req = json!({
+        "operation": op,
+        "input": {
+            "owner": "octocat",
+            "repo": "project",
+            "issue_number": 42,
+            "body": "A **Markdown** note.\n"
+        },
+        "capability_token": token
+    });
+    let mut forged = req.clone();
+    forged["input"]["issue_number"] = json!(7);
+    forged["input"]["resource_uri"] = json!("github://octocat/project/issues/42/comments");
+    assert!(connector.handle_invoke(forged).await.is_err());
+    let mut empty = req.clone();
+    empty["input"]["body"] = json!("  \n");
+    assert!(connector.handle_invoke(empty).await.is_err());
+    assert_eq!(
+        connector.handle_invoke(req.clone()).await.unwrap()["comment"],
+        success
+    );
+    for (body, response) in [
+        ("uncertain", ResponseTemplate::new(503)),
+        (
+            "A **Markdown** note.",
+            ResponseTemplate::new(201).set_body_json(success),
+        ),
+        (
+            "mismatch",
+            ResponseTemplate::new(201).set_body_json(json!({
+                "id": 92,
+                "body": "mismatch",
+                "html_url": "https://github.com/octocat/project/issues/7#issuecomment-92",
+                "issue_url": format!("{base}/repos/octocat/project/issues/7")
+            })),
+        ),
+    ] {
+        Mock::given(method("POST"))
+            .and(path("/repos/octocat/project/issues/42/comments"))
+            .and(body_json(json!({"body":body})))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut call = req.clone();
+        call["input"]["body"] = json!(body);
+        let error = connector.handle_invoke(call).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                fcp_core::FcpError::External {
+                    retryable: false,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+    }
     server.verify().await;
 }

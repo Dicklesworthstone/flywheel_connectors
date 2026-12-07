@@ -24,6 +24,7 @@ The connector is intentionally a bounded GitHub bridge. It is not a full GitHub 
 The current crate exposes these operations:
 
 - `github.create_issue`
+- `github.add_issue_comment`
 - `github.get_issue`
 - `github.list_issues`
 - `github.search_issues`
@@ -148,6 +149,7 @@ The current GitHub README slice documents the existing runtime surface:
 
 | Operation | Endpoint shape | Capability | SafetyTier | RiskLevel | Idempotency | Rationale |
 |-----------|----------------|------------|------------|-----------|-------------|-----------|
+| `github.add_issue_comment` | `POST /repos/{owner}/{repo}/issues/{issue_number}/comments` | `github.write` | `Risky` | `Medium` | `None` | Posts a Markdown conversation comment on an issue or pull request. |
 | `github.create_issue` | `POST /repos/{owner}/{repo}/issues` | `github.write` | `Risky` | `Medium` | `None` | Creates a new issue in a repository. |
 | `github.get_issue` | `GET /repos/{owner}/{repo}/issues/{issue_number}` | `github.read` | `Safe` | `Low` | `Strict` | Reads one issue by repository-local issue number. |
 | `github.list_issues` | `GET /repos/{owner}/{repo}/issues` | `github.read` | `Safe` | `Low` | `Strict` | Lists issues in one repository and excludes pull requests. |
@@ -164,6 +166,8 @@ The current GitHub README slice documents the existing runtime surface:
 | `github.process_webhook` | local only, no provider egress | `github.process_webhook` | `Safe` | `Low` | `Strict` | Converts a host-verified webhook payload into a typed event object. |
 
 ## Pagination, Repository Refs, And Workflow Inputs
+
+To post a conversation comment, invoke `github.add_issue_comment` with `owner`, `repo`, `issue_number`, and `body`. GitHub uses the same endpoint for an issue and a pull request conversation. The write requires `github://{owner}/{repo}/issues/{issue_number}/comments`. A successful receipt matches the requested conversation and Markdown body. Its `comment.id` and `comment.html_url` identify the posted comment. If the outcome is unknown, inspect that conversation before posting again.
 
 For a repository issue inventory, call `github.list_issues` with `owner`, `repo`, and an optional `state` of `open` (default), `closed`, or `all`. The signed scope is `github://{owner}/{repo}/issues`. This endpoint supports inventories beyond GitHub Search’s 1,000-result window. Each call reads one provider page and filters out pull requests. For the next call, keep the repository, state, and page size, pass `pagination.next_page` as `page`, and pass any non-null `pagination.next_after` as `after`. A page containing only pull requests can return an empty `issues` array with a continuation. Stop when `next_page` is null.
 
@@ -248,7 +252,7 @@ The current implementation does not include:
 
 - GitHub App installation setup, private key handling, token exchange, or app webhook registration
 - releases, packages, deployments, environments, branch protections, repository administration, secrets, variables, security advisories, dependency graph, code scanning, or discussions
-- issue edit/close/comment, pull request review/comment/update, workflow run listing, workflow cancellation, logs, artifacts, or status checks
+- issue editing and closure, pull request reviews, inline review comments and updates, workflow run listing, workflow cancellation, logs, artifacts, or status checks
 - repository clone, git object writes, commit creation, content writes, or tree/blob mutation
 - live webhook HTTP listening or signature verification inside the connector
 - durable webhook replay, persistent deduplication, webhook subscription management, or event fanout
