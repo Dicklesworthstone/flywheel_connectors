@@ -41,6 +41,24 @@ on sameId(actualId, requestedId)
   set actualText to current application's NSString's stringWithString:actualId
   return (actualText's isEqualToString:requestedId) as boolean
 end sameId
+
+on dateAtInstant(instantString)
+  set formatter to current application's NSISO8601DateFormatter's new()
+  set instant to formatter's dateFromString:instantString
+  if instant is missing value then error "Invalid scheduled instant"
+  set nativeDate to instant as date
+  -- A local AppleScript date can collapse the two occurrences of a clock
+  -- time during a DST transition. Reject a lossy conversion before make.
+  set expectedText to (formatter's stringFromDate:instant) as text
+  if my instantText(nativeDate) is not expectedText then error "The local calendar cannot represent this instant unambiguously"
+  return nativeDate
+end dateAtInstant
+
+on instantText(nativeDate)
+  if nativeDate is missing value then return ""
+  set formatter to current application's NSISO8601DateFormatter's new()
+  return (formatter's stringFromDate:nativeDate) as text
+end instantText
 "#;
 
 const LIST_LISTS_SCRIPT: &str = r#"
@@ -87,9 +105,14 @@ on run argv
   set requestedList to item 2 of argv
   set requestedId to ""
   if (count of argv) ≥ 3 then set requestedId to item 3 of argv
+  set requestedBody to ""
+  if (count of argv) ≥ 4 then set requestedBody to item 4 of argv
+  set scheduledDate to missing value
+  if (count of argv) ≥ 5 then set scheduledDate to my dateAtInstant(item 5 of argv)
   tell application "Reminders"
     if requestedId is not "" then
       set targetList to list id requestedId
+      if not my sameId((id of targetList as text), requestedId) then error "Reminders returned a different list identifier"
     else if requestedList is "" then
       set targetList to first list
     else
@@ -98,8 +121,21 @@ on run argv
       if (count of matchingLists) > 1 then error "Multiple reminder lists match; select a list_id"
       set targetList to item 1 of matchingLists
     end if
-    set createdReminder to make new reminder at end of reminders of targetList with properties {name:reminderTitle}
-    return my encodeResult({(id of createdReminder as text), (name of createdReminder as text), (name of targetList as text), (id of targetList as text)})
+    try
+      if scheduledDate is missing value then
+        set createdReminder to make new reminder at end of reminders of targetList with properties {name:reminderTitle, body:requestedBody}
+      else
+        set createdReminder to make new reminder at end of reminders of targetList with properties {name:reminderTitle, body:requestedBody, due date:scheduledDate, remind me date:scheduledDate}
+      end if
+      set actualList to container of createdReminder
+      if not my sameId((id of actualList as text), (id of targetList as text)) then error "List mismatch"
+      set actualBody to body of createdReminder
+      if actualBody is missing value then set actualBody to ""
+      return my encodeResult({(id of createdReminder as text), (name of createdReminder as text), (name of actualList as text), (id of actualList as text), (actualBody as text), my instantText(due date of createdReminder), my instantText(remind me date of createdReminder)})
+    on error messageText number errorNumber
+      if errorNumber is -1743 then error messageText number errorNumber
+      error "FCP_REMINDER_CREATE_UNCONFIRMED" number -27001
+    end try
   end tell
 end run
 "#;
@@ -116,7 +152,7 @@ on run argv
     if dueValue is not missing value then set dueText to dueValue as text
     set bodyText to body of theReminder
     if bodyText is missing value then set bodyText to ""
-    return my encodeResult({actualId, (name of theReminder as text), ((completed of theReminder) as text), dueText, (bodyText as text)})
+    return my encodeResult({actualId, (name of theReminder as text), ((completed of theReminder) as text), dueText, (bodyText as text), my instantText(dueValue), my instantText(remind me date of theReminder)})
   end tell
 end run
 "#;
@@ -157,14 +193,110 @@ pub(crate) fn reminder_resource_uri(id: &str) -> String {
 }
 
 fn reminder_detail(raw: &str, requested: &str) -> AppleRemindersResult<Value> {
-    let [id, title, completed, due, body]: [String; 5] = decode_result(raw)?;
+    let [id, title, completed, due, body, due_at, remind_at]: [String; 7] = decode_result(raw)?;
     if id != requested {
         return Err(AppleRemindersError::Parse("Reminders returned a different identifier".into()));
     }
     let completed = completed.parse::<bool>().map_err(|_| {
         AppleRemindersError::Parse("Invalid completion state from Reminders".into())
     })?;
-    Ok(json!({ "id": id, "title": title, "resource_uri": reminder_resource_uri(&id), "completed": completed, "due": due, "body": body }))
+    Ok(json!({ "id": id, "title": title, "resource_uri": reminder_resource_uri(&id), "completed": completed, "due": due, "body": body, "due_at": optional_instant(&due_at)?, "remind_at": optional_instant(&remind_at)? }))
+}
+
+fn normalized_instant(value: &str) -> Option<String> {
+    use chrono::{DateTime, Datelike, SecondsFormat, Utc};
+
+    // The provider stores whole seconds. Chrono discards digits beyond
+    // nanoseconds, so check the source precision before parsing.
+    if let Some((_, fraction)) = value.split_once('.')
+        && fraction
+            .bytes()
+            .take_while(u8::is_ascii_digit)
+            .any(|digit| digit != b'0')
+    {
+        return None;
+    }
+    let utc = DateTime::parse_from_rfc3339(value)
+        .ok()?
+        .with_timezone(&Utc);
+    if utc.timestamp_subsec_nanos() != 0 || !(1..=9999).contains(&utc.year()) {
+        return None;
+    }
+    Some(utc.to_rfc3339_opts(SecondsFormat::Secs, true))
+}
+
+fn optional_instant(value: &str) -> AppleRemindersResult<Option<String>> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    normalized_instant(value)
+        .map(Some)
+        .ok_or_else(|| AppleRemindersError::Parse("Invalid timestamp returned by Reminders".into()))
+}
+
+#[derive(Default)]
+pub(crate) struct ReminderDetails<'a> {
+    body: &'a str,
+    due_at: Option<String>,
+}
+
+impl<'a> ReminderDetails<'a> {
+    pub(crate) fn from_input(input: &'a Value) -> AppleRemindersResult<(&'a str, Self)> {
+        let title = input
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
+            .ok_or_else(|| {
+                AppleRemindersError::Config("title must contain text and cannot contain NUL".into())
+            })?;
+        let body = match input.get("body") {
+            None => "",
+            Some(value) => value
+                .as_str()
+                .filter(|s| !s.contains('\0'))
+                .ok_or_else(|| {
+                    AppleRemindersError::Config("body must be a string without NUL".into())
+                })?,
+        };
+        let due_at = input
+            .get("due_at")
+            .map(|value| {
+                value.as_str().and_then(normalized_instant).ok_or_else(|| {
+                    AppleRemindersError::Config(
+                        "due_at must be a whole-second RFC 3339 timestamp with a UTC offset".into(),
+                    )
+                })
+            })
+            .transpose()?;
+        Ok((title, Self { body, due_at }))
+    }
+}
+
+fn created_reminder(
+    raw: &str,
+    requested_title: &str,
+    requested_list: Option<&str>,
+    details: &ReminderDetails<'_>,
+) -> AppleRemindersResult<Value> {
+    let [id, title, list, list_id, body, due, alarm]: [String; 7] =
+        decode_result(raw).map_err(|_| AppleRemindersError::CreateUnconfirmed)?;
+    let due_at = optional_instant(&due).map_err(|_| AppleRemindersError::CreateUnconfirmed)?;
+    let remind_at = optional_instant(&alarm).map_err(|_| AppleRemindersError::CreateUnconfirmed)?;
+    if id.trim().is_empty()
+        || list_id.trim().is_empty()
+        || title != requested_title
+        || requested_list.is_some_and(|expected| expected != list_id)
+        || body != details.body
+        || details.due_at.as_ref().is_some_and(|expected| {
+            due_at.as_ref() != Some(expected) || remind_at.as_ref() != Some(expected)
+        })
+    {
+        return Err(AppleRemindersError::CreateUnconfirmed);
+    }
+    Ok(json!({
+        "id": id, "title": title, "resource_uri": reminder_resource_uri(&id),
+        "list": list, "list_id": list_id, "body": body, "due_at": due_at, "remind_at": remind_at,
+    }))
 }
 
 fn parse_list_output(raw: &str) -> AppleRemindersResult<Vec<Value>> {
@@ -344,7 +476,7 @@ return my encodeResult({collectionCount})"#,
         title: &str,
         list_name: Option<&str>,
     ) -> AppleRemindersResult<Value> {
-        self.create_reminder_in(title, list_name, None)
+        self.create_reminder_in(title, list_name, None, &ReminderDetails::default())
     }
 
     pub(crate) fn create_reminder_in(
@@ -352,25 +484,45 @@ return my encodeResult({collectionCount})"#,
         title: &str,
         list_name: Option<&str>,
         list_id: Option<&str>,
+        details: &ReminderDetails<'_>,
     ) -> AppleRemindersResult<Value> {
-        if title.trim().is_empty() {
-            return Err(AppleRemindersError::Config(
-                "title must not be empty".into(),
-            ));
+        if title.trim().is_empty() || title.contains('\0') {
+            return Err(AppleRemindersError::Config("Invalid reminder title".into()));
         }
+        let invocation = self.detailed_create_invocation(title, list_name, list_id, details);
+        let raw = self
+            .run_invocation(invocation)
+            .map_err(|error| match error {
+                AppleRemindersError::Timeout { .. } | AppleRemindersError::Parse(_) => {
+                    AppleRemindersError::CreateUnconfirmed
+                }
+                AppleRemindersError::Process(message)
+                    if message.contains("FCP_REMINDER_CREATE_UNCONFIRMED") =>
+                {
+                    AppleRemindersError::CreateUnconfirmed
+                }
+                other => other,
+            })?;
+        created_reminder(&raw, title, list_id, details)
+    }
+
+    fn detailed_create_invocation(
+        &self,
+        title: &str,
+        list_name: Option<&str>,
+        list_id: Option<&str>,
+        details: &ReminderDetails<'_>,
+    ) -> ScriptInvocation {
         let mut invocation = self.create_reminder_invocation(title, list_name);
-        if let Some(id) = list_id {
-            invocation.args = vec![title.to_owned(), String::new(), id.to_owned()];
+        if list_id.is_some() {
+            invocation.args[1].clear();
         }
-        let raw = self.run_invocation(invocation)?;
-        let [id, title, list, actual_list]: [String; 4] = decode_result(&raw)?;
-        if list_id.is_some_and(|requested| requested != actual_list) {
-            return Err(AppleRemindersError::Parse("Created reminder belongs to a different list".into()));
+        invocation.args.push(list_id.unwrap_or_default().to_owned());
+        invocation.args.push(details.body.to_owned());
+        if let Some(due_at) = &details.due_at {
+            invocation.args.push(due_at.clone());
         }
-        if id.is_empty() {
-            return Err(AppleRemindersError::Parse("Created reminder has no id".into()));
-        }
-        Ok(json!({ "id": id, "title": title, "resource_uri": reminder_resource_uri(&id), "list": list, "list_id": actual_list }))
+        invocation
     }
 
     pub fn get_reminder(&self, reminder_id: &str) -> AppleRemindersResult<Value> {
@@ -550,8 +702,119 @@ esac
     }
 
     #[test]
+    fn scheduled_creation_requires_an_absolute_whole_second_instant() {
+        for invalid in [
+            json!("2026-03-08"),
+            json!("2026-03-08T01:30:00"),
+            json!("2026-02-30T01:30:00Z"),
+            json!("2026-12-01T00:00:00.000000000001Z"),
+            json!(true),
+            Value::Null,
+        ] {
+            assert!(
+                ReminderDetails::from_input(&json!({"title":"renew","due_at":invalid})).is_err()
+            );
+        }
+        for bad in [
+            json!({"title":""}),
+            json!({"title":"a","body":2}),
+            json!({"title":"a","body":"x\0y"}),
+        ] {
+            assert!(ReminderDetails::from_input(&bad).is_err());
+        }
+        assert_eq!(
+            normalized_instant("2026-11-01T01:30:00-04:00").as_deref(),
+            Some("2026-11-01T05:30:00Z")
+        );
+        assert_eq!(
+            normalized_instant("2026-11-01T01:30:00-05:00").as_deref(),
+            Some("2026-11-01T06:30:00Z")
+        );
+    }
+
+    #[test]
+    fn scheduled_creation_keeps_user_text_in_argv_and_selects_the_requested_list() {
+        let input = json!({"title":"Call","body":"-e \"literal\"\n第二行","due_at":"2026-03-08T03:30:00-04:00"});
+        let (title, details) = ReminderDetails::from_input(&input).unwrap();
+        let invocation =
+            client_with_list().detailed_create_invocation(title, None, Some("L1"), &details);
+        assert_eq!(
+            invocation.args,
+            [
+                "Call",
+                "",
+                "L1",
+                "-e \"literal\"\n第二行",
+                "2026-03-08T07:30:00Z"
+            ]
+        );
+        assert!(!invocation.script.contains(details.body));
+    }
+
+    #[test]
+    fn create_confirms_list_notes_due_time_and_alarm() {
+        let input = json!({"title":"Call","body":"Line one\nLine two","due_at":"2026-03-08T03:30:00-04:00"});
+        let (title, details) = ReminderDetails::from_input(&input).unwrap();
+        let row = json!([
+            "R/1",
+            title,
+            "Work",
+            "L1",
+            details.body,
+            "2026-03-08T07:30:00Z",
+            "2026-03-08T07:30:00Z"
+        ]);
+        let receipt = created_reminder(&row.to_string(), title, Some("L1"), &details).unwrap();
+        assert_eq!(receipt["due_at"], "2026-03-08T07:30:00Z");
+        assert_eq!(receipt["remind_at"], receipt["due_at"]);
+        assert_eq!(receipt["body"], input["body"]);
+        for index in [0, 1, 3, 4, 5, 6] {
+            let mut changed = row.clone();
+            changed[index] = json!("");
+            assert!(matches!(
+                created_reminder(&changed.to_string(), title, Some("L1"), &details),
+                Err(AppleRemindersError::CreateUnconfirmed)
+            ));
+        }
+        let plain = created_reminder(
+            r#"["R/2","Buy milk","Work","L1","","",""]"#,
+            "Buy milk",
+            None,
+            &ReminderDetails::default(),
+        )
+        .unwrap();
+        assert!(plain["due_at"].is_null() && plain["remind_at"].is_null());
+    }
+
+    #[test]
+    fn detail_exposes_absolute_time_and_retains_the_native_date_display() {
+        let actual = reminder_detail(r#"["R","Call","false","local display","notes","2026-11-01T06:30:00Z","2026-11-01T01:00:00-05:00"]"#, "R").unwrap();
+        assert_eq!(actual["due"], "local display");
+        assert_eq!(actual["due_at"], "2026-11-01T06:30:00Z");
+        assert_eq!(actual["remind_at"], "2026-11-01T06:00:00Z");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn foundation_round_trips_scheduled_instants_without_reminders_access() {
+        let client = client_no_list();
+        let raw = client
+            .run_invocation(ScriptInvocation {
+                script: r#"on run argv
+return my encodeResult({my instantText(my dateAtInstant(item 1 of argv))})
+end run"#,
+                args: vec!["2026-07-15T16:30:00Z".into()],
+            })
+            .unwrap();
+        assert_eq!(
+            decode_result::<[String; 1]>(&raw).unwrap(),
+            ["2026-07-15T16:30:00Z"]
+        );
+    }
+
+    #[test]
     fn reminder_detail_binds_identity_and_preserves_provider_state() {
-        let raw = r#"["R/1","Milk","false","","notes"]"#;
+        let raw = r#"["R/1","Milk","false","","notes","",""]"#;
         let value = reminder_detail(raw, "R/1").unwrap();
         assert_eq!(value["completed"], false);
         assert_eq!(value["body"], "notes");

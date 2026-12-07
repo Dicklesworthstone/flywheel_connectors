@@ -16,7 +16,7 @@ use fcp_sdk::prelude::*;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use crate::client::AppleRemindersClient;
+use crate::client::{AppleRemindersClient, ReminderDetails};
 use crate::types::AppleRemindersConfig;
 
 const MANIFEST_TOML: &str = include_str!("../manifest.toml");
@@ -134,17 +134,11 @@ impl AppleRemindersConnector {
                     .map_err(|error| error.to_fcp_error())?
             }
             OP_CREATE_REMINDER => {
-                let title = req
-                    .input
-                    .get("title")
-                    .and_then(|value| value.as_str())
-                    .ok_or_else(|| FcpError::InvalidRequest {
-                        code: 1005,
-                        message: "Missing title".into(),
-                    })?;
+                let (title, details) = ReminderDetails::from_input(&req.input)
+                    .map_err(|error| error.to_fcp_error())?;
                 let (list_name, list_id) = list_selector(&req.input)?;
                 client
-                    .create_reminder_in(title, list_name, list_id)
+                    .create_reminder_in(title, list_name, list_id, &details)
                     .map_err(|error| error.to_fcp_error())?
             }
             OP_GET_REMINDER => client
@@ -349,6 +343,12 @@ impl FcpConnector for AppleRemindersConnector {
         if matches!(req.operation.as_str(), OP_LIST_REMINDERS | OP_CREATE_REMINDER)
             && let Err(error) = list_selector(&req.input)
         {
+            return Ok(SimulateResponse::denied(req.id, error.to_string(), error.error_code()));
+        }
+        if req.operation.as_str() == OP_CREATE_REMINDER
+            && let Err(error) = ReminderDetails::from_input(&req.input)
+        {
+            let error = error.to_fcp_error();
             return Ok(SimulateResponse::denied(req.id, error.to_string(), error.error_code()));
         }
         if req.check_availability

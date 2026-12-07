@@ -12,7 +12,7 @@
 
 This document fixes the operator-facing contract for `fcp.apple-reminders`. The connector exposes the Apple Reminders surface currently implemented in this crate: local connector health, reminder-list inventory, reminder inventory, reminder creation, and reminder completion through a bounded `/usr/bin/osascript` bridge to the macOS Reminders app.
 
-The connector is intentionally a bounded macOS-local bridge. It is not a Reminders sync engine, iCloud API client, EventKit service, Reminders database reader, reminder editor, reminder deleter, list manager, Smart List client, tag/priority/location/due-date manager, shared-list assignment manager, streaming event source, or cross-device task replication layer.
+The connector is intentionally a bounded macOS-local bridge. It is not a Reminders sync engine, iCloud API client, EventKit service, Reminders database reader, reminder editor, reminder deleter, list manager, Smart List client, tag/priority/location manager, shared-list assignment manager, streaming event source, or cross-device task replication layer.
 
 ## Current Runtime Snapshot
 
@@ -70,7 +70,7 @@ The runtime uses these local AppleScript request shapes:
 | `apple_reminders.health` | `apple_reminders.read` | none | Return local status, platform, and manifest hash without launching Reminders.app. |
 | `apple_reminders.list_lists` | `apple_reminders.read` | none | Run a static script that lists Reminders lists and returns id/name pairs. |
 | `apple_reminders.list_reminders` | `apple_reminders.read` | none | Run a static script that lists reminders across lists or within optional `list_name`. |
-| `apple_reminders.create_reminder` | `apple_reminders.write` | `title` | Run a static script that creates a reminder in requested `list_name`, configured default list, or first list. |
+| `apple_reminders.create_reminder` | `apple_reminders.write` | `title` | Create a reminder with optional notes and a time-based alert in the requested `list_name`, configured default list, or first list. |
 | `apple_reminders.get_reminder` | `apple_reminders.read` | `reminder_id` | Read one reminder’s title, body, completion state, and due date. |
 | `apple_reminders.complete_reminder` | `apple_reminders.write` | `reminder_id` | Run a static script that finds a reminder by stable identifier and sets `completed` to true. |
 
@@ -102,10 +102,10 @@ This README documents runtime truth and keeps current drift visible:
 - `self_check()` does not verify that Reminders.app can be automated; it only returns the Automation permission hint on macOS.
 - `simulate()` does not validate required input fields, blank string constraints, platform support, app availability, or Automation permission.
 - Runtime capability verification does not bind reminder list IDs, list names, reminder IDs, or reminder titles as resource URIs.
-- The manifest and introspection expose reminder creation and completion writes. There is no edit, delete, reopen, move, due date, priority, notes, tag, subtask, location, assignment, section, or list-management operation.
+- The manifest and introspection expose reminder creation and completion writes. There is no edit, delete, reopen, move, priority, tag, subtask, location, assignment, section, or list-management operation.
 - List selection is by display list name only. Duplicate list names are not disambiguated.
 - The connector lists all reminders returned by the Reminders scripting dictionary, including completed reminders.
-- `create_reminder` sets only the reminder name. It does not set due date, notes, URL, priority, tags, subtasks, or flagged state.
+- `create_reminder` accepts a title, optional notes in `body`, and a whole-second RFC 3339 `due_at` with an explicit offset (e.g. `2027-01-14T09:00:00-05:00`). A scheduled create sets the due date and alert together. The receipt confirms the stored notes, destination and both instants. `get_reminder` returns `due_at` and `remind_at` in UTC, or null, alongside the existing localized `due` string. If creation times out or the receipt is uncertain, inspect the list before creating another reminder.
 - `complete_reminder` is best-effort idempotent and returns the completed flag; callers needing certainty must inspect the response.
 - `InvokeRequest.deadline_ms` is not used to shorten the `osascript` timeout.
 - No dedicated tracked verification shell script exists for this connector.
@@ -145,7 +145,7 @@ The current Apple Reminders README slice documents the existing runtime surface:
 - No iCloud API client.
 - No EventKit service.
 - No direct Reminders database access.
-- No reminder edit, delete, reopen, move, due date, priority, note, URL, tag, subtask, section, or location operation.
+- No reminder edit, delete, reopen, move, priority, URL, tag, subtask, section, or location operation.
 - No reminder-list creation, rename, delete, template, sharing, or assignment operation.
 - No account-scoped list selection.
 - No Smart List management.

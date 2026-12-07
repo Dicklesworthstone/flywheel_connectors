@@ -5,7 +5,7 @@ min_mesh_version = "2.0.0"
 min_protocol = "fcp2-sym/2.0"
 protocol_features = []
 max_datagram_bytes = 65000
-interface_hash = "blake3-256:fcp.interface.v2:9aef5fa8a725c8ef80898863e6dd79b90d8aefbd736977313309b4868e5904d8"
+interface_hash = "blake3-256:fcp.interface.v2:7ed107e39337647d76682e4918628ed5f73e3efb8ee04225239a31846fa59c67"
 
 [connector]
 id = "fcp.apple-reminders"
@@ -250,7 +250,7 @@ common_mistakes = [
     "Putting sensitive task details into the reminder title without confirming they belong in the user-visible Reminders app.",
     "Assuming macOS automation permission has already been granted; first use may require user approval.",
 ]
-examples = ['{"title":"Review deployment notes","list_name":"Work"}', '{"title":"Review deployment notes","list_id":"REMINDER-LIST-ID"}']
+examples = ['{"title":"Review deployment notes","list_name":"Work","body":"Bring the release checklist","due_at":"2027-01-14T09:00:00-05:00"}', '{"title":"Review deployment notes","list_id":"REMINDER-LIST-ID"}']
 related = ["apple_reminders.list_lists", "apple_reminders.list_reminders"]
 
 [provides.operations."apple_reminders.create_reminder".input_schema]
@@ -260,6 +260,15 @@ type = "object"
 
 [provides.operations."apple_reminders.create_reminder".input_schema.properties.title]
 type = "string"
+
+[provides.operations."apple_reminders.create_reminder".input_schema.properties.body]
+type = "string"
+description = "Notes to store with the reminder."
+
+[provides.operations."apple_reminders.create_reminder".input_schema.properties.due_at]
+type = "string"
+format = "date-time"
+description = "Whole-second RFC 3339 instant with an explicit UTC offset. Sets both the due date and the reminder alert."
 
 [provides.operations."apple_reminders.create_reminder".input_schema.properties.list_name]
 type = "string"
@@ -417,3 +426,26 @@ cpu_percent = 25
 wall_clock_timeout_ms = 30000
 deny_exec = false
 deny_ptrace = true
+
+[provides.operations."apple_reminders.create_reminder".output_schema.properties.due_at]
+type = ["string", "null"]
+format = "date-time"
+description = "Due instant in UTC, or null when unscheduled."
+
+[provides.operations."apple_reminders.create_reminder".output_schema.properties.remind_at]
+type = ["string", "null"]
+format = "date-time"
+description = "Alert instant in UTC, or null when no alert is set."
+
+[provides.operations."apple_reminders.get_reminder".output_schema.properties.due_at]
+type = ["string", "null"]
+format = "date-time"
+description = "Due instant in UTC, or null when unscheduled."
+
+[provides.operations."apple_reminders.get_reminder".output_schema.properties.remind_at]
+type = ["string", "null"]
+format = "date-time"
+description = "Alert instant in UTC, or null when no alert is set."
+
+[provides.operations."apple_reminders.create_reminder".output_schema.properties.body]
+type = "string"

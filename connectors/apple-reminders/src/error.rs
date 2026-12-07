@@ -17,6 +17,9 @@ pub enum AppleRemindersError {
     #[error("parse error: {0}")]
     Parse(String),
 
+    #[error("Reminders may have created the reminder; inspect the list before creating another")]
+    CreateUnconfirmed,
+
     /// `osascript` did not return within the configured per-invocation
     /// timeout. The connector kills the child on expiry to bound
     /// resource usage; see `bounded_subprocess` for the kill-on-
@@ -38,6 +41,13 @@ impl AppleRemindersError {
             Self::UnsupportedPlatform(message) => FcpError::ConnectorUnavailable {
                 code: 5001,
                 message: message.clone(),
+            },
+            Self::CreateUnconfirmed => FcpError::External {
+                service: "apple-reminders".into(),
+                message: self.to_string(),
+                status_code: None,
+                retryable: false,
+                retry_after: None,
             },
             Self::Process(message) | Self::Parse(message) => FcpError::Internal {
                 message: message.clone(),
