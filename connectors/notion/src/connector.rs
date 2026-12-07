@@ -26,7 +26,7 @@ use crate::{
 const MAX_NOTION_CURSOR_BYTES: usize = 512;
 const MAX_INVOKE_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 const MANIFEST_TOML: &str = include_str!("../manifest.toml");
-const OPERATION_IDS: [&str; 18] = [
+const OPERATION_IDS: [&str; 19] = [
     "notion.create_page",
     "notion.get_page",
     "notion.update_page",
@@ -36,6 +36,7 @@ const OPERATION_IDS: [&str; 18] = [
     "notion.update_database",
     "notion.query_database",
     "notion.get_data_source",
+    "notion.update_data_source",
     "notion.query_data_source",
     "notion.search",
     "notion.get_block",
@@ -666,7 +667,8 @@ impl NotionConnector {
         input: &serde_json::Value,
     ) -> FcpResult<Vec<String>> {
         self.base.check_ready()?;
-        if self.client.is_none() || self.config.is_none() {
+        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
+        if self.config.is_none() {
             return Err(FcpError::NotConfigured);
         }
         operations_info()?
@@ -676,24 +678,31 @@ impl NotionConnector {
                 operation: operation.as_str().to_owned(),
             })?;
         operation_contracts()?.validate_input(operation, input)?;
-        if operation.as_str() == "notion.create_database" {
-            let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
-            fcp_manifest::notion_database::validate_database_creation(
-                input,
-                client.notion_version(),
-            )
-            .map_err(|message| FcpError::InvalidRequest {
-                code: 1003,
-                message: message.into(),
-            })?;
+        let version = client.notion_version();
+        match operation.as_str() {
+            "notion.create_database" => {
+                fcp_manifest::notion_database::validate_database_creation(input, version).map(drop)
+            }
+            "notion.update_database" => {
+                fcp_manifest::notion_database::validate_database_update(input, version)
+            }
+            "notion.update_data_source" => {
+                fcp_manifest::notion_database::validate_data_source_update(
+                    &input["properties"],
+                    version,
+                )
+            }
+            _ => Ok(()),
         }
+        .map_err(|message| FcpError::InvalidRequest {
+            code: 1003,
+            message: message.into(),
+        })?;
         if matches!(
             operation.as_str(),
             "notion.get_data_source" | "notion.query_data_source"
         ) {
-            self.client
-                .as_ref()
-                .ok_or(FcpError::NotConfigured)?
+            client
                 .require_data_source_version()
                 .map_err(|error| error.to_fcp_error())?;
         }
@@ -792,6 +801,14 @@ impl NotionClient {
             "notion.query_database" => self.invoke_query_database(input).await,
             "notion.get_data_source" => self.invoke_get_data_source(input).await,
             "notion.query_data_source" => self.invoke_query_data_source(input).await,
+            "notion.update_data_source" => {
+                let id = require_str(&input, "data_source_id")?;
+                let source = self
+                    .update_data_source(id, input["properties"].clone())
+                    .await
+                    .map_err(|error| error.to_fcp_error())?;
+                Ok(json!({"data_source":source}))
+            }
             "notion.search" => self.invoke_search(input).await,
             "notion.get_block" => self.invoke_get_block(input).await,
             "notion.update_block" => self.invoke_update_block(input).await,
@@ -1139,7 +1156,7 @@ fn resource_uris_for_operation(
         "notion.get_page" | "notion.update_page" | "notion.delete_page" => {
             resource_uri("page", require_str(input, "page_id")?)?
         }
-        "notion.get_data_source" | "notion.query_data_source" => {
+        "notion.get_data_source" | "notion.query_data_source" | "notion.update_data_source" => {
             resource_uri("data_source", require_str(input, "data_source_id")?)?
         }
         "notion.get_database" | "notion.update_database" | "notion.query_database" => {
@@ -2108,7 +2125,11 @@ mod tests {
     fn data_source_resources_use_the_explicit_id_and_canonical_scope() {
         let compact = "1e48a900000040008000000000000001";
         let expected = "notion://data_source/1e48a900-0000-4000-8000-000000000001";
-        for operation in ["notion.get_data_source", "notion.query_data_source"] {
+        for operation in [
+            "notion.get_data_source",
+            "notion.query_data_source",
+            "notion.update_data_source",
+        ] {
             assert_eq!(
                 resource_uris_for_operation(operation, &json!({"data_source_id": compact}))
                     .unwrap(),
@@ -2138,6 +2159,7 @@ mod tests {
         assert!(op_ids.contains(&"notion.query_database"));
         assert!(op_ids.contains(&"notion.get_data_source"));
         assert!(op_ids.contains(&"notion.query_data_source"));
+        assert!(op_ids.contains(&"notion.update_data_source"));
         assert!(op_ids.contains(&"notion.search"));
         assert!(op_ids.contains(&"notion.get_block"));
         assert!(op_ids.contains(&"notion.update_block"));
@@ -2146,7 +2168,7 @@ mod tests {
         assert!(op_ids.contains(&"notion.append_blocks"));
         assert!(op_ids.contains(&"notion.add_comment"));
         assert!(op_ids.contains(&"notion.list_comments"));
-        assert_eq!(ops.len(), 18);
+        assert_eq!(ops.len(), 19);
     }
 
     // ── Invoke missing-field tests for new operations ──────────────
@@ -2470,8 +2492,12 @@ mod tests {
             assert_eq!(op["safety_tier"], "risky", "{write_op} should be risky");
         }
 
-        // Verify delete ops are high risk
-        for del_op in &["notion.delete_page", "notion.delete_block"] {
+        // Deletion and source schema edits can affect existing data.
+        for del_op in &[
+            "notion.delete_page",
+            "notion.delete_block",
+            "notion.update_data_source",
+        ] {
             let op = ops.iter().find(|o| o["id"] == *del_op).unwrap();
             assert_eq!(op["risk_level"], "high", "{del_op} should be high risk");
         }

@@ -2219,6 +2219,7 @@ fn notion_full_manifest_parses_with_all_operations() {
         "notion.query_database",
         "notion.get_data_source",
         "notion.query_data_source",
+        "notion.update_data_source",
         "notion.search",
         "notion.get_block",
         "notion.update_block",

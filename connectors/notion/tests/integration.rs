@@ -49,6 +49,7 @@ fn generate_scoped_token(
         | "notion.update_page"
         | "notion.create_database"
         | "notion.update_database"
+        | "notion.update_data_source"
         | "notion.update_block"
         | "notion.append_blocks"
         | "notion.add_comment" => "notion.write",
@@ -1124,6 +1125,129 @@ async fn invoke_update_database_through_connector() {
         .unwrap();
 
     assert_eq!(result["database"]["id"], "db-1");
+}
+
+#[fcp_async_core::runtime::test]
+async fn schema_update_requires_the_selected_source_and_sends_only_the_properties() {
+    let server = MockServer::start().await;
+    let mut connector = NotionConnector::new();
+    connector
+        .handle_configure(json!({
+            "token":"ntn_test","notion_version":"2026-03-11","api_url":format!("{}/v1",server.uri())
+        }))
+        .await
+        .unwrap();
+    let operation = "notion.update_data_source";
+    let key = setup_handshake(&mut connector, &[operation, "notion.update_database"]).await;
+    let properties = json!({"oldP":null, "nameP":{"name":"Hours"}, "Flag":{"checkbox":{}}});
+    let source =
+        json!({"object":"data_source","id":"source-1","properties":{"Flag":{"type":"checkbox"}}});
+    Mock::given(method("PATCH"))
+        .and(path("/v1/data_sources/source-1"))
+        .and(body_json(json!({"properties":properties})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(source.clone()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let scoped = |scope| generate_scoped_token(&key, operation, &connector, scope);
+    let mut request = json!({
+        "type":"invoke", "id":"wrong-scope", "connector_id":"fcp.notion", "zone_id":"z:work",
+        "operation":operation,"input":{"data_source_id":"source-1","properties":properties},
+        "capability_token":scoped("notion://database/source-1")
+    });
+    assert!(connector.handle_invoke(request.clone()).await.is_err());
+    request["id"] = json!("update-source");
+    request["capability_token"] = json!(scoped("notion://data_source/source-1"));
+    assert_eq!(
+        connector.handle_invoke(request).await.unwrap()["data_source"],
+        source
+    );
+
+    let database_op = "notion.update_database";
+    let mut misplaced = json!({
+        "type":"simulate","id":"wrong-operation","connector_id":"fcp.notion","zone_id":"z:work",
+        "operation":database_op, "input":{"database_id":"db","properties":properties,"title":[]},
+        "capability_token":generate_valid_token(&key, database_op, &connector)
+    });
+    assert_eq!(
+        connector.handle_simulate(misplaced.clone()).await.unwrap()["would_succeed"],
+        false
+    );
+    misplaced["type"] = json!("invoke");
+    assert!(
+        connector
+            .handle_invoke(misplaced)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("notion.update_data_source")
+    );
+    server.verify().await;
+}
+
+#[fcp_async_core::runtime::test]
+async fn a_schema_rename_is_not_replayed_after_an_uncertain_provider_response() {
+    for (reply, expected_status) in [
+        (ResponseTemplate::new(503), Some(503)),
+        (
+            ResponseTemplate::new(200).set_body_json(json!({"object":"data_source","id":"other"})),
+            None,
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("PATCH"))
+            .and(path("/v1/data_sources/s"))
+            .and(body_json(json!({"properties":{"Estimate":{"name":"Hours"}}})))
+            .respond_with(reply)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client =
+            NotionClient::new_with_version(NotionAuth::Token("ntn_test".into()), Some("2026-03-11"))
+                .unwrap()
+                .with_api_url(&format!("{}/v1", server.uri()))
+                .with_retry_config(3);
+        let error = client
+            .update_data_source("s", json!({"Estimate":{"name":"Hours"}}))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.to_fcp_error(),
+            FcpError::External {retryable:false, status_code, ..} if status_code == expected_status
+        ));
+        server.verify().await;
+    }
+}
+
+#[fcp_async_core::runtime::test]
+async fn legacy_database_schema_updates_remain_available_without_a_data_source_endpoint() {
+    let server = MockServer::start().await;
+    let client =
+        NotionClient::new_with_version(NotionAuth::Token("ntn_test".into()), Some("2022-06-28"))
+            .unwrap()
+            .with_api_url(&format!("{}/v1", server.uri()))
+            .with_retry_config(0);
+    let schema = json!({"properties":{"Count":{"number":{}}}});
+    assert!(
+        client
+            .update_data_source("s", schema["properties"].clone())
+            .await
+            .is_err()
+    );
+    Mock::given(method("PATCH"))
+        .and(path("/v1/databases/db"))
+        .and(body_json(schema.clone()))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"object":"database","id":"db"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert_eq!(
+        client.update_database("db", schema).await.unwrap()["id"],
+        "db"
+    );
+    server.verify().await;
 }
 
 /// Invoke `notion.get_block` through the connector.

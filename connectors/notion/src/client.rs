@@ -466,6 +466,37 @@ impl NotionClient {
         Ok(data)
     }
 
+    /// Patch a data source's property schema. A null entry removes a column.
+    pub async fn update_data_source(
+        &self,
+        data_source_id: &str,
+        properties: serde_json::Value,
+    ) -> NotionResult<serde_json::Value> {
+        validate_notion_id(data_source_id, "data_source_id")?;
+        fcp_manifest::notion_database::validate_data_source_update(
+            &properties,
+            self.notion_version(),
+        )
+        .map_err(|message| NotionError::Validation {
+            message: message.into(),
+        })?;
+        let segment = encode_path_segment(data_source_id);
+        let url = format!("{}/data_sources/{segment}", self.api_url);
+        // A rename addressed by property name may refer to a different column on replay.
+        let source = self
+            .patch(&url, serde_json::json!({"properties":properties}), false)
+            .await?;
+        let same_id = source["id"].as_str().is_some_and(|returned| {
+            returned == data_source_id
+                || uuid::Uuid::parse_str(returned)
+                    .is_ok_and(|id| uuid::Uuid::parse_str(data_source_id).ok() == Some(id))
+        });
+        if source["object"] != "data_source" || !same_id {
+            return Err(NotionError::UnconfirmedWrite { status_code: None });
+        }
+        Ok(source)
+    }
+
     /// Query one page without following the provider's cursor implicitly.
     pub async fn query_data_source(
         &self,
@@ -555,6 +586,10 @@ impl NotionClient {
         body: serde_json::Value,
     ) -> NotionResult<serde_json::Value> {
         validate_notion_id(database_id, "database_id")?;
+        fcp_manifest::notion_database::validate_database_update(&body, self.notion_version())
+            .map_err(|message| NotionError::Validation {
+                message: message.into(),
+            })?;
         let seg = encode_path_segment(database_id);
         let url = format!("{}/databases/{seg}", self.api_url);
         self.patch(&url, body, true).await

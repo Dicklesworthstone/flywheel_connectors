@@ -477,6 +477,7 @@ fn notion_manifest_network_guard_allows_and_denies() {
         "notion.query_database",
         "notion.get_data_source",
         "notion.query_data_source",
+        "notion.update_data_source",
         "notion.search",
         "notion.get_block_children",
         "notion.append_blocks",

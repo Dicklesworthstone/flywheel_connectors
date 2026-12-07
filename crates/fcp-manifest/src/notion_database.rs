@@ -63,6 +63,46 @@ pub fn validate_database_creation(
     Ok(parent_type)
 }
 
+/// Validate a schema patch for a selected data source.
+///
+/// # Errors
+/// Rejects versions without the data source endpoint and invalid property patches.
+pub fn validate_data_source_update(properties: &Value, version: &str) -> Result<(), &'static str> {
+    if version < "2025-09-03" {
+        return Err("notion.update_data_source requires Notion-Version 2025-09-03 or newer");
+    }
+    let properties = properties
+        .as_object()
+        .ok_or("properties must be an object")?;
+    for property in properties.values() {
+        if !property.is_null() && !property.is_object() {
+            return Err("a property patch must be an object or null");
+        }
+        if property
+            .get("relation")
+            .is_some_and(|value| value.get("database_id").is_some())
+        {
+            return Err(
+                "relation properties require data_source_id on Notion 2025-09-03 and later",
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Check whether a database metadata request can carry property schema changes.
+///
+/// # Errors
+/// Returns the applicable data source operation after the API split.
+pub fn validate_database_update(input: &Value, version: &str) -> Result<(), &'static str> {
+    if version >= "2025-09-03" && input.get("properties").is_some() {
+        return Err(
+            "use notion.update_data_source with the selected data_source_id for property schema changes on Notion 2025-09-03 and later",
+        );
+    }
+    Ok(())
+}
+
 /// Construct the provider body authorized by the creation input and API version.
 ///
 /// # Errors
@@ -119,6 +159,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn source_schema_patches_accept_column_removal_and_preserve_database_boundaries() {
+        let changes = json!({"oldP":null,"renameId":{"name":"Hours"},"Count":{"number":{}}});
+        assert!(validate_data_source_update(&changes, "2025-09-03").is_ok());
+        assert!(validate_data_source_update(&changes, "2022-06-28").is_err());
+        for bad in [
+            json!([]),
+            json!({"Name":"text"}),
+            json!({"Rel":{"relation":{"database_id":"d"}}}),
+        ] {
+            assert!(validate_data_source_update(&bad, "2026-03-11").is_err());
+        }
+        let schema = json!({"properties":changes,"title":[]});
+        assert!(validate_database_update(&schema, "2022-06-28").is_ok());
+        assert!(validate_database_update(&schema, "2026-03-11").is_err());
+        assert!(validate_database_update(&json!({"title":[]}), "2026-03-11").is_ok());
     }
 
     #[test]

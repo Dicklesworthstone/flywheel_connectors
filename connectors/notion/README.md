@@ -29,6 +29,7 @@ The current crate exposes these operations:
 - `notion.update_database`
 - `notion.query_database`
 - `notion.get_data_source`
+- `notion.update_data_source`
 - `notion.query_data_source`
 - `notion.search`
 - `notion.get_block`
@@ -49,7 +50,7 @@ Important runtime truths the contract preserves:
   - `token`
   - `credential_id`
 - Direct token mode sends `Authorization: Bearer <token>`.
-- In `credential_id` mode, all 18 operations send the credential reference and signed invocation to the host's `/rpc/egress/http` endpoint. Set `host_egress_proxy_url` in connector configuration or supply `FCP_HOST_EGRESS_PROXY_URL` at launch. The host must authorize the reference and issue a dispatch permit before it injects the provider credential.
+- In `credential_id` mode, all 19 operations send the credential reference and signed invocation to the host's `/rpc/egress/http` endpoint. Set `host_egress_proxy_url` in connector configuration or supply `FCP_HOST_EGRESS_PROXY_URL` at launch. The host must authorize the reference and issue a dispatch permit before it injects the provider credential.
 - Stock `fcp-host` currently denies native proxy-only startup because its process runner cannot yet isolate direct sockets while admitting the host callback. An endpoint alone cannot satisfy that launch requirement.
 - `credential_id` must be a valid UUID.
 - Default runtime API URL is `https://api.notion.com/v1`.
@@ -92,9 +93,10 @@ The runtime uses these request shapes:
 | `notion.delete_page` | `PATCH /pages/{page_id}` with `{ "archived": true }` | `page_id` | Soft archives the page and returns `{ "page": ... }`. |
 | `notion.get_database` | `GET /databases/{database_id}` | `database_id` | Returns `{ "database": ... }`. |
 | `notion.create_database` | `POST /databases` | `parent` | Accepts an optional rich-text `title` and either `initial_data_source.properties` or top-level `properties`. Returns `{ "database": ... }`. |
-| `notion.update_database` | `PATCH /databases/{database_id}` | `database_id` | Forwards optional `title`, `properties`, and `description`. |
+| `notion.update_database` | `PATCH /databases/{database_id}` | `database_id` | Forwards optional `title` and `description`. Schema changes through `properties` require an API version before `2025-09-03`. |
 | `notion.query_database` | `POST /databases/{database_id}/query` | `database_id` | Legacy database query for older Notion API versions. |
 | `notion.get_data_source` | `GET /data_sources/{data_source_id}` | `data_source_id` | Returns the selected source and its property schema under `data_source`. |
+| `notion.update_data_source` | `PATCH /data_sources/{data_source_id}` | `data_source_id`, `properties` | Returns the updated schema under `data_source`. Use a property ID or name as each patch key. A null entry removes that column from all rows. |
 | `notion.query_data_source` | `POST /data_sources/{data_source_id}/query` | `data_source_id` | Returns one page with `results`, `has_more` and `next_cursor`. Accepts `filter`, `sorts`, `page_size` (1–100) and `start_cursor`. |
 | `notion.search` | `POST /search` | none | Returns redacted `results`, pagination fields, result count, sensitivity, provenance, and taint metadata. |
 | `notion.get_block` | `GET /blocks/{block_id}` | `block_id` | Returns `{ "block": ... }`. |
@@ -112,7 +114,7 @@ Identifier and cursor handling is deliberately restrictive:
 - Pagination cursors reject empty strings, control characters, and values longer than 512 bytes.
 - When `has_more` is true, repeat the same search, database query, child-block listing, or comment listing with the returned `next_cursor` in `start_cursor`. Keep the same target, search text and filters for each page.
 
-For API versions from `2025-09-03` onward, call `notion.get_database`, select an ID from `database.data_sources`, and use it as `data_source_id`. Both source operations require access to `notion://data_source/{id}`. To continue a query, send the returned `next_cursor` as `start_cursor` with the same data source, filter and sort order.
+For API versions from `2025-09-03` onward, call `notion.get_database`, select an ID from `database.data_sources`, and use it as `data_source_id`. Source operations require access to `notion://data_source/{id}`. To continue a query, send the returned `next_cursor` as `start_cursor` with the same data source, filter and sort order.
 
 Creating a database under a page works with compact `{"page_id":"..."}` and explicitly typed parents. From API version `2025-09-03`, the connector sends schema definitions under `initial_data_source.properties` and accepts an explicit workspace parent for credentials that support private databases. You can omit the schema to use Notion’s default. Earlier API versions require properties, accept a page or database parent, and receive schema definitions at the top level. Top-level database metadata such as `title`, `icon`, and `is_inline` stays with the database. For relations on current versions, use the related source’s `data_source_id`.
 
@@ -121,14 +123,14 @@ Creating a database under a page works with compact `{"page_id":"..."}` and expl
 This README documents runtime truth and keeps current drift visible:
 
 - Current Notion docs describe the API base URL as `https://api.notion.com` and require a `Notion-Version` header on REST API requests. Runtime appends `/v1` in its base URL and sends `Notion-Version: 2026-03-11`.
-- Data source reads and queries support the database/data-source split. Adding a second source to an existing database and updating a source schema still require additional operations.
+- Data source reads and queries support the database/data-source split. A source schema can be changed with `notion.update_data_source`. Adding another source to an existing database requires an additional operation.
 - Current Notion docs describe cursor values as opaque. Runtime validates cursor byte length and control characters before forwarding them.
 - Current Notion docs describe append-block limits, including a maximum of 100 block children in one request. Runtime documents this in hints but does not enforce the 100-child limit before sending.
 - Manifest rate-limit pools exist for read, write, delete, and search at 3 requests per 1000 ms with burst 3. Runtime introspection reports no rate-limit metadata.
 - Manifest event capabilities advertise streaming support with no replay and a 50-event minimum buffer. Runtime does not expose subscribe or unsubscribe handlers in the stdio entrypoint.
 - There is no dedicated tracked verification shell script for this connector.
 
-Remaining provider parity work includes data source creation and schema updates, rate-limit pool reporting, append child-count enforcement, and event delivery. The native session continues to use the existing FCP 2 JSONL handshake; this change is not a transport-version migration.
+Remaining provider parity work includes additional data source creation, rate-limit pool reporting, append child-count enforcement, and event delivery. The native session continues to use the existing FCP 2 JSONL handshake; this change is not a transport-version migration.
 
 ## First-Slice Scope
 
@@ -197,6 +199,7 @@ The current Notion README slice documents the existing runtime surface:
 | `notion.update_database` | `PATCH /databases/{database_id}` | `notion.write` | `Risky` | `Medium` | `Strict` | Mutates database metadata or schema fields. |
 | `notion.query_database` | `POST /databases/{database_id}/query` | `notion.read` | `Safe` | `Low` | `Strict` | Reads a legacy database. |
 | `notion.get_data_source` | `GET /data_sources/{data_source_id}` | `notion.read` | `Safe` | `Low` | `Strict` | Reads the selected source schema. |
+| `notion.update_data_source` | `PATCH /data_sources/{data_source_id}` | `notion.write` | `Risky` | `High` | `None` | Alters columns across all rows in the selected source. |
 | `notion.query_data_source` | `POST /data_sources/{data_source_id}/query` | `notion.read` | `Safe` | `Low` | `Strict` | Reads the selected source's rows. |
 | `notion.search` | `POST /search` | `notion.search` | `Safe` | `Medium` | `Strict` | Searches shared workspace objects and adds sensitivity metadata. |
 | `notion.get_block` | `GET /blocks/{block_id}` | `notion.read` | `Safe` | `Low` | `Strict` | Reads block metadata/content. |
@@ -215,6 +218,7 @@ Runtime derives resource bindings from the actual validated input for both simul
 |------------------|------------------------------|
 | Pages | `notion://page/{page_id}` |
 | Databases and database queries | `notion://database/{database_id}` |
+| Data source reads, queries, and schema updates | `notion://data_source/{data_source_id}` |
 | Blocks, block children, appends, and comment listing | `notion://block/{block_id}` |
 | Page creation | The selected page, database, data source (`notion://data_source/{data_source_id}`), or workspace (`notion://workspace`) |
 | Database creation and comment creation | The selected parent page, database, discussion (`notion://discussion/{discussion_id}`), or workspace (`notion://workspace`) |

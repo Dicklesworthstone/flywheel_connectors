@@ -5,7 +5,7 @@ min_mesh_version = "2.0.0"
 min_protocol = "fcp2-sym/2.0"
 protocol_features = []
 max_datagram_bytes = 65000
-interface_hash = "blake3-256:fcp.interface.v2:0c9f589f773ee6971ff6e3ee6dda26630524e76507ff6becf19e256ae7432730"
+interface_hash = "blake3-256:fcp.interface.v2:6208176b5f0117c8fc6171e39e2bff62ae619e936f4c2dc9809a22e3f9566f78"
 
 [connector]
 id = "fcp.notion"
@@ -322,7 +322,7 @@ related = ["notion.get_database", "notion.query_database"]
 # ────────────────────────────────────────────────────────────────
 
 [provides.operations."notion.update_database"]
-description = "Update a database's title, description, or properties"
+description = "Update database metadata, or a property schema before Notion-Version 2025-09-03"
 capability = "notion.write"
 risk_level = "medium"
 safety_tier = "risky"
@@ -363,10 +363,10 @@ total_timeout_ms = 30000
 max_response_bytes = 1048576
 
 [provides.operations."notion.update_database".ai_hints]
-when_to_use = "Update a database schema, title, or description."
+when_to_use = "Update a database title or description. For schema changes on API versions from 2025-09-03, use notion.update_data_source."
 common_mistakes = ["Renaming or removing a property column can cause data loss for all existing rows that use that property", "Property type changes are restricted — you cannot change a property from 'select' to 'number' without deleting and recreating it"]
 examples = ['{"database_id": "abc123", "title": [{"text": {"content": "Updated Tasks"}}]}']
-related = ["notion.get_database"]
+related = ["notion.get_database", "notion.update_data_source"]
 
 # ────────────────────────────────────────────────────────────────
 
@@ -466,6 +466,55 @@ when_to_use = "Retrieve the schema of a data source listed by get_database."
 common_mistakes = ["Use the data source ID from the database's data_sources array."]
 examples = ['{"data_source_id": "1e48a900-0000-4000-8000-000000000001"}']
 related = ["notion.get_database", "notion.query_data_source"]
+
+# ────────────────────────────────────────────────────────────────
+
+[provides.operations."notion.update_data_source"]
+description = "Update the property schema of a selected Notion data source"
+capability = "notion.write"
+risk_level = "high"
+safety_tier = "risky"
+requires_approval = "interactive"
+idempotency = "none"
+
+[provides.operations."notion.update_data_source".input_schema]
+additionalProperties = false
+required = ["data_source_id", "properties"]
+type = "object"
+[provides.operations."notion.update_data_source".input_schema.properties.data_source_id]
+type = "string"
+minLength = 1
+
+[provides.operations."notion.update_data_source".input_schema.properties.properties]
+type = "object"
+additionalProperties = { type = ["object", "null"] }
+
+[provides.operations."notion.update_data_source".output_schema]
+required = ["data_source"]
+type = "object"
+[provides.operations."notion.update_data_source".output_schema.properties.data_source]
+type = "object"
+
+[provides.operations."notion.update_data_source".network_constraints]
+host_allow = ["api.notion.com"]
+port_allow = [443]
+deny_localhost = true
+deny_private_ranges = true
+deny_tailnet_ranges = true
+require_sni = true
+deny_ip_literals = true
+require_host_canonicalization = true
+dns_max_ips = 16
+max_redirects = 0
+connect_timeout_ms = 10000
+total_timeout_ms = 30000
+max_response_bytes = 1048576
+
+[provides.operations."notion.update_data_source".ai_hints]
+when_to_use = "On Notion-Version 2025-09-03 or later, add, rename, change, or remove schema properties on a specific data source."
+common_mistakes = ["Using the containing database ID", "Sending null for a property to clear one row: null removes the entire column", "Changing the title property's type"]
+examples = ['{"data_source_id":"source-id","properties":{"Estimate":{"number":{"format":"number"}}}}']
+related = ["notion.get_database", "notion.get_data_source", "notion.update_page"]
 
 # ────────────────────────────────────────────────────────────────
 
@@ -979,6 +1028,7 @@ scope = "instance"
 "notion.update_database" = ["notion.write"]
 "notion.query_database" = ["notion.read"]
 "notion.get_data_source" = ["notion.read"]
+"notion.update_data_source" = ["notion.write"]
 "notion.query_data_source" = ["notion.read"]
 "notion.search" = ["notion.search"]
 "notion.get_block" = ["notion.read"]

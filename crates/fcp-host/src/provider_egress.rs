@@ -343,7 +343,11 @@ fn notion(operation: &str, input: &Value, version: &str) -> HostResult<Projectio
                 "notion.get_database" | "notion.update_database" | "notion.query_database" => {
                     ("database", "database_id", "databases")
                 }
-                "notion.get_data_source" | "notion.query_data_source" if version >= "2025-09-03" => {
+                "notion.get_data_source"
+                | "notion.query_data_source"
+                | "notion.update_data_source"
+                    if version >= "2025-09-03" =>
+                {
                     ("data_source", "data_source_id", "data_sources")
                 }
                 "notion.get_block"
@@ -385,11 +389,21 @@ fn notion(operation: &str, input: &Value, version: &str) -> HostResult<Projectio
                     body.as_object_mut().ok_or_else(refused)?.remove("block_id");
                     ("PATCH", path, Some(body))
                 }
-                "notion.update_database" => (
-                    "PATCH",
-                    path,
-                    Some(fields(input, &["title", "properties", "description"])),
-                ),
+                "notion.update_database" => {
+                    fcp_manifest::notion_database::validate_database_update(input, version)
+                        .map_err(|_| refused())?;
+                    (
+                        "PATCH",
+                        path,
+                        Some(fields(input, &["title", "properties", "description"])),
+                    )
+                }
+                "notion.update_data_source" => {
+                    let properties = input.get("properties").ok_or_else(refused)?;
+                    fcp_manifest::notion_database::validate_data_source_update(properties, version)
+                        .map_err(|_| refused())?;
+                    ("PATCH", path, Some(json!({"properties":properties})))
+                }
                 "notion.query_database" => (
                     "POST",
                     format!("{path}/query"),
@@ -821,6 +835,53 @@ mod tests {
             serde_json::to_vec(&altered).unwrap(),
         ));
         assert!(binding.resource_uris(&request, Some(&config), None).is_err());
+    }
+
+    #[test]
+    fn notion_schema_updates_bind_the_source_id_and_each_property_effect() {
+        let input =
+            json!({"data_source_id":"s","properties":{"oldP":null,"nameP":{"name":"Hours"}}});
+        let binding = ProviderHttpBinding(Provider::Notion(input.clone()));
+        let config = json!({"credential_id":CREDENTIAL});
+        let url = "https://api.notion.com/v1/data_sources/s";
+        let make = |body: &Value| {
+            callback(
+                "notion",
+                "notion.update_data_source",
+                url,
+                "PATCH",
+                Some(body),
+            )
+        };
+        let expected = json!({"properties":input["properties"]});
+        assert_eq!(
+            binding
+                .resource_uris(&make(&expected), Some(&config), None)
+                .unwrap(),
+            ["notion://data_source/s"]
+        );
+        for body in [
+            json!({"properties":{"nameP":{"name":"Hours"}}}),
+            json!({"properties":input["properties"],"parent":{"database_id":"other"}}),
+            json!({"properties":input["properties"],"in_trash":true}),
+        ] {
+            assert!(
+                binding
+                    .resource_uris(&make(&body), Some(&config), None)
+                    .is_err()
+            );
+        }
+        let mut redirected = make(&expected);
+        redirected.url = "https://api.notion.com/v1/data_sources/other".to_string();
+        assert!(
+            binding
+                .resource_uris(&redirected, Some(&config), None)
+                .is_err()
+        );
+        assert!(notion("notion.update_data_source", &input, "2022-06-28").is_err());
+        let database = json!({"database_id":"d","properties":input["properties"]});
+        assert!(notion("notion.update_database", &database, "2026-03-11").is_err());
+        assert!(notion("notion.update_database", &database, "2022-06-28").is_ok());
     }
 
     #[test]
