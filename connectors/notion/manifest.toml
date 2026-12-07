@@ -5,7 +5,7 @@ min_mesh_version = "2.0.0"
 min_protocol = "fcp2-sym/2.0"
 protocol_features = []
 max_datagram_bytes = 65000
-interface_hash = "blake3-256:fcp.interface.v2:343dc40836924a34a4eda65bb665bf96b36ebf24376c22e04250d0ecf5180e90"
+interface_hash = "blake3-256:fcp.interface.v2:c683eb3948fff61366958c5939b361373f6525906b27bb5dc3652d53bfd81c48"
 
 [connector]
 id = "fcp.notion"
@@ -40,7 +40,7 @@ forbidden = ["system.exec", "network.listen"]
 # ── Operations ──────────────────────────────────────────────────
 
 [provides.operations."notion.create_page"]
-description = "Create a new page in a Notion database or as a child page"
+description = "Create a page under a Notion page, data source, database, or workspace"
 capability = "notion.write"
 risk_level = "medium"
 safety_tier = "risky"
@@ -52,6 +52,12 @@ required = ["parent", "properties"]
 type = "object"
 [provides.operations."notion.create_page".input_schema.properties.parent]
 type = "object"
+oneOf = [
+    { required = ["page_id"], properties = { page_id = { type = "string", minLength = 1 }, type = { const = "page_id" } }, additionalProperties = false },
+    { required = ["data_source_id"], properties = { data_source_id = { type = "string", minLength = 1 }, type = { const = "data_source_id" } }, additionalProperties = false },
+    { required = ["database_id"], properties = { database_id = { type = "string", minLength = 1 }, type = { const = "database_id" } }, additionalProperties = false },
+    { required = ["workspace"], properties = { workspace = { const = true }, type = { const = "workspace" } }, additionalProperties = false },
+]
 [provides.operations."notion.create_page".input_schema.properties.properties]
 type = "object"
 
@@ -78,9 +84,9 @@ max_response_bytes = 1048576
 
 [provides.operations."notion.create_page".ai_hints]
 when_to_use = "Create a new page or database entry in Notion."
-common_mistakes = ["Not specifying the parent database or page ID"]
-examples = ['{"parent": {"database_id": "abc123"}, "properties": {"Name": {"title": [{"text": {"content": "New page"}}]}}}']
-related = ["notion.get_page", "notion.query_database"]
+common_mistakes = ["For a multi-source database, select a data_source_id from the database’s data_sources list", "Pass a workspace parent only with credentials that support creating private pages"]
+examples = ['{"parent": {"type": "data_source_id", "data_source_id": "f441ff71-5c2f-4af7-a275-f587b8cfeb89"}, "properties": {"Name": {"title": [{"text": {"content": "New page"}}]}}}']
+related = ["notion.get_page", "notion.get_database", "notion.get_data_source"]
 
 # ────────────────────────────────────────────────────────────────
 

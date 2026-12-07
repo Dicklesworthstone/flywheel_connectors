@@ -3,6 +3,7 @@
 use crate::github_egress::{UniqueJson, encode};
 use crate::{GitHubHttpResourceBinding, HostError, HostResult};
 use fcp_core::InvokeRequest;
+use fcp_manifest::notion_parent::{CreationParent, creation_parent};
 use fcp_manifest::{HostEgressHttpRequest, linear_graphql as gql};
 use serde_json::{Value, json};
 use url::Url;
@@ -280,25 +281,6 @@ fn notion_resource(kind: &str, id: &str) -> HostResult<String> {
     Ok(format!("notion://{kind}/{}", encode(&canonical)))
 }
 
-fn notion_parent(input: &Value) -> HostResult<String> {
-    let parent = input.get("parent").ok_or_else(refused)?;
-    let mut resource = (parent.get("workspace") == Some(&Value::Bool(true)))
-        .then(|| "notion://workspace".to_string());
-    for (field, kind) in [
-        ("page_id", "page"),
-        ("database_id", "database"),
-        ("discussion_id", "discussion"),
-    ] {
-        if let Some(value) = parent.get(field) {
-            if resource.is_some() {
-                return Err(refused());
-            }
-            resource = Some(notion_resource(kind, value.as_str().ok_or_else(refused)?)?);
-        }
-    }
-    resource.ok_or_else(refused)
-}
-
 fn notion(operation: &str, input: &Value, version: &str) -> HostResult<Projection> {
     let cursor = match operation {
         "notion.search"
@@ -330,7 +312,10 @@ fn notion(operation: &str, input: &Value, version: &str) -> HostResult<Projectio
             (
                 "POST",
                 path.to_string(),
-                notion_parent(input)?,
+                match creation_parent(operation, input).map_err(|_| refused())? {
+                    CreationParent::Workspace => "notion://workspace".into(),
+                    CreationParent::Object { kind, id } => notion_resource(kind, id)?,
+                },
                 Some(input.clone()),
             )
         }
@@ -729,6 +714,40 @@ mod tests {
                 )
                 .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn notion_page_creation_binds_the_selected_data_source_and_exact_properties() {
+        let source = "F441FF715C2F4AF7A275F587B8CFEB89";
+        let input = json!({
+            "parent":{"type":"data_source_id","data_source_id": source},
+            "properties":{"Name":{"title":[{"text":{"content":"Original"}}]}}
+        });
+        let binding = ProviderHttpBinding(Provider::Notion(input.clone()));
+        let config = json!({"credential_id": CREDENTIAL});
+        let mut request = callback(
+            "notion",
+            "notion.create_page",
+            "https://api.notion.com/v1/pages",
+            "POST",
+            Some(&input),
+        );
+        assert_eq!(
+            binding.resource_uris(&request, Some(&config), None).unwrap(),
+            ["notion://data_source/f441ff71-5c2f-4af7-a275-f587b8cfeb89"]
+        );
+        for replacement in [
+            json!({"parent":{"data_source_id":"other"},"properties":input["properties"]}),
+            json!({"parent":input["parent"],"properties":{}}),
+        ] {
+            request.body = Some(fcp_manifest::Base64Bytes::from_vec(
+                serde_json::to_vec(&replacement).unwrap(),
+            ));
+            assert!(binding.resource_uris(&request, Some(&config), None).is_err());
+        }
+        for operation in ["notion.create_database", "notion.add_comment"] {
+            assert!(notion(operation, &input, "2026-03-11").is_err());
         }
     }
 

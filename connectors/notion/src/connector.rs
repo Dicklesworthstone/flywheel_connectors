@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use fcp_manifest::ConnectorManifest;
+use fcp_manifest::notion_parent::{CreationParent, creation_parent};
 use fcp_prelude::{
     ApprovalMode, BaseConnector, ConnectorId, CredentialId, FcpError, FcpResult, HandshakeRequest,
     HealthSnapshot, InstanceId, Introspection, InvokeRequest, InvokeResponse, OperationId,
@@ -1127,49 +1128,21 @@ fn resource_uri(kind: &str, id: &str) -> FcpResult<String> {
     ))
 }
 
-fn parent_resource_uri(input: &serde_json::Value) -> FcpResult<String> {
-    let parent = input.get("parent").ok_or(FcpError::InvalidRequest {
-        code: 1003,
-        message: "Missing required field: parent".into(),
-    })?;
-    let mut resource = None;
-    for (field, kind) in [
-        ("page_id", "page"),
-        ("database_id", "database"),
-        ("discussion_id", "discussion"),
-    ] {
-        if parent.get(field).is_some() {
-            if resource.is_some() {
-                return Err(FcpError::InvalidRequest {
-                    code: 1003,
-                    message: "parent must identify exactly one resource".into(),
-                });
-            }
-            resource = Some(resource_uri(kind, require_str(parent, field)?)?);
-        }
-    }
-    if parent.get("workspace").and_then(serde_json::Value::as_bool) == Some(true) {
-        if resource.is_some() {
-            return Err(FcpError::InvalidRequest {
-                code: 1003,
-                message: "parent must identify exactly one resource".into(),
-            });
-        }
-        return Ok("notion://workspace".into());
-    }
-    resource.ok_or(FcpError::InvalidRequest {
-        code: 1003,
-        message: "parent must identify a page, database, discussion, or workspace".into(),
-    })
-}
-
 fn resource_uris_for_operation(
     operation: &str,
     input: &serde_json::Value,
 ) -> FcpResult<Vec<String>> {
     let resource = match operation {
         "notion.create_page" | "notion.create_database" | "notion.add_comment" => {
-            parent_resource_uri(input)?
+            match creation_parent(operation, input)
+                .map_err(|message| FcpError::InvalidRequest {
+                    code: 1003,
+                    message: message.into(),
+                })?
+            {
+                CreationParent::Workspace => "notion://workspace".into(),
+                CreationParent::Object { kind, id } => resource_uri(kind, id)?,
+            }
         }
         "notion.get_page" | "notion.update_page" | "notion.delete_page" => {
             resource_uri("page", require_str(input, "page_id")?)?
@@ -1534,6 +1507,76 @@ mod tests {
             FcpError::External {status_code: Some(429), retryable: false, retry_after: Some(delay), ..}
                 if delay == std::time::Duration::from_secs(7)
         ));
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn create_page_in_data_source_requires_its_scope_and_preserves_provider_body() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{body_json, header, method, path},
+        };
+
+        let id = "F441FF715C2F4AF7A275F587B8CFEB89";
+        let canonical = "f441ff71-5c2f-4af7-a275-f587b8cfeb89";
+        for version in ["2022-06-28", "2026-03-11"] {
+            let provider = MockServer::start().await;
+            let mut connector = NotionConnector::new();
+            connector
+                .handle_configure(json!({
+                    "token":"ntn_test", "api_url":provider.uri(), "notion_version":version
+                }))
+                .await
+                .unwrap();
+            let key = Ed25519SigningKey::generate();
+            negotiate(&mut connector, &key).await;
+            let scoped = |kind: &str| {
+                generate_scoped_token(
+                    &key,
+                    "notion.write",
+                    &["notion.create_page"],
+                    connector.instance_id(),
+                    &fcp_prelude::CapabilityConstraints {
+                        resource_allow: vec![format!("notion://{kind}/{canonical}")],
+                        ..Default::default()
+                    },
+                )
+            };
+            let mut input = json!({
+                "parent":{"data_source_id":id},
+                "properties":{"Name":{"title":[{"text":{"content":"New row"}}]}}
+            });
+            if version == "2026-03-11" {
+                input["parent"]["type"] = json!("data_source_id");
+            }
+            Mock::given(method("POST"))
+                .and(path("/pages"))
+                .and(header("notion-version", version))
+                .and(body_json(input.clone()))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "object":"page","id":"created","parent":input["parent"]
+                })))
+                .expect(1)
+                .mount(&provider)
+                .await;
+
+            let mut request = page_simulation(&scoped("database"));
+            request["operation"] = json!("notion.create_page");
+            request["input"] = input.clone();
+            let denied: SimulateResponse =
+                serde_json::from_value(connector.handle_simulate(request.clone()).await.unwrap())
+                    .unwrap();
+            assert!(!denied.would_succeed);
+            request["type"] = json!("invoke");
+            assert!(connector.handle_invoke(request.clone()).await.is_err());
+
+            request["capability_token"] = json!(scoped("data_source"));
+            request["input"]["parent"]["page_id"] = json!("another-page");
+            assert!(connector.handle_invoke(request.clone()).await.is_err());
+            request["input"] = input;
+            let page = connector.handle_invoke(request).await.unwrap();
+            assert_eq!(page["page"]["id"], "created");
+            provider.verify().await;
+        }
     }
 
     #[fcp_async_core::runtime::test]

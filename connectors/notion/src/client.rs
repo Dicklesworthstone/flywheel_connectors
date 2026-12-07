@@ -368,6 +368,11 @@ impl NotionClient {
 
     /// Create a page.
     pub async fn create_page(&self, body: serde_json::Value) -> NotionResult<Page> {
+        // Public connections may omit the parent when calling the provider directly.
+        if body.get("parent").is_some() {
+            fcp_manifest::notion_parent::creation_parent("notion.create_page", &body)
+                .map_err(|message| NotionError::Validation { message: message.into() })?;
+        }
         let url = format!("{}/pages", self.api_url);
         // NOT replay-safe: POST /pages creates a page.
         let data = self.post(&url, Some(body), false).await?;

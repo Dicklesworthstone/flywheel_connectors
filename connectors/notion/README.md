@@ -214,8 +214,11 @@ Runtime derives resource bindings from the actual validated input for both simul
 | Pages | `notion://page/{page_id}` |
 | Databases and database queries | `notion://database/{database_id}` |
 | Blocks, block children, appends, and comment listing | `notion://block/{block_id}` |
-| Page/database creation and comment creation | The selected parent page, database, discussion (`notion://discussion/{discussion_id}`), or workspace (`notion://workspace`) |
+| Page creation | The selected page, database, data source (`notion://data_source/{data_source_id}`), or workspace (`notion://workspace`) |
+| Database creation and comment creation | The selected parent page, database, discussion (`notion://discussion/{discussion_id}`), or workspace (`notion://workspace`) |
 | Workspace search | `notion://workspace/search` |
+
+To create a row, call `notion.create_page` with `"parent": {"type": "data_source_id", "data_source_id": "<selected source ID>"}` and properties matching that source’s schema. This parent works across Notion API versions. Workspace-level private pages require a public connection or a personal access token and an explicit `{"workspace": true}` parent in FCP.
 
 Each creation parent must identify exactly one resource. UUID IDs are normalized to lowercase, hyphenated form for authorization, so compact or uppercase aliases cannot evade a resource deny; path segments use the same validation and encoding rules as HTTP dispatch. Search covers the currently configured integration's workspace visibility. Configuration changes revoke all prior instance-bound tokens.
 

@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod linear_graphql;
+pub mod notion_parent;
 mod operation_contracts;
 pub use operation_contracts::{
     MAX_DYNAMIC_SCHEMA_BYTES, MAX_SCHEMA_VALIDATION_ERRORS, OperationContractSet,
