@@ -108,6 +108,87 @@ async fn setup_connector() -> CronConnector {
     c
 }
 
+#[fcp_async_core::runtime::test]
+async fn update_schedule_preserves_identity_and_refuses_stale_or_unscoped_edits() {
+    let mut connector = setup_connector().await;
+    let created = invoke(
+        &mut connector,
+        json!({"operation":"cron.schedules.create","input":{
+            "name":"morning","expression":"0 8 * * *","target_operation":"example.read",
+            "payload":{"version":1}
+        }}),
+    )
+    .await
+    .unwrap();
+    let id = created["schedule_id"].as_str().unwrap();
+    let list = json!({"operation":"cron.schedules.list","input":{}});
+    let original = invoke(&mut connector, list.clone()).await.unwrap();
+    let trigger = json!({"operation":"cron.trigger","input":{"schedule_id":id}});
+    invoke(&mut connector, trigger).await.unwrap();
+
+    let op = "cron.schedules.update";
+    let edit = json!({"schedule_id":id,"expected_revision":0,"changes":{
+        "name":"evening","expression":"0 18 * * *","payload":null,"enabled":false
+    }});
+    let wrong = signed(
+        connector.instance_id().as_str(),
+        op,
+        edit.clone(),
+        CapabilityConstraints {
+            resource_allow: vec!["cron:schedule:other".into()],
+            ..Default::default()
+        },
+    );
+    assert!(connector.handle_invoke(wrong).await.is_err());
+    let scoped = signed(
+        connector.instance_id().as_str(),
+        op,
+        edit.clone(),
+        CapabilityConstraints {
+            resource_allow: vec![format!("cron:schedule:{id}")],
+            ..Default::default()
+        },
+    );
+    let result = connector.handle_invoke(scoped).await.unwrap();
+    assert_eq!(result["result"], json!({"schedule_id":id,"revision":1}));
+    assert!(
+        invoke(&mut connector, json!({"operation":op,"input":edit}))
+            .await
+            .is_err()
+    );
+    for changes in [
+        json!({}),
+        json!({"expression":"invalid"}),
+        json!({"id":"wrong"}),
+    ] {
+        let request = json!({"schedule_id":id,"expected_revision":1,"changes":changes});
+        assert!(
+            invoke(&mut connector, json!({"operation":op,"input":request}))
+                .await
+                .is_err()
+        );
+    }
+    let after = invoke(&mut connector, list).await.unwrap();
+    let schedule = &after["schedules"][0];
+    assert_eq!(schedule["id"], id);
+    assert_eq!(
+        schedule["created_at"],
+        original["schedules"][0]["created_at"]
+    );
+    assert_eq!(schedule["revision"], 1);
+    assert_eq!(schedule["target_operation"], "example.read");
+    assert_eq!(schedule["expression"], "0 18 * * *");
+    assert_eq!(schedule["enabled"], false);
+    assert!(schedule.get("payload").is_none());
+    let history = invoke(
+        &mut connector,
+        json!({"operation":"cron.executions.list","input":{"schedule_id":id}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(history["executions"].as_array().unwrap().len(), 1);
+}
+
 // ==========================================================================
 // Lifecycle tests
 // ==========================================================================

@@ -12,8 +12,7 @@ pub type CronResult<T> = Result<T, CronError>;
 
 /// Cron connector errors.
 #[derive(Error, Debug)]
-pub enum CronError {
-    /// Invalid cron expression
+pub enum CronError {    /// Invalid cron expression
     #[error("Invalid cron expression: {expression}")]
     InvalidExpression { expression: String },
 
@@ -24,6 +23,12 @@ pub enum CronError {
     /// Invalid pagination options or an unavailable cursor.
     #[error("Invalid schedule page: {0}")]
     InvalidSchedulePage(&'static str),
+
+    #[error("Invalid schedule edit: {0}")]
+    InvalidEdit(&'static str),
+
+    #[error("Schedule revision changed; read the current definition before editing")]
+    RevisionConflict,
 
     /// The response budget cannot hold the requested list or its first row.
     #[error("Schedule list exceeds available capacity: {0}")]
@@ -55,7 +60,8 @@ impl CronError {
                 code: 1003,
                 message: format!("Invalid cron expression: {expression}"),
             },
-            Self::InvalidOccurrenceQuery(reason) | Self::InvalidSchedulePage(reason) => FcpError::InvalidRequest {
+            Self::RevisionConflict => FcpError::Conflict { message: self.to_string() },
+            Self::InvalidOccurrenceQuery(reason) | Self::InvalidSchedulePage(reason) | Self::InvalidEdit(reason) => FcpError::InvalidRequest {
                 code: 1003,
                 message: (*reason).into(),
             },

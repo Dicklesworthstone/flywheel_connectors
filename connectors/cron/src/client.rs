@@ -94,11 +94,32 @@ impl CronStore {
             target_operation: target_operation.to_string(),
             payload,
             enabled: enabled.unwrap_or(true),
+            revision: 0,
             created_at: Utc::now().to_rfc3339(),
         };
 
         self.schedules.insert(id.clone(), schedule);
         Ok(id)
+    }
+
+    /// Edit the schedule's mutable fields only if its revision is current.
+    ///
+    /// # Errors
+    /// Returns an error for a stale revision, invalid change, missing ID or duplicate name.
+    pub fn update_schedule(
+        &mut self,
+        schedule_id: &str,
+        expected_revision: u64,
+        changes: &serde_json::Map<String, serde_json::Value>,
+    ) -> CronResult<u64> {
+        let current = self.get_schedule(schedule_id)?;
+        let next = current.edited(expected_revision, changes)?;
+        if current.name != next.name && self.schedules.values().any(|s| s.name == next.name) {
+            return Err(CronError::DuplicateName { name: next.name });
+        }
+        let revision = next.revision;
+        self.schedules.insert(schedule_id.to_owned(), next);
+        Ok(revision)
     }
 
     /// Delete a schedule by ID.

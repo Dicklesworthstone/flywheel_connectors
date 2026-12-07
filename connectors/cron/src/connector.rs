@@ -301,7 +301,7 @@ fn encode(value: impl Serialize) -> FcpResult<serde_json::Value> {
 fn resource(operation: &str, input: &serde_json::Value) -> String {
     match (operation, input["schedule_id"].as_str()) {
         (
-            "cron.schedules.delete"
+            "cron.schedules.delete" | "cron.schedules.update"
             | "cron.trigger"
             | "cron.executions.list"
             | "cron.schedules.occurrences",
@@ -617,9 +617,9 @@ impl CronConnector {
     }
 }
 
-enum CatalogEdit {
-    None,
+enum CatalogEdit {    None,
     Create(Schedule),
+    Update(usize, Schedule),
     Delete(usize),
     Trigger(Execution),
 }
@@ -629,6 +629,7 @@ impl CatalogEdit {
         match self {
             Self::None => {}
             Self::Create(schedule) => catalog.schedules.push(schedule),
+            Self::Update(index, schedule) => catalog.schedules[index] = schedule,
             Self::Delete(index) => {
                 catalog.schedules.remove(index);
             }
@@ -761,6 +762,7 @@ impl CronCatalog {
             let change = match &edit {
                 CatalogEdit::None => return Ok(()),
                 CatalogEdit::Create(schedule) => StoreEdit::Create(schedule),
+                CatalogEdit::Update(_, schedule) => StoreEdit::Update(schedule),
                 CatalogEdit::Delete(index) => StoreEdit::Delete(&self.schedules[*index].id),
                 CatalogEdit::Trigger(execution) => StoreEdit::Trigger(execution),
             };
@@ -788,6 +790,7 @@ impl CronCatalog {
                     CatalogEdit::Create(schedule),
                 )
             }
+            "cron.schedules.update" => self.prepare_update(input)?,
             "cron.schedules.delete" => {
                 (json!({}), CatalogEdit::Delete(self.schedule_index(input)?))
             }
@@ -816,6 +819,7 @@ impl CronCatalog {
                 input["expression"].as_str().unwrap_or_default(),
                 input["name"].as_str().unwrap_or_default(),
             ),
+            "cron.schedules.update" => self.prepare_update(input).map(|_| ()),
             "cron.schedules.occurrences" => self
                 .schedule_index(input)
                 .and_then(|_| OccurrenceWindow::parse(input).map(|_| ())),
@@ -981,6 +985,7 @@ impl CronCatalog {
             target_operation: target_operation.into(),
             payload,
             enabled,
+            revision: 0,
             created_at: now,
         };
 
@@ -1006,6 +1011,33 @@ impl CronCatalog {
         }
 
         Ok(())
+    }
+
+    fn prepare_update(
+        &self,
+        input: &serde_json::Value,
+    ) -> Result<(serde_json::Value, CatalogEdit), CronError> {
+        let index = self.schedule_index(input)?;
+        let expected = input["expected_revision"]
+            .as_u64()
+            .ok_or(CronError::InvalidEdit(
+                "expected_revision must be a nonnegative integer",
+            ))?;
+        let changes = input["changes"]
+            .as_object()
+            .ok_or(CronError::InvalidEdit("changes must be an object"))?;
+        let current = &self.schedules[index];
+        let next = current.edited(expected, changes)?;
+        if next.name != current.name && self.schedules.iter().any(|s| s.name == next.name) {
+            return Err(CronError::DuplicateName { name: next.name });
+        }
+        let receipt = json!({ "schedule_id": next.id, "revision": next.revision });
+        let edit = if next.revision == current.revision {
+            CatalogEdit::None
+        } else {
+            CatalogEdit::Update(index, next)
+        };
+        Ok((receipt, edit))
     }
 
     fn schedule_index(&self, input: &serde_json::Value) -> Result<usize, CronError> {
@@ -1219,7 +1251,7 @@ fn op_info(
         description: None,
         rate_limit: None,
         requires_approval: Some(match id {
-            "cron.schedules.create" | "cron.trigger" => ApprovalMode::Policy,
+            "cron.schedules.create" | "cron.schedules.update" | "cron.trigger" => ApprovalMode::Policy,
             "cron.schedules.delete" => ApprovalMode::Interactive,
             _ => ApprovalMode::None,
         }),
@@ -1298,6 +1330,7 @@ fn operations_info() -> Vec<OperationInfo> {
                             "target_operation": { "type": "string" },
                             "payload": { "type": "object" },
                             "enabled": { "type": "boolean" },
+                            "revision": { "type": "integer", "minimum": 0 },
                             "created_at": { "type": "string", "format": "date-time" }
                         }
                     },
@@ -1352,6 +1385,31 @@ fn operations_info() -> Vec<OperationInfo> {
                     CapabilityId::from_static("cron.schedules.list"),
                     CapabilityId::from_static("cron.schedules.delete"),
                 ],
+            },
+        ),
+        op_info(
+            "cron.schedules.update",
+            "Edit a stored schedule at its expected revision",
+            json!({"type":"object","additionalProperties":false,"required":["schedule_id","expected_revision","changes"],
+                "properties":{
+                    "schedule_id":{"type":"string","minLength":1},"expected_revision":{"type":"integer","minimum":0},
+                    "changes":{"type":"object","additionalProperties":false,"minProperties":1,"properties":{
+                        "name":{"type":"string","minLength":1},"expression":{"type":"string","minLength":1},
+                        "target_operation":{"type":"string","minLength":1},"payload":{"type":["object","null"]},"enabled":{"type":"boolean"}
+                    }}
+                }}),
+            json!({"type":"object","required":["schedule_id","revision"],"properties":{
+                "schedule_id":{"type":"string"},"revision":{"type":"integer","minimum":0}
+            }}),
+            "cron.schedules.write",
+            RiskLevel::Medium,
+            SafetyTier::Risky,
+            IdempotencyClass::Strict,
+            AgentHint {
+                when_to_use: "Change timing, enabled state, name, or target metadata while retaining schedule identity and history.".into(),
+                common_mistakes: vec!["Read the current revision before editing; an omitted stored revision means zero.".into()],
+                examples: vec![r#"{"schedule_id":"sched_abc123","expected_revision":0,"changes":{"enabled":false}}"#.into()],
+                related: vec![CapabilityId::from_static("cron.schedules.list")],
             },
         ),
         op_info(
@@ -1772,9 +1830,9 @@ mod tests {
     // -- Operations info --
 
     #[test]
-    fn operations_info_has_6_operations() {
+    fn operations_info_has_7_operations() {
         let ops = operations_info();
-        assert_eq!(ops.len(), 6);
+        assert_eq!(ops.len(), 7);
     }
 
     #[test]

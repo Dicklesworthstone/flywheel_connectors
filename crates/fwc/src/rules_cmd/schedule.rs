@@ -86,7 +86,14 @@ pub(crate) struct ScheduleDefinition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) payload: Option<Value>,
     pub(crate) enabled: bool,
+    // Omit the original version to preserve existing pinned consumer digests.
+    #[serde(default, skip_serializing_if = "zero_revision")]
+    pub(crate) revision: u64,
     pub(crate) created_at: String,
+}
+
+fn zero_revision(revision: &u64) -> bool {
+    *revision == 0
 }
 
 impl ScheduleDefinition {
@@ -905,6 +912,7 @@ mod tests {
                 target_operation: "private.target_hint".into(),
                 payload: Some(json!({"query":"private-scheduled-input"})),
                 enabled: true,
+                revision: 0,
                 created_at: (after - Duration::days(1)).to_rfc3339(),
             },
             times: (1..=5).map(|n| after + Duration::minutes(n)).collect(),
@@ -1159,6 +1167,7 @@ mod tests {
             "payload",
             "created",
             "enabled",
+            "revision",
             "host",
             "zone",
             "schedule",
@@ -1177,6 +1186,7 @@ mod tests {
                 "payload" => source.definition.payload = Some(json!({"query":"changed"})),
                 "created" => source.definition.created_at = after.to_rfc3339(),
                 "enabled" => source.definition.enabled = false,
+                "revision" => source.definition.revision += 1,
                 "host" => {
                     source.scope.host = "http://127.0.0.1:9999".into();
                     executor.scope.host.clone_from(&source.scope.host);

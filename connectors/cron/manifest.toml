@@ -5,7 +5,7 @@ min_mesh_version = "2.0.0"
 min_protocol = "fcp2-sym/2.0"
 protocol_features = []
 max_datagram_bytes = 65000
-interface_hash = "blake3-256:fcp.interface.v2:bb1eeaff9e319c2687be72869f5179abe174f41318724fbf75bd0e0247bd2d12"
+interface_hash = "blake3-256:fcp.interface.v2:62a4e1784f45d83209614e7c4b3b7efe517f2da513bb4eff343880f018b3ae4f"
 
 [connector]
 id = "fcp.cron"
@@ -173,6 +173,67 @@ related = [
     "cron.schedules.list",
     "cron.schedules.delete",
 ]
+
+[provides.operations."cron.schedules.update"]
+description = "Edit a stored schedule at its expected revision"
+capability = "cron.schedules.write"
+risk_level = "medium"
+safety_tier = "risky"
+requires_approval = "policy"
+idempotency = "strict"
+
+[provides.operations."cron.schedules.update".input_schema]
+type = "object"
+required = ["schedule_id", "expected_revision", "changes"]
+additionalProperties = false
+
+[provides.operations."cron.schedules.update".input_schema.properties]
+schedule_id = { type = "string", minLength = 1 }
+expected_revision = { type = "integer", minimum = 0 }
+
+[provides.operations."cron.schedules.update".input_schema.properties.changes]
+type = "object"
+minProperties = 1
+additionalProperties = false
+
+[provides.operations."cron.schedules.update".input_schema.properties.changes.properties]
+name = { type = "string", minLength = 1 }
+expression = { type = "string", minLength = 1 }
+target_operation = { type = "string", minLength = 1 }
+payload = { type = ["object", "null"] }
+enabled = { type = "boolean" }
+
+[provides.operations."cron.schedules.update".output_schema]
+type = "object"
+required = ["schedule_id", "revision"]
+
+[provides.operations."cron.schedules.update".output_schema.properties]
+schedule_id = { type = "string" }
+revision = { type = "integer", minimum = 0 }
+
+[provides.operations."cron.schedules.update".network_constraints]
+host_allow = ["localhost.localdomain"]
+port_allow = [443]
+ip_allow = []
+cidr_deny = []
+deny_localhost = false
+deny_private_ranges = false
+deny_tailnet_ranges = true
+require_sni = false
+spki_pins = []
+deny_ip_literals = false
+require_host_canonicalization = false
+dns_max_ips = 1
+max_redirects = 0
+connect_timeout_ms = 5000
+total_timeout_ms = 10000
+max_response_bytes = 1048576
+
+[provides.operations."cron.schedules.update".ai_hints]
+when_to_use = "Change timing, enabled state, name, or target metadata while retaining schedule identity and history."
+common_mistakes = ["Read the current revision before editing; an omitted stored revision means zero."]
+examples = ['{"schedule_id":"sched_abc123","expected_revision":0,"changes":{"enabled":false}}']
+related = ["cron.schedules.list"]
 
 [provides.operations."cron.schedules.delete"]
 description = "Delete a cron schedule"
@@ -355,6 +416,10 @@ type = "boolean"
 type = "string"
 format = "date-time"
 
+[provides.operations."cron.schedules.occurrences".output_schema.properties.schedule.properties.revision]
+type = "integer"
+minimum = 0
+
 [provides.operations."cron.schedules.occurrences".output_schema.properties.occurrences]
 type = "array"
 maxItems = 100
@@ -476,4 +541,5 @@ scope = "instance"
 "cron.trigger" = ["cron.schedules.write"]
 "cron.executions.list" = ["cron.executions.read"]
 "cron.schedules.create" = ["cron.schedules.write"]
+"cron.schedules.update" = ["cron.schedules.write"]
 "cron.schedules.delete" = ["cron.schedules.write"]

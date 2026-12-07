@@ -25,6 +25,20 @@ For example, with `0 9 * * MON-FRI`, the window from `2026-01-01T09:00:00Z` thro
 
 ## Executing scheduled rules
 
+`cron.schedules.update` edits an existing schedule by ID. It accepts a write
+grant scoped to `cron:schedule:{schedule_id}`. Read the current revision from
+the schedule list or an occurrence response with `include_schedule: true`. An
+omitted revision means zero. For example, to change the timing of an unedited
+schedule, send `{"schedule_id":"sched_abc123","expected_revision":0,"changes":{"expression":"0 9 * * MON-FRI"}}`.
+
+The edit preserves the ID, creation time, list position, and execution history.
+Omitted fields keep their values. Set `payload` to `null` to clear it, or
+`enabled` to `false` to stop reporting occurrences. A real change advances
+the revision. A stale revision returns a conflict. Existing rule consumers
+pin the exact definition and stop on a revision change, even if the old timing
+is later restored. Start a new consumer with an explicit `--after` for the
+edited schedule. Manual trigger recording remains available on disabled schedules.
+
 The [scheduled rule runner](../../README.md#scheduled-rules-from-cron) connects
 this occurrence API to actual host-admitted actions. `fwc rules schedule`
 processes one bounded due page; `fwc rules watch schedule` polls in a bounded
@@ -46,6 +60,7 @@ The current crate exposes these operations:
 - `cron.schedules.list`
 - `cron.schedules.occurrences`
 - `cron.schedules.create`
+- `cron.schedules.update`
 - `cron.schedules.delete`
 - `cron.trigger`
 - `cron.executions.list`

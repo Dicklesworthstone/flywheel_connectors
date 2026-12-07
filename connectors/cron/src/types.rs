@@ -18,8 +18,81 @@ pub struct Schedule {
     pub payload: Option<serde_json::Value>,
     /// Whether the schedule is enabled.
     pub enabled: bool,
+    /// Definition version. Original schedules omit revision zero on the wire.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub revision: u64,
     /// ISO 8601 creation timestamp.
     pub created_at: String,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+impl Schedule {
+    /// Apply a compare-and-set edit without changing identity or creation time.
+    pub(crate) fn edited(
+        &self,
+        expected_revision: u64,
+        changes: &serde_json::Map<String, serde_json::Value>,
+    ) -> crate::error::CronResult<Self> {
+        use crate::error::CronError;
+
+        if expected_revision != self.revision {
+            return Err(CronError::RevisionConflict);
+        }
+        if changes.is_empty() {
+            return Err(CronError::InvalidEdit(
+                "changes must contain at least one field",
+            ));
+        }
+        let mut next = self.clone();
+        for (key, value) in changes {
+            let text = || {
+                value
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or(CronError::InvalidEdit(
+                        "schedule text fields must be nonempty strings",
+                    ))
+            };
+            match key.as_str() {
+                "name" => next.name = text()?.to_owned(),
+                "target_operation" => next.target_operation = text()?.to_owned(),
+                "expression" => {
+                    let expression = text()?;
+                    if !validate_cron_expression(expression) {
+                        return Err(CronError::InvalidExpression {
+                            expression: expression.to_owned(),
+                        });
+                    }
+                    next.expression = expression.to_owned();
+                }
+                "enabled" => {
+                    next.enabled = value
+                        .as_bool()
+                        .ok_or(CronError::InvalidEdit("enabled must be boolean"))?
+                }
+                "payload" if value.is_null() => next.payload = None,
+                "payload" if value.is_object() => next.payload = Some(value.clone()),
+                "payload" => {
+                    return Err(CronError::InvalidEdit("payload must be an object or null"));
+                }
+                _ => {
+                    return Err(CronError::InvalidEdit(
+                        "unknown or immutable schedule field",
+                    ));
+                }
+            }
+        }
+        if next != *self {
+            next.revision = self
+                .revision
+                .checked_add(1)
+                .ok_or(CronError::InvalidEdit("schedule revision exhausted"))?;
+        }
+        Ok(next)
+    }
 }
 
 /// An execution record.
@@ -59,6 +132,7 @@ mod tests {
             target_operation: "slack.channels.list".into(),
             payload: Some(json!({"channel": "general"})),
             enabled: true,
+            revision: 0,
             created_at: "2026-03-05T12:00:00Z".into(),
         };
         let v = serde_json::to_value(&s).unwrap();
@@ -83,6 +157,7 @@ mod tests {
             target_operation: "backup.run".into(),
             payload: None,
             enabled: true,
+            revision: 0,
             created_at: "2026-03-05T00:00:00Z".into(),
         };
         let v = serde_json::to_value(&s).unwrap();
@@ -132,10 +207,52 @@ mod tests {
             target_operation: "op.a".into(),
             payload: None,
             enabled: true,
+            revision: 0,
             created_at: "2026-01-01T00:00:00Z".into(),
         };
         let s2 = s1.clone();
         assert_eq!(s1, s2);
+    }
+
+    #[test]
+    fn edits_are_guarded_and_reverting_a_change_still_advances_the_revision() {
+        use crate::error::CronError;
+        let original: Schedule = serde_json::from_value(json!({
+            "id":"s1","name":"daily","expression":"0 8 * * *","target_operation":"example.read",
+            "enabled":true,"created_at":"2026-03-01T00:00:00Z"
+        }))
+        .unwrap();
+        let paused = original
+            .edited(0, json!({"enabled":false}).as_object().unwrap())
+            .unwrap();
+        let unchanged = paused
+            .edited(1, json!({"enabled":false}).as_object().unwrap())
+            .unwrap();
+        assert_eq!(unchanged, paused);
+        assert!(matches!(
+            paused.edited(0, json!({"enabled":true}).as_object().unwrap()),
+            Err(CronError::RevisionConflict)
+        ));
+        let restored = paused
+            .edited(1, json!({"enabled":true}).as_object().unwrap())
+            .unwrap();
+        assert_eq!(restored.revision, 2);
+        assert_eq!(restored.id, original.id);
+        assert!(
+            serde_json::to_value(original)
+                .unwrap()
+                .get("revision")
+                .is_none()
+        );
+        for bad in [
+            json!({}),
+            json!({"enabled":null}),
+            json!({"payload":false}),
+            json!({"id":"s2"}),
+            json!({"expression":"bad"}),
+        ] {
+            assert!(restored.edited(2, bad.as_object().unwrap()).is_err());
+        }
     }
 
     #[test]
@@ -147,6 +264,7 @@ mod tests {
             target_operation: "op.a".into(),
             payload: Some(json!({"x": 1})),
             enabled: true,
+            revision: 0,
             created_at: "2026-01-01T00:00:00Z".into(),
         };
         let s2 = s1.clone();
@@ -163,6 +281,7 @@ mod tests {
             target_operation: "op.test".into(),
             payload: None,
             enabled: true,
+            revision: 0,
             created_at: "2026-01-01T00:00:00Z".into(),
         };
         let debug = format!("{s:?}");
@@ -350,6 +469,7 @@ mod tests {
             target_operation: "op.a".into(),
             payload: None,
             enabled: true,
+            revision: 0,
             created_at: "2026-01-01T00:00:00Z".into(),
         };
         let mut s2 = s1.clone();
@@ -366,6 +486,7 @@ mod tests {
             target_operation: "op.a".into(),
             payload: None,
             enabled: true,
+            revision: 0,
             created_at: "2026-01-01T00:00:00Z".into(),
         };
         let mut s2 = s1.clone();
@@ -382,6 +503,7 @@ mod tests {
             target_operation: "op.sync".into(),
             payload: Some(json!({"key": "val"})),
             enabled: true,
+            revision: 0,
             created_at: "2026-01-01T00:00:00Z".into(),
         };
         let json_str = serde_json::to_string(&s).unwrap();
@@ -443,6 +565,7 @@ mod tests {
             target_operation: "op.sync".into(),
             payload: Some(payload.clone()),
             enabled: true,
+            revision: 0,
             created_at: "2026-01-01T00:00:00Z".into(),
         };
         let v = serde_json::to_value(&s).unwrap();

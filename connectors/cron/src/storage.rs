@@ -67,9 +67,9 @@ pub(crate) struct CatalogCheckpoint {
     pub(crate) digest_sha256: String,
 }
 
-pub(crate) enum StoreEdit<'a> {
-    None,
+pub(crate) enum StoreEdit<'a> {    None,
     Create(&'a Schedule),
+    Update(&'a Schedule),
     Delete(&'a str),
     Trigger(&'a Execution),
 }
@@ -565,15 +565,20 @@ impl SqliteStore {
                 .schedule_count
                 .checked_sub(1)
                 .ok_or_else(invalid_database)?,
-            StoreEdit::None | StoreEdit::Trigger(_) => self.schedule_count,
+            StoreEdit::None | StoreEdit::Update(_) | StoreEdit::Trigger(_) => self.schedule_count,
         };
         let record = match edit {
-            StoreEdit::Create(schedule) => Some(encode(schedule)?),
+            StoreEdit::Create(schedule) | StoreEdit::Update(schedule) => Some(encode(schedule)?),
             StoreEdit::Trigger(execution) => Some(encode(execution)?),
             _ => None,
         };
         let added_cost = record.as_deref().map_or(0, record_cost);
-        let deleted_cost = if let StoreEdit::Delete(id) = edit {
+        let replaced_id = match edit {
+            StoreEdit::Delete(id) => Some(id),
+            StoreEdit::Update(schedule) => Some(schedule.id.as_str()),
+            _ => None,
+        };
+        let deleted_cost = if let Some(id) = replaced_id {
             let cost: i64 = self
                 .connection
                 .query_row("SELECT cost FROM cron_schedules WHERE id=?1", [id], |r| {
@@ -613,6 +618,12 @@ impl SqliteStore {
             StoreEdit::Create(s) => {
                 tx.execute("INSERT INTO cron_schedules(id,name,cost,record) VALUES(?1,?2,?3,?4)",
                     params![s.id, s.name, stored_cost, record]).map_err(db_error)?;
+            }
+            StoreEdit::Update(s) => {
+                if tx.execute("UPDATE cron_schedules SET name=?2,cost=?3,record=?4 WHERE id=?1",
+                    params![s.id, s.name, stored_cost, record]).map_err(db_error)? != 1 {
+                    return Err(invalid_database());
+                }
             }
             StoreEdit::Delete(id) => {
                 if tx.execute("DELETE FROM cron_schedules WHERE id=?1", [id]).map_err(db_error)? != 1 {
@@ -917,8 +928,45 @@ mod tests {
             target_operation: "example.run".into(),
             payload: Some(serde_json::json!({"x":1})),
             enabled: true,
+            revision: 0,
             created_at: "2026-01-01T00:00:00Z".into(),
         }
+    }
+
+    #[test]
+    fn edited_definition_and_execution_history_survive_reopen_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cron.sqlite3");
+        let (mut store, _) = SqliteStore::open(&path).unwrap();
+        let first = schedule();
+        let second = Schedule {
+            id: "s2".into(),
+            name: "other".into(),
+            ..first.clone()
+        };
+        let seq = Some(3);
+        store.commit(seq, StoreEdit::Create(&first), 5).unwrap();
+        store.commit(seq, StoreEdit::Create(&second), 5).unwrap();
+        let history = execution("e1", &first);
+        store.commit(seq, StoreEdit::Trigger(&history), 5).unwrap();
+        let original_cost = store.catalog_cost;
+        let edits = serde_json::json!({"name":"amended","payload":{"long":"x".repeat(512)}});
+        let next = first.edited(0, edits.as_object().unwrap()).unwrap();
+        store.commit(seq, StoreEdit::Update(&next), 5).unwrap();
+        assert!(store.catalog_cost > original_cost);
+        let checkpoint = store.handoff_checkpoint().unwrap();
+        drop(store);
+        let (mut reopened, snapshot) = SqliteStore::open(&path).unwrap();
+        assert_eq!(snapshot.schedules, [next.clone(), second]);
+        assert_eq!(snapshot.executions.front(), Some(&history));
+        assert_eq!(reopened.handoff_checkpoint().unwrap(), checkpoint);
+        let cleared = next
+            .edited(1, serde_json::json!({"payload":null}).as_object().unwrap())
+            .unwrap();
+        reopened
+            .commit(seq, StoreEdit::Update(&cleared), 5)
+            .unwrap();
+        assert!(reopened.catalog_cost < original_cost);
     }
 
     #[test]
