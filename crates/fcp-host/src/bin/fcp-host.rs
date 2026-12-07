@@ -180,6 +180,9 @@ mod egress_authority;
 mod egress_dns;
 #[path = "fcp-host/egress_oauth.rs"]
 mod egress_oauth;
+#[cfg(unix)]
+#[path = "fcp-host/egress_socket.rs"]
+mod egress_socket;
 #[path = "fcp-host/event_follow.rs"]
 mod event_follow;
 #[path = "fcp-host/guarded_invoke.rs"]
@@ -7380,7 +7383,7 @@ async fn serve_tcp(
     app: Router,
     mut shutdown_rx: fcp_async_core::channel::watch::Receiver<bool>,
 ) -> HostResult<()> {
-    loop {
+    while !*shutdown_rx.borrow() {
         let accept = listener.accept();
         let shutdown = shutdown_rx.changed();
         let mut accept = pin!(accept);
@@ -7416,7 +7419,7 @@ async fn serve_unix(
     app: Router,
     mut shutdown_rx: fcp_async_core::channel::watch::Receiver<bool>,
 ) -> HostResult<()> {
-    loop {
+    while !*shutdown_rx.borrow() {
         let accept = listener.accept();
         let shutdown = shutdown_rx.changed();
         let mut accept = pin!(accept);
@@ -7569,6 +7572,7 @@ Usage:
 
 Startup configuration is supplied via environment variables:
   FCP_HOST_BIND
+  FCP_HOST_EGRESS_SOCKET (optional Unix socket for connector egress callbacks)
   FCP_HOST_CONNECTORS or FCP_HOST_CONNECTORS_FILE
   FCP_HOST_LIFECYCLE_STATE_FILE
   FCP_HOST_INVOCATION_RESULTS_DIR (opt-in private response recovery; 24-hour retention)
@@ -11007,6 +11011,18 @@ fn legacy_webhook_routes_with_intake(intake: mesh_forward_intake::Intake) -> Rou
 
 async fn async_main(telemetry_config: TelemetryConfig) -> HostResult<()> {
     let bind_target = resolve_bind_target()?;
+    let callback_path = read_optional_env_string("FCP_HOST_EGRESS_SOCKET")?;
+    #[cfg(unix)]
+    let callback_listener = match callback_path {
+        Some(path) => Some(egress_socket::bind(&path).await?),
+        None => None,
+    };
+    #[cfg(not(unix))]
+    if callback_path.is_some() {
+        return Err(HostError::InvalidFilter(
+            "FCP_HOST_EGRESS_SOCKET requires Unix domain socket support".into(),
+        ));
+    }
     let webhook_ingress_config = webhook_ingress::from_env()?;
     let deployment_evidence = deployment_evidence::from_env()?.map(Arc::new);
     let runtime_revocation = fcp_host::RuntimeRevocationService::from_env()?.map(Arc::new);
@@ -11384,6 +11400,13 @@ async fn async_main(telemetry_config: TelemetryConfig) -> HostResult<()> {
             admin_auth_middleware,
         ));
 
+    // Cloning the egress router shares the HTTP/TCP intake reservations
+    // across listeners. The callback socket receives only these routes.
+    let egress_routes = host_egress_routes();
+    #[cfg(unix)]
+    let callback = callback_listener.map(|listener| {
+        (listener, egress_routes.clone().with_state(Arc::clone(&state)))
+    });
     let app = Router::new()
         .merge(webhook_ingress::routes(
             Arc::clone(&state),
@@ -11404,7 +11427,7 @@ async fn async_main(telemetry_config: TelemetryConfig) -> HostResult<()> {
         .route("/rpc/introspect/{connector_id}", get(introspect_handler))
         .merge(local_invocation_routes())
         .merge(native_events::routes(Arc::clone(&state)))
-        .merge(host_egress_routes())
+        .merge(egress_routes)
         // /rpc/cancel and /rpc/operations/cancel moved into
         // protected_routes (br-71lku — see comment there). Public
         // owner-scoped self-cancel now lives at /rpc/cancel-self and
@@ -11450,7 +11473,7 @@ async fn async_main(telemetry_config: TelemetryConfig) -> HostResult<()> {
         HostError::Unavailable(format!("signal handler task admission failed: {error}"))
     })?;
 
-    let serve_result = async {
+    let primary = async {
         match bind_target {
             BindTarget::Tcp(addr) => {
                 let listener = TcpListener::bind(addr)
@@ -11473,14 +11496,22 @@ async fn async_main(telemetry_config: TelemetryConfig) -> HostResult<()> {
                 serve_unix(listener, app, shutdown_rx).await
             }
         }
-    }
-    .await;
-
-    state.invoke_jobs.stop_accepting();
-    let drain_result = state
-        .invoke_jobs
-        .shutdown(invoke_jobs::SHUTDOWN_GRACE)
-        .await;
+    };
+    let serve_and_drain = async {
+        let served = primary.await;
+        state.invoke_jobs.stop_accepting();
+        let drained = state.invoke_jobs.shutdown(invoke_jobs::SHUTDOWN_GRACE).await;
+        served.and(drained)
+    };
+    #[cfg(unix)]
+    let serve_result = match callback {
+        Some((listener, routes)) => {
+            egress_socket::serve_during(listener, routes, serve_and_drain).await
+        }
+        None => serve_and_drain.await,
+    };
+    #[cfg(not(unix))]
+    let serve_result = serve_and_drain.await;
     // Cleanup is unconditional: a listener failure or an invocation-drain
     // timeout must not skip cooperative child shutdown. Preserve the original
     // serving/draining failure after reporting every retirement failure.
@@ -11496,7 +11527,6 @@ async fn async_main(telemetry_config: TelemetryConfig) -> HostResult<()> {
         );
     }
     serve_result?;
-    drain_result?;
     retirement_result?;
     tracing::info!(event = "host_shutdown_complete", "fcp-host exiting cleanly");
     Ok(())

@@ -2438,6 +2438,10 @@ pressure into additional burst credit.
 
 ### Egress Proxy
 
+On Unix, `FCP_HOST_EGRESS_SOCKET` binds a second host listener dedicated to `POST /rpc/egress/http` and `POST /rpc/egress/tcp`. Give it an absolute socket path in an existing directory owned by the host user with mode `0700`. For example, create a private runtime directory and set `FCP_HOST_EGRESS_SOCKET=/run/user/1000/fcp/egress.sock` on the host. Set `host_egress_proxy_url` or `FCP_HOST_EGRESS_PROXY_URL` to that same path on the connector. `FCP_HOST_BIND` continues to serve the operator API.
+
+Both listeners share the egress request limit. Calls require a live invocation permit, and previously admitted work can continue to use the callback socket during shutdown drain. The host sets the socket mode to `0600` and refuses occupied paths. Strict native launch still requires a working OS sandbox handoff.
+
 ```
 Connector ──HTTP request──> Egress Proxy
                               │
