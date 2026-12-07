@@ -47,7 +47,8 @@ Important runtime truths the contract preserves:
   - `token`
   - `credential_id`
 - Direct token mode sends `Authorization: Bearer <token>`.
-- `credential_id` mode sends `X-FCP-Credential-ID` and expects host egress policy to inject real secret material.
+- In `credential_id` mode, all 16 operations send the credential reference and signed invocation to the host's `/rpc/egress/http` endpoint. Set `host_egress_proxy_url` in connector configuration or supply `FCP_HOST_EGRESS_PROXY_URL` at launch. The host must authorize the reference and issue a dispatch permit before it injects the provider credential.
+- Stock `fcp-host` currently denies native proxy-only startup because its process runner cannot yet isolate direct sockets while admitting the host callback. An endpoint alone cannot satisfy that launch requirement.
 - `credential_id` must be a valid UUID.
 - Default runtime API URL is `https://api.notion.com/v1`.
 - Direct token mode accepts only `https://api.notion.com` or loopback test URLs.
@@ -58,10 +59,10 @@ Important runtime truths the contract preserves:
 - Runtime request timeout is 30 seconds.
 - Runtime request-context timeout is 30 seconds.
 - The client uses the shared retry loop with `max_retries = 2`.
-- `health()` returns a canonical `HealthSnapshot` with the real instance ID, configured/handshaken state, zone, session, uptime, and counters. Readiness requires configuration and a successful handshake. It does not perform a live Notion probe.
+- `health()` returns a canonical `HealthSnapshot` with the real instance ID, configured/handshaken state, zone, session, uptime, and counters. Readiness requires configuration, a successful handshake, and a configured host callback in credential-reference mode.
 - `doctor()` performs local configuration and credential-injection checks only. It does not call Notion.
 - `self_check()` performs a live `POST /search` probe only in direct-token mode.
-- `credential_id` self-check reports degraded `credential_injection_required` and skips a live probe.
+- A credential-backed self-check reports `credential_injection_required` when the callback is missing and `invocation_required` when configured. A signed invocation exercises the provider connection.
 - Runtime `invoke` requires a complete `InvokeRequest`: `type: "invoke"`, a nonempty string `id`, `connector_id: "fcp.notion"`, `zone_id`, `operation`, `input`, and a bound `capability_token`.
 - Runtime input and output schemas, operation metadata, and approval modes come from the bundled manifest. Input is checked before admission; successful output is checked before release.
 - Runtime `invoke` verifies the negotiated capability class, signed operation, connector, zone, actual instance, and input-derived resource scopes. Shared session admission enforces signed call and complete FCP-message byte budgets and idempotency-key scope.

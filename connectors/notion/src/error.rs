@@ -9,6 +9,12 @@ use fcp_sdk::ConnectorErrorMapping;
 /// Notion API error.
 #[derive(Debug, thiserror::Error)]
 pub enum NotionError {
+    #[error("Host egress did not confirm the Notion request outcome")]
+    HostEgress,
+
+    #[error("Notion rejected the write with HTTP 429; retry after {retry_after_ms}ms")]
+    HostWriteRateLimited { retry_after_ms: u64 },
+
     #[error("HTTP error: {0}")]
     Http(#[from] reqwest::Error),
 
@@ -43,7 +49,9 @@ impl NotionError {
         match self {
             Self::Http(_) | Self::RateLimited { .. } => true,
             Self::Api { status_code, .. } => matches!(status_code, Some(500..=599 | 429)),
-            Self::Json(_)
+            Self::HostEgress
+            | Self::HostWriteRateLimited { .. }
+            | Self::Json(_)
             | Self::Unauthorized
             | Self::NotFound { .. }
             | Self::Validation { .. } => false,
@@ -54,7 +62,10 @@ impl NotionError {
     #[must_use]
     pub const fn retry_after(&self) -> Option<Duration> {
         match self {
-            Self::RateLimited { retry_after_ms } => Some(Duration::from_millis(*retry_after_ms)),
+            Self::RateLimited { retry_after_ms }
+            | Self::HostWriteRateLimited { retry_after_ms } => {
+                Some(Duration::from_millis(*retry_after_ms))
+            }
             _ => None,
         }
     }
@@ -63,6 +74,20 @@ impl NotionError {
     #[must_use]
     pub fn to_fcp_error(&self) -> FcpError {
         match self {
+            Self::HostEgress => FcpError::External {
+                service: "notion".into(),
+                message: self.to_string(),
+                status_code: None,
+                retryable: false,
+                retry_after: None,
+            },
+            Self::HostWriteRateLimited { .. } => FcpError::External {
+                service: "notion".into(),
+                message: self.to_string(),
+                status_code: Some(429),
+                retryable: false,
+                retry_after: self.retry_after(),
+            },
             Self::Http(e) => FcpError::External {
                 service: "notion".into(),
                 message: e.to_string(),

@@ -288,12 +288,14 @@ impl NotionConnector {
         self.clear_configuration();
         let config = NotionConfig::from_params(&params)?;
 
-        let client =
+        let mut client =
             NotionClient::new_with_version(config.auth.clone(), config.notion_version.as_deref())
                 .map_err(|e| FcpError::Internal {
                     message: format!("Failed to create HTTP client: {e}"),
                 })?
                 .with_api_url(&config.api_url);
+        client
+            .configure_host_egress(optional_nonempty_string(&params, "host_egress_proxy_url")?)?;
 
         info!(auth = %config.auth.redacted_label(), "Notion connector configured");
 
@@ -355,7 +357,11 @@ impl NotionConnector {
                 .as_ref()
                 .is_some_and(StandaloneSession::is_established);
         let metrics = self.base.metrics();
-        let mut health = if handshaken {
+        let missing_proxy = self.config.as_ref().is_some_and(|c| c.auth.is_secretless())
+            && !self.client.as_ref().is_some_and(NotionClient::has_proxy);
+        let mut health = if missing_proxy {
+            HealthSnapshot::degraded("credential_id requires a host egress proxy")
+        } else if handshaken {
             HealthSnapshot::ready()
         } else if configured {
             HealthSnapshot::degraded("handshake required")
@@ -491,10 +497,15 @@ impl NotionConnector {
         // 7. Credential injection
         if let Some(config) = &self.config {
             if config.auth.is_secretless() {
+                let configured = self.client.as_ref().is_some_and(NotionClient::has_proxy);
                 checks.push(DoctorCheck {
                     name: "credential_injection".into(),
-                    status: DoctorStatus::Healthy,
-                    message: "Secretless mode – egress proxy will inject credentials".into(),
+                    status: if configured { DoctorStatus::Healthy } else { DoctorStatus::Degraded },
+                    message: if configured {
+                        "Secretless host callback configured; injection requires an admitted invocation"
+                    } else {
+                        "Secretless mode requires host_egress_proxy_url or FCP_HOST_EGRESS_PROXY_URL"
+                    }.into(),
                 });
             } else {
                 checks.push(DoctorCheck {
@@ -543,8 +554,16 @@ impl NotionConnector {
         if let Some(config) = &self.config {
             if config.auth.is_secretless() {
                 let report = SelfCheckReport::degraded(
-                    "credential_injection_required",
-                    "Configured with credential_id; egress proxy injection required for checks",
+                    if client.has_proxy() {
+                        "invocation_required"
+                    } else {
+                        "credential_injection_required"
+                    },
+                    if client.has_proxy() {
+                        "Host callback configured; an admitted invocation is required to verify provider access"
+                    } else {
+                        "Configure a host egress proxy to use credential_id"
+                    },
                 );
                 return serde_json::to_value(report).map_err(|e| FcpError::Internal {
                     message: format!("Failed to serialize self-check report: {e}"),
@@ -688,9 +707,46 @@ impl NotionConnector {
             .as_ref()
             .ok_or(FcpError::NotHandshaken)?
             .admit_bounded(&request, &resources, MAX_INVOKE_RESPONSE_BYTES)?;
-        let operation = request.operation.as_str();
-        let input = request.input;
-        let result = match operation {
+        let client = self
+            .client
+            .as_ref()
+            .ok_or(FcpError::NotConfigured)?
+            .for_invocation(&request);
+        let result = match client {
+            Ok(client) => {
+                client
+                    .dispatch(request.operation.as_str(), request.input)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        let response = match &result {
+            Ok(value) => InvokeResponse::ok(request.id.clone(), value.clone()),
+            Err(error) => InvokeResponse::error(request.id.clone(), error.clone()),
+        };
+        operation_contracts()?.validate_response(&request.operation, &request.id, &response)?;
+        witness.finish_response(&response)?;
+        result
+    }
+
+    /// Handle shutdown.
+    pub async fn handle_shutdown(
+        &mut self,
+        _params: serde_json::Value,
+    ) -> FcpResult<serde_json::Value> {
+        self.clear_configuration();
+        info!("Notion connector shutting down");
+        Ok(json!({ "status": "shutdown" }))
+    }
+}
+
+impl NotionClient {
+    async fn dispatch(
+        &self,
+        operation: &str,
+        input: serde_json::Value,
+    ) -> FcpResult<serde_json::Value> {
+        match operation {
             "notion.create_page" => self.invoke_create_page(input).await,
             "notion.get_page" => self.invoke_get_page(input).await,
             "notion.update_page" => self.invoke_update_page(input).await,
@@ -710,21 +766,12 @@ impl NotionConnector {
             _ => Err(FcpError::OperationNotGranted {
                 operation: operation.into(),
             }),
-        };
-        let response = match &result {
-            Ok(value) => InvokeResponse::ok(request.id.clone(), value.clone()),
-            Err(error) => InvokeResponse::error(request.id.clone(), error.clone()),
-        };
-        operation_contracts()?.validate_response(&request.operation, &request.id, &response)?;
-        witness.finish_response(&response)?;
-        result
+        }
     }
 
     // ── Operation implementations ─────────────────────────────────
 
     async fn invoke_create_page(&self, input: serde_json::Value) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
-
         if input.get("parent").is_none() {
             return Err(FcpError::InvalidRequest {
                 code: 1003,
@@ -732,7 +779,7 @@ impl NotionConnector {
             });
         }
 
-        let page = client
+        let page = self
             .create_page(input)
             .await
             .map_err(|e: NotionError| e.to_fcp_error())?;
@@ -741,10 +788,9 @@ impl NotionConnector {
     }
 
     async fn invoke_get_page(&self, input: serde_json::Value) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
         let page_id = require_str(&input, "page_id")?;
 
-        let page = client
+        let page = self
             .get_page(page_id)
             .await
             .map_err(|e: NotionError| e.to_fcp_error())?;
@@ -753,12 +799,11 @@ impl NotionConnector {
     }
 
     async fn invoke_update_page(&self, input: serde_json::Value) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
         let page_id = require_str(&input, "page_id")?;
         let properties = input.get("properties").cloned().unwrap_or(json!({}));
 
         let body = json!({ "properties": properties });
-        let page = client
+        let page = self
             .update_page(page_id, body)
             .await
             .map_err(|e: NotionError| e.to_fcp_error())?;
@@ -767,10 +812,9 @@ impl NotionConnector {
     }
 
     async fn invoke_delete_page(&self, input: serde_json::Value) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
         let page_id = require_str(&input, "page_id")?;
 
-        let page = client
+        let page = self
             .delete_page(page_id)
             .await
             .map_err(|e: NotionError| e.to_fcp_error())?;
@@ -779,10 +823,9 @@ impl NotionConnector {
     }
 
     async fn invoke_get_database(&self, input: serde_json::Value) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
         let database_id = require_str(&input, "database_id")?;
 
-        let db = client
+        let db = self
             .get_database(database_id)
             .await
             .map_err(|e: NotionError| e.to_fcp_error())?;
@@ -794,8 +837,6 @@ impl NotionConnector {
         &self,
         input: serde_json::Value,
     ) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
-
         if input.get("parent").is_none() {
             return Err(FcpError::InvalidRequest {
                 code: 1003,
@@ -815,7 +856,7 @@ impl NotionConnector {
             });
         }
 
-        let db = client
+        let db = self
             .create_database(input)
             .await
             .map_err(|e: NotionError| e.to_fcp_error())?;
@@ -827,7 +868,6 @@ impl NotionConnector {
         &self,
         input: serde_json::Value,
     ) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
         let database_id = require_str(&input, "database_id")?;
 
         let mut body = json!({});
@@ -841,7 +881,7 @@ impl NotionConnector {
             body["description"] = desc.clone();
         }
 
-        let db = client
+        let db = self
             .update_database(database_id, body)
             .await
             .map_err(|e: NotionError| e.to_fcp_error())?;
@@ -853,12 +893,11 @@ impl NotionConnector {
         &self,
         input: serde_json::Value,
     ) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
         let database_id = require_str(&input, "database_id")?;
         let filter = input.get("filter").cloned();
         let start_cursor = optional_safe_cursor(&input, "start_cursor")?;
 
-        let result = client
+        let result = self
             .query_database(database_id, filter, start_cursor.as_deref())
             .await
             .map_err(|e: NotionError| e.to_fcp_error())?;
@@ -871,11 +910,10 @@ impl NotionConnector {
     }
 
     async fn invoke_search(&self, input: serde_json::Value) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
         let query = input.get("query").and_then(|v| v.as_str());
         let filter = input.get("filter").cloned();
 
-        let result = client
+        let result = self
             .search(query, filter)
             .await
             .map_err(|e: NotionError| e.to_fcp_error())?;
@@ -904,10 +942,9 @@ impl NotionConnector {
     }
 
     async fn invoke_get_block(&self, input: serde_json::Value) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
         let block_id = require_str(&input, "block_id")?;
 
-        let block = client
+        let block = self
             .get_block(block_id)
             .await
             .map_err(|e: NotionError| e.to_fcp_error())?;
@@ -916,7 +953,6 @@ impl NotionConnector {
     }
 
     async fn invoke_update_block(&self, input: serde_json::Value) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
         let block_id = require_str(&input, "block_id")?;
 
         // Extract the block content (everything except block_id)
@@ -925,7 +961,7 @@ impl NotionConnector {
             obj.remove("block_id");
         }
 
-        let block = client
+        let block = self
             .update_block(block_id, body)
             .await
             .map_err(|e: NotionError| e.to_fcp_error())?;
@@ -934,10 +970,9 @@ impl NotionConnector {
     }
 
     async fn invoke_delete_block(&self, input: serde_json::Value) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
         let block_id = require_str(&input, "block_id")?;
 
-        let block = client
+        let block = self
             .delete_block(block_id)
             .await
             .map_err(|e: NotionError| e.to_fcp_error())?;
@@ -949,10 +984,9 @@ impl NotionConnector {
         &self,
         input: serde_json::Value,
     ) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
         let block_id = require_str(&input, "block_id")?;
 
-        let result = client
+        let result = self
             .get_block_children(block_id)
             .await
             .map_err(|e: NotionError| e.to_fcp_error())?;
@@ -965,7 +999,6 @@ impl NotionConnector {
     }
 
     async fn invoke_append_blocks(&self, input: serde_json::Value) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
         let block_id = require_str(&input, "block_id")?;
 
         let children = input
@@ -976,7 +1009,7 @@ impl NotionConnector {
                 message: "Missing required field: children".into(),
             })?;
 
-        let result = client
+        let result = self
             .append_blocks(block_id, children)
             .await
             .map_err(|e: NotionError| e.to_fcp_error())?;
@@ -985,8 +1018,6 @@ impl NotionConnector {
     }
 
     async fn invoke_add_comment(&self, input: serde_json::Value) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
-
         if input.get("parent").is_none() {
             return Err(FcpError::InvalidRequest {
                 code: 1003,
@@ -994,7 +1025,7 @@ impl NotionConnector {
             });
         }
 
-        let comment = client
+        let comment = self
             .add_comment(input)
             .await
             .map_err(|e: NotionError| e.to_fcp_error())?;
@@ -1003,10 +1034,9 @@ impl NotionConnector {
     }
 
     async fn invoke_list_comments(&self, input: serde_json::Value) -> FcpResult<serde_json::Value> {
-        let client = self.client.as_ref().ok_or(FcpError::NotConfigured)?;
         let block_id = require_str(&input, "block_id")?;
 
-        let result = client
+        let result = self
             .list_comments(block_id)
             .await
             .map_err(|e: NotionError| e.to_fcp_error())?;
@@ -1016,16 +1046,6 @@ impl NotionConnector {
             "has_more": result.has_more,
             "next_cursor": result.next_cursor
         }))
-    }
-
-    /// Handle shutdown.
-    pub async fn handle_shutdown(
-        &mut self,
-        _params: serde_json::Value,
-    ) -> FcpResult<serde_json::Value> {
-        self.clear_configuration();
-        info!("Notion connector shutting down");
-        Ok(json!({ "status": "shutdown" }))
     }
 }
 
@@ -1317,6 +1337,199 @@ mod tests {
         request["type"] = json!("invoke");
         request["id"] = json!("invoke-page");
         request
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn credential_backed_invoke_uses_only_the_admitted_host_callback() {
+        use fcp_manifest::{Base64Bytes, HOST_EGRESS_PERMIT_TAG, HostEgressHttpRequest};
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+
+        let host = MockServer::start().await;
+        let provider = MockServer::start().await;
+        let cid = uuid::Uuid::new_v4().to_string();
+        let mut connector = NotionConnector::new();
+        connector
+            .handle_configure(json!({
+                "credential_id": cid,
+                "host_egress_proxy_url": host.uri(),
+                "api_url": provider.uri(),
+                "notion_version": "2025-09-03",
+            }))
+            .await
+            .unwrap();
+        let key = Ed25519SigningKey::generate();
+        negotiate(&mut connector, &key).await;
+        let token = generate_valid_token(
+            &key,
+            "notion.read",
+            &["notion.get_page"],
+            connector.instance_id(),
+        );
+        let mut request = page_invocation(&token);
+        assert!(connector.handle_invoke(request.clone()).await.is_err());
+        assert!(host.received_requests().await.unwrap().is_empty());
+        request["id"] = json!("permitted-read");
+        request["context"] = json!({"request_tags": {(HOST_EGRESS_PERMIT_TAG): "dispatch-permit"}});
+        Mock::given(method("POST"))
+            .and(path("/rpc/egress/http"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": 200,
+                "body": Base64Bytes::from_vec(br#"{"object":"page","id":"page-1"}"#.to_vec()),
+                "egress": {
+                    "connector_id": "fcp.notion", "operation_id": "notion.get_page",
+                    "zone_id": "z:work", "request_id": "permitted-read",
+                    "execution_mode": "host_egress_proxy", "constraint_source": "manifest",
+                    "decision": "allow", "resolved_host": "api.notion.com", "resolved_port": 443,
+                    "credential_injected": true, "elapsed_ms": 1
+                }
+            })))
+            .expect(1)
+            .mount(&host)
+            .await;
+        let result = connector.handle_invoke(request.clone()).await.unwrap();
+        assert_eq!(result["page"]["id"], "page-1");
+        let wire = &host.received_requests().await.unwrap()[0].body;
+        let envelope: HostEgressHttpRequest = serde_json::from_slice(wire).unwrap();
+        assert_eq!(envelope.credential_id.as_deref(), Some(cid.as_str()));
+        assert_eq!(
+            envelope.context.invocation_permit.as_deref(),
+            Some("dispatch-permit")
+        );
+        assert_eq!(
+            envelope.context,
+            fcp_sdk::migration::host_egress_context(&serde_json::from_value(request).unwrap())
+                .unwrap()
+        );
+        assert_eq!(envelope.method, "GET");
+        assert_eq!(envelope.url, format!("{}/pages/page-1", provider.uri()));
+        assert!(envelope.body.is_none());
+        assert!(
+            envelope
+                .headers
+                .iter()
+                .any(|h| h.name == "notion-version" && h.value == "2025-09-03")
+        );
+        assert!(
+            envelope
+                .headers
+                .iter()
+                .all(|h| !h.name.eq_ignore_ascii_case("authorization")
+                    && !h.name.eq_ignore_ascii_case("x-fcp-credential-id"))
+        );
+        assert!(provider.received_requests().await.unwrap().is_empty());
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn rate_limited_write_preserves_delay_without_replaying_the_spent_permit() {
+        use fcp_manifest::{Base64Bytes, HOST_EGRESS_PERMIT_TAG};
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+
+        let host = MockServer::start().await;
+        let mut connector = NotionConnector::new();
+        connector
+            .handle_configure(json!({
+                "credential_id": uuid::Uuid::new_v4(),
+                "host_egress_proxy_url": host.uri(),
+            }))
+            .await
+            .unwrap();
+        let key = Ed25519SigningKey::generate();
+        negotiate(&mut connector, &key).await;
+        let token = generate_valid_token(
+            &key,
+            "notion.write",
+            &["notion.create_page"],
+            connector.instance_id(),
+        );
+        let mut request = page_invocation(&token);
+        request["id"] = json!("limited-write");
+        request["operation"] = json!("notion.create_page");
+        request["input"] = json!({"parent":{"page_id":"parent-page"}, "properties":{}});
+        request["context"] = json!({"request_tags":{(HOST_EGRESS_PERMIT_TAG):"test-permit"}});
+        Mock::given(method("POST"))
+            .and(path("/rpc/egress/http"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": 429, "headers":[{"name":"retry-after","value":"7"}],
+                "body": Base64Bytes::from_vec(Vec::new()),
+                "egress": {
+                    "connector_id":"fcp.notion", "operation_id":"notion.create_page",
+                    "zone_id":"z:work", "request_id":"limited-write",
+                    "execution_mode":"host_egress_proxy", "constraint_source":"manifest",
+                    "decision":"allow", "resolved_host":"api.notion.com", "resolved_port":443,
+                    "credential_injected":true, "elapsed_ms":1
+                }
+            })))
+            .expect(1)
+            .mount(&host)
+            .await;
+        assert!(matches!(
+            connector.handle_invoke(request).await.unwrap_err(),
+            FcpError::External {status_code: Some(429), retryable: false, retry_after: Some(delay), ..}
+                if delay == std::time::Duration::from_secs(7)
+        ));
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn uncertain_credential_backed_write_is_never_replayed_or_sent_directly() {
+        use fcp_manifest::{HOST_EGRESS_PERMIT_TAG, HostEgressHttpRequest};
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+
+        let host = MockServer::start().await;
+        let provider = MockServer::start().await;
+        let mut connector = NotionConnector::new();
+        connector
+            .handle_configure(json!({
+                "credential_id": uuid::Uuid::new_v4(),
+                "host_egress_proxy_url": host.uri(),
+                "api_url": provider.uri(),
+            }))
+            .await
+            .unwrap();
+        let key = Ed25519SigningKey::generate();
+        negotiate(&mut connector, &key).await;
+        let token = generate_valid_token(
+            &key,
+            "notion.write",
+            &["notion.create_page"],
+            connector.instance_id(),
+        );
+        let mut request = page_invocation(&token);
+        request["operation"] = json!("notion.create_page");
+        request["input"] = json!({"parent": {"page_id": "parent-page"}, "properties": {}});
+        request["context"] = json!({"request_tags": {(HOST_EGRESS_PERMIT_TAG): "dispatch-permit"}});
+        Mock::given(method("POST"))
+            .and(path("/rpc/egress/http"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("private-error-sentinel"))
+            .expect(1)
+            .mount(&host)
+            .await;
+        let err = connector.handle_invoke(request.clone()).await.unwrap_err();
+        assert!(matches!(
+            err,
+            FcpError::External {
+                retryable: false,
+                ..
+            }
+        ));
+        assert!(!err.to_string().contains("private-error-sentinel"));
+        let envelope: HostEgressHttpRequest =
+            serde_json::from_slice(&host.received_requests().await.unwrap()[0].body).unwrap();
+        assert_eq!(envelope.method, "POST");
+        assert_eq!(envelope.url, format!("{}/pages", provider.uri()));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(envelope.body.unwrap().as_bytes()).unwrap(),
+            request["input"]
+        );
+        assert!(provider.received_requests().await.unwrap().is_empty());
     }
 
     #[fcp_async_core::runtime::test]
@@ -2383,13 +2596,13 @@ mod tests {
             .await
             .unwrap();
         let result = connector.handle_doctor().await.unwrap();
-        assert_eq!(result["status"], "healthy");
+        assert_eq!(result["status"], "degraded");
         let checks = result["checks"].as_array().unwrap();
         let cred_check = checks
             .iter()
             .find(|c| c["name"] == "credential_injection")
             .unwrap();
-        assert_eq!(cred_check["status"], "healthy");
+        assert_eq!(cred_check["status"], "degraded");
         assert!(
             cred_check["message"]
                 .as_str()

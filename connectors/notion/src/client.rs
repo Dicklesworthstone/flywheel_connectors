@@ -2,9 +2,12 @@
 
 use std::time::Duration;
 
-use fcp_prelude::CredentialId;
+use fcp_async_core::ExecutionContext;
+use fcp_manifest::{Base64Bytes, HostEgressContext, HostEgressHttpHeader, HostEgressHttpRequest};
+use fcp_prelude::{CredentialId, FcpError, FcpResult, InvokeRequest};
 use fcp_sdk::migration::{
-    AttemptOutcome, HttpRetryConfig, RetryLoop, transport_error_reached_service,
+    AttemptOutcome, HostEgressProxyClient, HttpRetryConfig, RetryLoop, host_egress_context,
+    transport_error_reached_service,
 };
 use fcp_sdk::{ConnectorRuntime, ConnectorRuntimeConfig};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -27,6 +30,15 @@ pub const DEFAULT_API_URL: &str = "https://api.notion.com/v1";
 /// `2026-03-11` as of March 25, 2026).
 pub const DEFAULT_NOTION_VERSION: &str = "2026-03-11";
 const MAX_PAGINATION_CURSOR_BYTES: usize = 512;
+
+/// Upstream body limits from the Notion operation network constraints.
+fn response_limit(operation: &str) -> usize {
+    match operation {
+        "notion.search" | "notion.query_database" => 10 * 1024 * 1024,
+        "notion.get_block_children" | "notion.list_comments" => 5 * 1024 * 1024,
+        _ => 1024 * 1024,
+    }
+}
 
 /// Truncate a response body string to `max` characters at a safe UTF-8 boundary.
 fn truncate_body(body: String, max: usize) -> String {
@@ -104,7 +116,7 @@ pub(crate) fn validate_notion_id(id: &str, label: &str) -> NotionResult<()> {
             message: format!("{label} must not be empty"),
         });
     }
-    if id.chars().any(|c| FORBIDDEN_ID_CHARS.contains(&c)) {
+    if matches!(id, "." | "..") || id.chars().any(|c| FORBIDDEN_ID_CHARS.contains(&c)) {
         return Err(NotionError::Validation {
             message: format!("{label} contains URL-unsafe characters: {id:?}"),
         });
@@ -171,13 +183,17 @@ impl NotionAuth {
 }
 
 /// Notion REST API client.
+#[derive(Clone)]
 pub struct NotionClient {
     http: Client,
     api_url: String,
     notion_version: String,
     runtime: ConnectorRuntime,
     retry_config: HttpRetryConfig,
-    auth: NotionAuth,
+    credential_id: Option<CredentialId>,
+    proxy: Option<HostEgressProxyClient>,
+    authority: Option<HostEgressContext>,
+    invocation_context: Option<ExecutionContext>,
 }
 
 impl std::fmt::Debug for NotionClient {
@@ -211,7 +227,7 @@ impl NotionClient {
         headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
         headers.insert("Notion-Version", notion_version.parse().unwrap());
 
-        match &auth {
+        let credential_id = match auth {
             NotionAuth::Token(token) => {
                 headers.insert(
                     header::AUTHORIZATION,
@@ -222,17 +238,10 @@ impl NotionClient {
                             status_code: None,
                         })?,
                 );
+                None
             }
-            NotionAuth::CredentialId(id) => {
-                headers.insert(
-                    "X-FCP-Credential-ID",
-                    id.to_string().parse().map_err(|_| NotionError::Api {
-                        message: "Invalid credential_id value for header".into(),
-                        status_code: None,
-                    })?,
-                );
-            }
-        }
+            NotionAuth::CredentialId(id) => Some(id),
+        };
 
         let http = Client::builder()
             .default_headers(headers)
@@ -252,8 +261,63 @@ impl NotionClient {
                 max_retries: 2,
                 ..HttpRetryConfig::default()
             },
-            auth,
+            credential_id,
+            proxy: None,
+            authority: None,
+            invocation_context: None,
         })
+    }
+
+    pub(crate) fn configure_host_egress(&mut self, endpoint: Option<String>) -> FcpResult<()> {
+        let mut config = ConnectorRuntimeConfig::default();
+        if self.credential_id.is_some() {
+            config = config.with_host_egress_proxy_url_from_env();
+        }
+        if let Some(endpoint) = endpoint {
+            if self.credential_id.is_none() {
+                return Err(FcpError::InvalidRequest {
+                    code: 1003,
+                    message: "Host credential injection requires credential_id authentication"
+                        .into(),
+                });
+            }
+            config = config.with_host_egress_proxy_url(endpoint);
+        }
+        self.proxy = config
+            .host_egress_proxy_url
+            .map(HostEgressProxyClient::new)
+            .transpose()
+            .map_err(|_| FcpError::InvalidRequest {
+                code: 1003,
+                message: "Invalid host egress proxy endpoint".into(),
+            })?;
+        Ok(())
+    }
+
+    pub(crate) fn has_proxy(&self) -> bool {
+        self.proxy.is_some()
+    }
+
+    pub(crate) fn for_invocation(&self, request: &InvokeRequest) -> FcpResult<Self> {
+        let mut client = self.clone();
+        let timeout = Duration::from_millis(request.deadline_ms.unwrap_or(30_000).min(30_000));
+        client.invocation_context = Some(self.runtime.request_context_with_timeout(timeout));
+        if self.credential_id.is_some() {
+            let proxy = self.proxy.clone().ok_or(FcpError::NotConfigured)?;
+            let body_limit = response_limit(request.operation.as_str());
+            // The bounded host envelope includes a base64 body and decision metadata.
+            client.proxy = Some(
+                proxy
+                    .with_timeout(timeout)
+                    .and_then(|proxy| proxy.with_max_response_bytes(body_limit * 4 / 3 + 64 * 1024))
+                    .map_err(|_| FcpError::InvalidRequest {
+                        code: 1003,
+                        message: "Invalid Notion host egress limits".into(),
+                    })?,
+            );
+            client.authority = Some(host_egress_context(request)?);
+        }
+        Ok(client)
     }
 
     /// Lightweight connectivity probe – search with no query.
@@ -529,7 +593,15 @@ impl NotionClient {
         build_request: impl Fn() -> reqwest::RequestBuilder,
         replay_safe: bool,
     ) -> NotionResult<serde_json::Value> {
-        let ctx = self.runtime.request_context();
+        if let Some(credential_id) = &self.credential_id {
+            return self
+                .host_request(credential_id, build_request().build()?, replay_safe)
+                .await;
+        }
+        let ctx = self
+            .invocation_context
+            .clone()
+            .unwrap_or_else(|| self.runtime.request_context());
         let policy = self.retry_config.to_retry_policy();
 
         RetryLoop::execute(&ctx, &policy, |attempt| {
@@ -633,11 +705,147 @@ impl NotionClient {
         })
         .await
     }
+
+    async fn host_request(
+        &self,
+        credential_id: &CredentialId,
+        request: reqwest::Request,
+        replay_safe: bool,
+    ) -> NotionResult<serde_json::Value> {
+        let (Some(proxy), Some(authority), Some(ctx)) =
+            (&self.proxy, &self.authority, &self.invocation_context)
+        else {
+            return Err(NotionError::Validation {
+                message: "Credential-backed requests require an admitted host invocation".into(),
+            });
+        };
+        let body = request
+            .body()
+            .map(|body| {
+                body.as_bytes()
+                    .map(|bytes| Base64Bytes::from_vec(bytes.to_vec()))
+                    .ok_or_else(|| NotionError::Validation {
+                        message: "Notion egress requires a buffered JSON body".into(),
+                    })
+            })
+            .transpose()?;
+        let envelope = HostEgressHttpRequest {
+            context: authority.clone(),
+            url: request.url().to_string(),
+            method: request.method().to_string(),
+            headers: vec![
+                HostEgressHttpHeader {
+                    name: "notion-version".into(),
+                    value: self.notion_version.clone(),
+                },
+                HostEgressHttpHeader {
+                    name: "content-type".into(),
+                    value: "application/json".into(),
+                },
+                HostEgressHttpHeader {
+                    name: "user-agent".into(),
+                    value: "fcp-notion/0.1.0".into(),
+                },
+            ],
+            body,
+            credential_id: Some(credential_id.to_string()),
+        };
+        let retry_server_errors = replay_safe
+            && (request.method() == reqwest::Method::GET
+                || matches!(
+                    authority.operation_id.as_str(),
+                    "notion.search" | "notion.query_database"
+                ));
+        let policy = self.retry_config.to_retry_policy();
+        let envelope = &envelope;
+        RetryLoop::execute(ctx, &policy, |_attempt| async move {
+            let Ok(response) = proxy.http(envelope).await else {
+                // The callback may have already submitted a write. Do not expose
+                // an untrusted response body or retry an ambiguous transport failure.
+                return AttemptOutcome::Terminal(NotionError::HostEgress);
+            };
+            let bytes = response.body.as_bytes();
+            if bytes.len() > response_limit(&authority.operation_id) {
+                return AttemptOutcome::Terminal(NotionError::HostEgress);
+            }
+            match response.status {
+                200..=299 => match serde_json::from_slice(bytes) {
+                    Ok(value) => AttemptOutcome::Success(value),
+                    Err(error) => AttemptOutcome::Terminal(NotionError::Json(error)),
+                },
+                401 | 403 => AttemptOutcome::Terminal(NotionError::Unauthorized),
+                404 => AttemptOutcome::Terminal(NotionError::NotFound {
+                    resource: "Notion resource".into(),
+                }),
+                429 => {
+                    let seconds = response
+                        .headers
+                        .iter()
+                        .find(|header| header.name.eq_ignore_ascii_case("retry-after"))
+                        .and_then(|header| header.value.parse::<u64>().ok())
+                        .unwrap_or(60);
+                    if !retry_server_errors {
+                        // The host spent this dispatch's mutation permit. Preserve
+                        // the provider's delay for the caller's next decision.
+                        return AttemptOutcome::Terminal(NotionError::HostWriteRateLimited {
+                            retry_after_ms: seconds.saturating_mul(1000),
+                        });
+                    }
+                    AttemptOutcome::Retryable {
+                        error: NotionError::RateLimited {
+                            retry_after_ms: seconds.saturating_mul(1000),
+                        },
+                        retry_after: Some(Duration::from_secs(seconds)),
+                    }
+                }
+                500..=599 if !retry_server_errors => {
+                    AttemptOutcome::Terminal(NotionError::HostEgress)
+                }
+                status => AttemptOutcome::retryable_if_replayable(
+                    NotionError::Api {
+                        message: format!("Notion returned HTTP {status}"),
+                        status_code: Some(status),
+                    },
+                    None,
+                    retry_server_errors && (500..600).contains(&status),
+                ),
+            }
+        })
+        .await
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[fcp_async_core::runtime::test]
+    async fn standalone_credential_reference_cannot_probe_the_provider() {
+        let provider = wiremock::MockServer::start().await;
+        let id = CredentialId::parse("550e8400-e29b-41d4-a716-446655440000").unwrap();
+        let client = NotionClient::new_with_auth(NotionAuth::CredentialId(id))
+            .unwrap()
+            .with_api_url(&provider.uri());
+        assert!(matches!(
+            client.health_check().await,
+            Err(NotionError::Validation { .. })
+        ));
+        assert!(provider.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn host_body_limits_match_the_operation_manifest() {
+        let manifest =
+            fcp_manifest::ConnectorManifest::parse_str(include_str!("../manifest.toml")).unwrap();
+        for (operation, spec) in manifest.provides.operations {
+            let declared = spec.network_constraints.unwrap().max_response_bytes;
+            assert_eq!(
+                response_limit(operation.as_str()) as u64,
+                declared,
+                "{operation}"
+            );
+        }
+    }
 
     #[test]
     fn test_default_notion_version_value() {
@@ -693,6 +901,8 @@ mod tests {
 
     #[test]
     fn test_validate_notion_id_rejects_slashes() {
+        assert!(validate_notion_id(".", "block_id").is_err());
+        assert!(validate_notion_id("..", "block_id").is_err());
         let result = validate_notion_id("../../etc/passwd", "block_id");
         assert!(result.is_err());
         assert!(matches!(
