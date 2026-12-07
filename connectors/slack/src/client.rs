@@ -292,6 +292,18 @@ impl SlackClient {
         thread_ts: Option<&str>,
         blocks: Option<&[Value]>,
     ) -> SlackResult<Message> {
+        self.post_confirmed(channel, text, thread_ts, blocks)
+            .await
+            .map(|receipt| receipt.message)
+    }
+
+    pub(crate) async fn post_confirmed(
+        &self,
+        channel: &str,
+        text: &str,
+        thread_ts: Option<&str>,
+        blocks: Option<&[Value]>,
+    ) -> SlackResult<PostMessageData> {
         let mut body = serde_json::json!({
             "channel": channel,
             "text": text,
@@ -303,10 +315,13 @@ impl SlackClient {
             body["blocks"] = serde_json::Value::Array(blocks.to_vec());
         }
 
-        let resp: SlackApiResponse<PostMessageData> =
-            self.post_json("chat.postMessage", &body).await?;
-        Self::check_response(&resp)?;
-        Ok(Self::expect_data(resp.data, "chat.postMessage")?.message)
+        let resp: SlackApiResponse<Value> = self.post_json("chat.postMessage", &body)
+            .await
+            .map_err(SlackError::after_message_post)?;
+        Self::check_response(&resp).map_err(SlackError::after_message_post)?;
+        resp.data.as_ref()
+            .and_then(|data| crate::message_receipt::message(data, channel, None, thread_ts))
+            .ok_or(SlackError::MessageOutcomeUnknown { method: "chat.postMessage", status_code: None })
     }
 
     /// Edit an existing Slack message with optional Block Kit blocks.
@@ -327,9 +342,12 @@ impl SlackClient {
             body["blocks"] = serde_json::Value::Array(blocks.to_vec());
         }
 
-        let resp: SlackApiResponse<PostMessageData> = self.post_json("chat.update", &body).await?;
+        let resp: SlackApiResponse<Value> = self.post_json("chat.update", &body).await?;
         Self::check_response(&resp)?;
-        Ok(Self::expect_data(resp.data, "chat.update")?.message)
+        resp.data.as_ref()
+            .and_then(|data| crate::message_receipt::message(data, channel, Some(timestamp), None))
+            .map(|receipt| receipt.message)
+            .ok_or(SlackError::MessageOutcomeUnknown { method: "chat.update", status_code: None })
     }
 
     /// Delete an existing Slack message.
@@ -342,7 +360,11 @@ impl SlackClient {
         let resp: SlackApiResponse<serde_json::Value> =
             self.post_json("chat.delete", &body).await?;
         Self::check_response(&resp)?;
-        Ok(true)
+        if resp.data.as_ref().is_some_and(|data| crate::message_receipt::deletion(data, channel, timestamp)) {
+            Ok(true)
+        } else {
+            Err(SlackError::MessageOutcomeUnknown { method: "chat.delete", status_code: None })
+        }
     }
 
     /// Get channel conversation history.

@@ -33,4 +33,5 @@
 pub mod client;
 pub mod connector;
 pub mod error;
+mod message_receipt;
 pub mod types;

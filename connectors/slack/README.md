@@ -47,6 +47,7 @@ Important runtime truths the contract preserves:
 - Base URL policy rejects userinfo, query strings, fragments, non-HTTPS Slack URLs, and Slack-looking strings hidden in an evil host/path.
 - Non-string `base_url` values are ignored and the default `https://slack.com/api` is used.
 - Slack HTTP client timeout is 30 seconds.
+- Message receipts use Slack’s returned channel and timestamp. If a post times out after dispatch, Slack returns an ambiguous error, or the receipt is inconsistent, the connector reports an unknown outcome with automatic retry disabled. Inspect the destination before sending again.
 - Slack HTTP retry config is `max_retries = 3`, initial delay `1000 ms`, max delay `60000 ms`.
 - Runtime `invoke` uses `operation`, not `operation_id`.
 - Runtime `invoke` requires a serialized `capability_token`.

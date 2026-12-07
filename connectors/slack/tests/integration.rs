@@ -1607,7 +1607,7 @@ async fn progress_draft_clear_deletes_visible_message() {
                 assert_eq!(request.path, "/chat.delete");
                 assert_eq!(body["channel"], "C01234567");
                 assert_eq!(body["ts"], "1234567890.400000");
-                StructuredHttpResponse::json(200, &json!({ "ok": true }))
+                StructuredHttpResponse::json(200, &json!({ "ok": true, "channel": body["channel"], "ts": body["ts"] }))
             }
             _ => StructuredHttpResponse::json(
                 500,
@@ -3760,7 +3760,8 @@ async fn post_message_is_not_replayed_after_a_timeout() {
         .with_retry_config(1, 10, 50);
 
     let result = client.post_message("C01234567", "hello", None).await;
-    assert!(result.is_err(), "the request should time out");
+    let error = result.expect_err("the request should time out");
+    assert!(matches!(error.to_fcp_error(), fcp_core::FcpError::External { retryable: false, .. }));
 
     let received = mock_server
         .received_requests()
@@ -3772,6 +3773,28 @@ async fn post_message_is_not_replayed_after_a_timeout() {
         "chat.postMessage must NOT be replayed after a timeout: Slack may have \
          already posted the message, so a retry duplicates it in the channel"
     );
+}
+
+#[fcp_async_core::runtime::test]
+async fn posting_preserves_uncertainty_across_the_fcp_boundary() {
+    for (status, body) in [
+        (503, json!({})),
+        (200, json!({"ok":false,"error":"internal_error"})),
+        (200, json!({"ok":true,"channel":"C2","ts":"2.0","message":{"ts":"2.0","text":"hi"}})),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat.postMessage"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = SlackClient::new("valid-token").unwrap()
+            .with_base_url(server.uri()).with_retry_config(1, 1, 10);
+        let err = client.post_message("C1", "hi", None).await.unwrap_err();
+        assert!(matches!(err.to_fcp_error(), fcp_core::FcpError::External { retryable: false, .. }));
+        server.verify().await;
+    }
 }
 
 #[fcp_async_core::runtime::test]
@@ -5724,14 +5747,14 @@ async fn validate_upload_file_missing_channels() {
 /// must surface as a recoverable `SlackError::Api { ok: true, .. }` mapped
 /// through to `FcpError::External`, not a process abort.
 #[fcp_async_core::runtime::test]
-async fn ok_true_with_missing_payload_is_mapped_to_api_error_not_panic() {
+async fn missing_post_receipt_reports_uncertain_delivery() {
     let _ctx = AsyncTestContext::for_scenario("slack.ok_true_missing_payload");
     let mock_server = MockServer::start().await;
 
     // Server claims success but returns no `message` / `channel` /
     // `ts` fields. Previously the client called
     // `.expect("ok response has data")` on the flattened payload and
-    // panicked; after the fix we expect a terminal SlackError::Api.
+    // panicked. The caller must treat delivery as uncertain.
     Mock::given(method("POST"))
         .and(path("/chat.postMessage"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -5748,29 +5771,7 @@ async fn ok_true_with_missing_payload_is_mapped_to_api_error_not_panic() {
     let result = client.post_message("C01234567", "hello", None).await;
     let err = result.expect_err("ok=true without payload must not succeed");
 
-    match &err {
-        fcp_slack::error::SlackError::Api { error, ok, code: _ } => {
-            assert!(
-                *ok,
-                "error must mark ok=true so callers can distinguish partial \
-                 success envelope from classic ok=false api errors"
-            );
-            assert!(
-                error.contains("chat.postMessage"),
-                "error message must name the Slack method for debuggability, \
-                 got: {error}"
-            );
-            assert!(
-                error.contains("ok=true"),
-                "error message must explicitly mention ok=true so operators \
-                 can grep for partial-envelope incidents, got: {error}"
-            );
-        }
-        other => assert!(
-            matches!(other, fcp_slack::error::SlackError::Api { .. }),
-            "Expected SlackError::Api for ok=true with missing payload, got: {other:?}"
-        ),
-    }
+    assert!(matches!(&err, fcp_slack::error::SlackError::MessageOutcomeUnknown { method: "chat.postMessage", .. }));
 
     // Also confirm the SDK error mapping preserves the context.
     let fcp_err = err.to_fcp_error();

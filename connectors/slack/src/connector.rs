@@ -1950,20 +1950,20 @@ impl SlackConnector {
             return Err(error.clone());
         }
 
-        let message = client
-            .post_message(channel, text, thread_ts)
+        let posted = client
+            .post_confirmed(channel, text, thread_ts, None)
             .await
             .map_err(|e: SlackError| e.to_fcp_error())?;
 
         let receipt = OperationReceipt {
             operation: "slack.post_message".into(),
             effect: "message_created".into(),
-            resource: format!("channel:{channel}"),
-            timestamp: message.ts.clone(),
+            resource: format!("channel:{}", posted.channel),
+            timestamp: posted.ts,
         };
 
         Ok(json!({
-            "message": message,
+            "message": posted.message,
             "receipt": receipt,
             "coordination": slack_coordination_audit_records(
                 &coordination,
@@ -1994,20 +1994,20 @@ impl SlackConnector {
             return Err(error.clone());
         }
 
-        let message = client
-            .post_message(channel, text, Some(thread_ts))
+        let posted = client
+            .post_confirmed(channel, text, Some(thread_ts), None)
             .await
             .map_err(|e: SlackError| e.to_fcp_error())?;
 
         let receipt = OperationReceipt {
             operation: "slack.reply_thread".into(),
             effect: "thread_reply_created".into(),
-            resource: format!("channel:{channel}:thread:{thread_ts}"),
-            timestamp: message.ts.clone(),
+            resource: format!("channel:{}:thread:{thread_ts}", posted.channel),
+            timestamp: posted.ts,
         };
 
         Ok(json!({
-            "message": message,
+            "message": posted.message,
             "receipt": receipt,
             "coordination": slack_coordination_audit_records(
                 &coordination,

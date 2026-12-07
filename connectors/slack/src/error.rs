@@ -50,6 +50,13 @@ pub enum SlackError {
         status_code: Option<u16>,
     },
 
+    /// Slack may have performed the write without confirming the requested effect.
+    #[error("Slack {method} outcome is unknown; check the destination before resubmitting")]
+    MessageOutcomeUnknown {
+        method: &'static str,
+        status_code: Option<u16>,
+    },
+
     /// Slack API returned an error
     #[error("Slack API error: {error} (code: {code:?})")]
     Api {
@@ -154,6 +161,9 @@ impl SlackError {
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         match self {
+            Self::Http { status_code: Some(code), reached_service: true, .. } => {
+                matches!(code, 408 | 429 | 500..=599)
+            }
             Self::Http { .. } | Self::RateLimited { .. } => true,
             Self::Api { error, .. } => {
                 // Slack transient errors
@@ -164,6 +174,17 @@ impl SlackError {
             }
             _ => false,
         }
+    }
+
+    pub(crate) fn after_message_post(self) -> Self {
+        let status_code = match &self {
+            Self::Http { reached_service: true, status_code, .. }
+                if status_code.is_none_or(|code| !(400..500).contains(&code) || code == 408) => *status_code,
+            Self::Json(_) | Self::Api { ok: true, .. } => None,
+            Self::Api { .. } if self.is_retryable() => None,
+            _ => return self,
+        };
+        Self::MessageOutcomeUnknown { method: "chat.postMessage", status_code }
     }
 
     /// Get the suggested retry delay.
@@ -250,7 +271,8 @@ impl SlackError {
                 code: 1003,
                 message: message.clone(),
             },
-            Self::UploadOutcomeUnknown { status_code, .. } => FcpError::External {
+            Self::UploadOutcomeUnknown { status_code, .. }
+            | Self::MessageOutcomeUnknown { status_code, .. } => FcpError::External {
                 service: "slack".into(),
                 message: self.to_string(),
                 status_code: *status_code,
