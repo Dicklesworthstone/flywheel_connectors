@@ -143,13 +143,13 @@ async fn paginated_invocations_follow_opaque_cursors_without_losing_the_resource
             "notion.search",
             "POST",
             "/search",
-            json!({"query": "notes", "filter": filter}),
+            json!({"query": "notes", "filter": filter, "page_size": 25}),
         ),
         (
             "notion.query_database",
             "POST",
             "/databases/db-1/query",
-            json!({"database_id": "db-1", "filter": filter}),
+            json!({"database_id": "db-1", "filter": filter, "page_size": 25}),
         ),
         (
             "notion.query_data_source",
@@ -166,19 +166,19 @@ async fn paginated_invocations_follow_opaque_cursors_without_losing_the_resource
             "notion.get_block_children",
             "GET",
             "/blocks/block-1/children",
-            json!({"block_id": "block-1"}),
+            json!({"block_id": "block-1", "page_size": 25}),
         ),
         (
             "notion.list_comments",
             "GET",
             "/comments",
-            json!({"block_id": "block-1"}),
+            json!({"block_id": "block-1", "page_size": 25}),
         ),
     ] {
         let provider = MockServer::start().await;
         Mock::given(method(verb))
             .and(path(route))
-            .respond_with(|request: &wiremock::Request| {
+            .respond_with(move |request: &wiremock::Request| {
                 let body: serde_json::Value =
                     serde_json::from_slice(&request.body).unwrap_or_default();
                 let on_second_page = body["start_cursor"] == CURSOR
@@ -187,10 +187,16 @@ async fn paginated_invocations_follow_opaque_cursors_without_losing_the_resource
                         .query_pairs()
                         .any(|(key, value)| key == "start_cursor" && value == CURSOR);
                 let id = if on_second_page { "second" } else { "first" };
-                ResponseTemplate::new(200).set_body_json(json!({
+                let mut page = json!({
                     "object": "list", "results": [{"object": "page", "id": id}],
                     "has_more": !on_second_page, "next_cursor": (!on_second_page).then_some(CURSOR)
-                }))
+                });
+                if operation == "notion.query_data_source" {
+                    page["request_status"] = json!({
+                        "type":"incomplete", "incomplete_reason":"query_result_limit_reached"
+                    });
+                }
+                ResponseTemplate::new(200).set_body_json(page)
             })
             .expect(2)
             .mount(&provider)
@@ -212,6 +218,11 @@ async fn paginated_invocations_follow_opaque_cursors_without_losing_the_resource
                 "{operation}"
             );
         }
+        for bad in [json!(0), json!(101), json!(1.5), json!("25"), json!(null)] {
+            let mut invalid = invoke.clone();
+            invalid["input"]["page_size"] = bad;
+            assert!(connector.handle_invoke(invalid).await.is_err(), "{operation}");
+        }
         let first = connector.handle_invoke(invoke.clone()).await.unwrap();
         assert_eq!(first["results"][0]["id"], "first");
         invoke["id"] = json!("page-two");
@@ -220,7 +231,24 @@ async fn paginated_invocations_follow_opaque_cursors_without_losing_the_resource
         assert_eq!(second["results"][0]["id"], "second", "{operation}");
         assert_eq!(second["has_more"], false);
         assert!(second["next_cursor"].is_null());
+        for page in [&first, &second] {
+            if operation == "notion.query_data_source" {
+                assert_eq!(page["request_status"], json!({
+                    "type":"incomplete", "incomplete_reason":"query_result_limit_reached"
+                }));
+            } else {
+                assert!(page.get("request_status").is_none());
+            }
+        }
         let requests = provider.received_requests().await.unwrap();
+        for request in &requests {
+            if verb == "POST" {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                assert_eq!(body["page_size"], 25);
+            } else {
+                assert!(request.url.query_pairs().any(|(k, v)| k == "page_size" && v == "25"));
+            }
+        }
         if verb == "POST" {
             let body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
             assert_eq!(body["filter"], input["filter"]);

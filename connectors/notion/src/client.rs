@@ -155,6 +155,53 @@ fn validate_pagination_cursor(cursor: &str, label: &str) -> NotionResult<()> {
     Ok(())
 }
 
+fn validate_page_size(page_size: Option<u64>) -> NotionResult<()> {
+    if page_size.is_some_and(|size| !(1..=100).contains(&size)) {
+        return Err(NotionError::Validation {
+            message: "page_size must be between 1 and 100".into(),
+        });
+    }
+    Ok(())
+}
+
+fn add_body_pagination(
+    body: &mut serde_json::Value,
+    start_cursor: Option<&str>,
+    page_size: Option<u64>,
+) -> NotionResult<()> {
+    validate_page_size(page_size)?;
+    if let Some(size) = page_size {
+        body["page_size"] = size.into();
+    }
+    if let Some(cursor) = start_cursor {
+        validate_pagination_cursor(cursor, "start_cursor")?;
+        body["start_cursor"] = cursor.into();
+    }
+    Ok(())
+}
+
+fn parse_page(
+    data: serde_json::Value,
+    start_cursor: Option<&str>,
+) -> NotionResult<PaginatedResponse> {
+    let result: PaginatedResponse = serde_json::from_value(data)?;
+    let valid_continuation = match result.next_cursor.as_deref() {
+        Some(cursor) => {
+            result.has_more
+                && Some(cursor) != start_cursor
+                && validate_pagination_cursor(cursor, "next_cursor").is_ok()
+        }
+        None => !result.has_more,
+    };
+    if result.object != "list" || !valid_continuation {
+        return Err(NotionError::Api {
+            message: "Notion returned an invalid result page or continuation cursor".into(),
+            status_code: None,
+        });
+    }
+    Ok(result)
+}
+
 /// Percent-encode a value for safe inclusion in a URL path segment.
 pub(crate) fn encode_path_segment(value: &str) -> String {
     utf8_percent_encode(value, PATH_SEGMENT_ENCODE_SET).to_string()
@@ -424,6 +471,17 @@ impl NotionClient {
         filter: Option<serde_json::Value>,
         start_cursor: Option<&str>,
     ) -> NotionResult<PaginatedResponse> {
+        self.query_database_page(database_id, filter, start_cursor, None)
+            .await
+    }
+
+    pub async fn query_database_page(
+        &self,
+        database_id: &str,
+        filter: Option<serde_json::Value>,
+        start_cursor: Option<&str>,
+        page_size: Option<u64>,
+    ) -> NotionResult<PaginatedResponse> {
         validate_notion_id(database_id, "database_id")?;
         let seg = encode_path_segment(database_id);
         let url = format!("{}/databases/{seg}/query", self.api_url);
@@ -431,13 +489,10 @@ impl NotionClient {
         if let Some(f) = filter {
             body["filter"] = f;
         }
-        if let Some(cursor) = start_cursor {
-            validate_pagination_cursor(cursor, "start_cursor")?;
-            body["start_cursor"] = serde_json::Value::String(cursor.into());
-        }
+        add_body_pagination(&mut body, start_cursor, page_size)?;
         // Read-only POST: Notion models database query this way.
         let data = self.post(&url, Some(body), true).await?;
-        Ok(serde_json::from_value(data)?)
+        parse_page(data, start_cursor)
     }
 
     /// Data source endpoints were introduced by the 2025-09-03 API version.
@@ -525,35 +580,10 @@ impl NotionClient {
             }
             body["sorts"] = serde_json::Value::Array(sorts.to_vec());
         }
-        if let Some(size) = page_size {
-            if !(1..=100).contains(&size) {
-                return Err(NotionError::Validation {
-                    message: "page_size must be between 1 and 100".into(),
-                });
-            }
-            body["page_size"] = size.into();
-        }
-        if let Some(cursor) = start_cursor {
-            validate_pagination_cursor(cursor, "start_cursor")?;
-            body["start_cursor"] = cursor.into();
-        }
+        add_body_pagination(&mut body, start_cursor, page_size)?;
         let seg = encode_path_segment(data_source_id);
         let url = format!("{}/data_sources/{seg}/query", self.api_url);
-        let result: PaginatedResponse =
-            serde_json::from_value(self.post(&url, Some(body), true).await?)?;
-        if result.object != "list"
-            || (result.has_more
-                && result.next_cursor.as_deref().is_none_or(|cursor| {
-                    Some(cursor) == start_cursor
-                        || validate_pagination_cursor(cursor, "next_cursor").is_err()
-                }))
-        {
-            return Err(NotionError::Api {
-                message: "Notion returned an invalid data source result page".into(),
-                status_code: None,
-            });
-        }
-        Ok(result)
+        parse_page(self.post(&url, Some(body), true).await?, start_cursor)
     }
 
     /// Get a database by ID.
@@ -613,6 +643,17 @@ impl NotionClient {
         filter: Option<serde_json::Value>,
         start_cursor: Option<&str>,
     ) -> NotionResult<PaginatedResponse> {
+        self.search_page_with_size(query, filter, start_cursor, None)
+            .await
+    }
+
+    pub async fn search_page_with_size(
+        &self,
+        query: Option<&str>,
+        filter: Option<serde_json::Value>,
+        start_cursor: Option<&str>,
+        page_size: Option<u64>,
+    ) -> NotionResult<PaginatedResponse> {
         let url = format!("{}/search", self.api_url);
         let mut body = serde_json::json!({});
         if let Some(q) = query {
@@ -621,13 +662,10 @@ impl NotionClient {
         if let Some(f) = filter {
             body["filter"] = f;
         }
-        if let Some(cursor) = start_cursor {
-            validate_pagination_cursor(cursor, "start_cursor")?;
-            body["start_cursor"] = serde_json::Value::String(cursor.to_owned());
-        }
+        add_body_pagination(&mut body, start_cursor, page_size)?;
         // `/search` is a read-only POST.
         let data = self.post(&url, Some(body), true).await?;
-        Ok(serde_json::from_value(data)?)
+        parse_page(data, start_cursor)
     }
 
     // ── Block operations ──────────────────────────────────────────
@@ -643,10 +681,20 @@ impl NotionClient {
         block_id: &str,
         start_cursor: Option<&str>,
     ) -> NotionResult<PaginatedResponse> {
+        self.get_block_children_page_with_size(block_id, start_cursor, None)
+            .await
+    }
+
+    pub async fn get_block_children_page_with_size(
+        &self,
+        block_id: &str,
+        start_cursor: Option<&str>,
+        page_size: Option<u64>,
+    ) -> NotionResult<PaginatedResponse> {
         validate_notion_id(block_id, "block_id")?;
         let seg = encode_path_segment(block_id);
         let url = format!("{}/blocks/{seg}/children", self.api_url);
-        self.get_page_of_results(url, start_cursor).await
+        self.get_page_of_results(url, start_cursor, page_size).await
     }
 
     /// Get a single block by ID.
@@ -715,10 +763,20 @@ impl NotionClient {
         block_id: &str,
         start_cursor: Option<&str>,
     ) -> NotionResult<PaginatedResponse> {
+        self.list_comments_page_with_size(block_id, start_cursor, None)
+            .await
+    }
+
+    pub async fn list_comments_page_with_size(
+        &self,
+        block_id: &str,
+        start_cursor: Option<&str>,
+        page_size: Option<u64>,
+    ) -> NotionResult<PaginatedResponse> {
         validate_notion_id(block_id, "block_id")?;
         let encoded_id = utf8_percent_encode(block_id, PATH_SEGMENT_ENCODE_SET).to_string();
         let url = format!("{}/comments?block_id={encoded_id}", self.api_url);
-        self.get_page_of_results(url, start_cursor).await
+        self.get_page_of_results(url, start_cursor, page_size).await
     }
 
     // ── HTTP helpers ──────────────────────────────────────────────
@@ -727,14 +785,20 @@ impl NotionClient {
         &self,
         mut url: String,
         cursor: Option<&str>,
+        page_size: Option<u64>,
     ) -> NotionResult<PaginatedResponse> {
+        validate_page_size(page_size)?;
         if let Some(cursor) = cursor {
             validate_pagination_cursor(cursor, "start_cursor")?;
             url.push(if url.contains('?') { '&' } else { '?' });
             url.push_str("start_cursor=");
             url.push_str(&encode_path_segment(cursor));
         }
-        Ok(serde_json::from_value(self.get(&url).await?)?)
+        if let Some(size) = page_size {
+            url.push(if url.contains('?') { '&' } else { '?' });
+            url.push_str(&format!("page_size={size}"));
+        }
+        parse_page(self.get(&url).await?, cursor)
     }
 
     async fn get(&self, url: &str) -> NotionResult<serde_json::Value> {
@@ -1013,6 +1077,53 @@ impl NotionClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn result_pages_reject_invalid_or_stalled_continuations() {
+        use serde_json::json;
+
+        for (has_more, next) in [
+            (true, json!(null)),
+            (true, json!("")),
+            (true, json!("sent")),
+            (true, json!("bad\ncursor")),
+            (true, json!("x".repeat(513))),
+            (false, json!("unexpected")),
+        ] {
+            assert!(
+                parse_page(
+                    json!({
+                        "object":"list", "results":[], "has_more":has_more, "next_cursor":next
+                    }),
+                    Some("sent")
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            parse_page(
+                json!({
+                    "object":"page", "results":[], "has_more":false, "next_cursor":null
+                }),
+                None
+            )
+            .is_err()
+        );
+        let legacy = parse_page(
+            json!({"object":"list", "results":[], "has_more":false}),
+            None,
+        )
+        .unwrap()
+        .into_output();
+        assert_eq!(
+            legacy,
+            json!({"results":[], "has_more":false, "next_cursor":null})
+        );
+        let complete = parse_page(json!({
+            "object":"list", "results":[], "has_more":false, "request_status":{"type":"complete"}
+        }), None).unwrap().into_output();
+        assert_eq!(complete["request_status"], json!({"type":"complete"}));
+    }
 
     #[fcp_async_core::runtime::test]
     async fn standalone_credential_reference_cannot_probe_the_provider() {

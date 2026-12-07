@@ -112,7 +112,8 @@ Identifier and cursor handling is deliberately restrictive:
 - Page, database, block, and comment IDs reject empty strings, slashes, backslashes, query markers, fragments, ampersands, equals signs, percent signs, spaces, tabs, newlines, and null bytes.
 - Accepted ID path segments are percent encoded before being placed into request paths.
 - Pagination cursors reject empty strings, control characters, and values longer than 512 bytes.
-- When `has_more` is true, repeat the same search, database query, child-block listing, or comment listing with the returned `next_cursor` in `start_cursor`. Keep the same target, search text and filters for each page.
+- When `has_more` is true, repeat the same search, database query, child-block listing, or comment listing with the returned `next_cursor` in `start_cursor`. Keep the same target, search text and filters for each page. All five paginated reads accept an optional integer `page_size` from 1 to 100.
+- For a data source query, check `request_status` on each page. Notion caps a query at 10,000 matches. When `type` is `incomplete` and `incomplete_reason` is `query_result_limit_reached`, the final page has `has_more: false` even though additional rows matched. Split the filter into smaller ranges and query each range to retrieve the rest.
 
 For API versions from `2025-09-03` onward, call `notion.get_database`, select an ID from `database.data_sources`, and use it as `data_source_id`. Source operations require access to `notion://data_source/{id}`. To continue a query, send the returned `next_cursor` as `start_cursor` with the same data source, filter and sort order.
 

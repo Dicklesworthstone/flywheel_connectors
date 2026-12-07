@@ -264,26 +264,52 @@ fn linear(operation: &str, input: &Value, permit: &str) -> HostResult<Projection
     })
 }
 
+fn notion_page_query(cursor: Option<&str>, page_size: Option<u64>, prefix: char) -> String {
+    let mut pairs = Vec::new();
+    if let Some(cursor) = cursor {
+        pairs.push(format!("start_cursor={}", encode(cursor)));
+    }
+    if let Some(size) = page_size {
+        pairs.push(format!("page_size={size}"));
+    }
+    if pairs.is_empty() {
+        return String::new();
+    }
+    format!("{prefix}{}", pairs.join("&"))
+}
+
 fn notion(operation: &str, input: &Value, version: &str) -> HostResult<Projection> {
-    let cursor = match operation {
+    let (cursor, page_size) = match operation {
         "notion.search"
         | "notion.query_database"
         | "notion.query_data_source"
         | "notion.get_block_children"
-        | "notion.list_comments" => input
-            .get("start_cursor")
-            .map(|value| {
-                value
-                    .as_str()
-                    .filter(|cursor| {
-                        !cursor.is_empty()
-                            && cursor.len() <= 512
-                            && !cursor.chars().any(char::is_control)
-                    })
-                    .ok_or_else(refused)
-            })
-            .transpose()?,
-        _ => None,
+        | "notion.list_comments" => {
+            let cursor = input
+                .get("start_cursor")
+                .map(|value| {
+                    value
+                        .as_str()
+                        .filter(|cursor| {
+                            !cursor.is_empty()
+                                && cursor.len() <= 512
+                                && !cursor.chars().any(char::is_control)
+                        })
+                        .ok_or_else(refused)
+                })
+                .transpose()?;
+            let size = input
+                .get("page_size")
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .filter(|size| (1..=100).contains(size))
+                        .ok_or_else(refused)
+                })
+                .transpose()?;
+            (cursor, size)
+        }
+        _ => (None, None),
     };
     let resource = notion_resource_for_operation(operation, input)?;
     let (method, suffix, body) = match operation {
@@ -307,7 +333,7 @@ fn notion(operation: &str, input: &Value, version: &str) -> HostResult<Projectio
         "notion.search" => (
             "POST",
             "/search".to_string(),
-            Some(fields(input, &["query", "filter", "start_cursor"])),
+            Some(fields(input, &["query", "filter", "start_cursor", "page_size"])),
         ),
         _ => {
             let (kind, field, collection) = notion_object_selector(operation)?;
@@ -362,15 +388,12 @@ fn notion(operation: &str, input: &Value, version: &str) -> HostResult<Projectio
                 "notion.query_database" => (
                     "POST",
                     format!("{path}/query"),
-                    Some(fields(input, &["filter", "start_cursor"])),
+                    Some(fields(input, &["filter", "start_cursor", "page_size"])),
                 ),
                 "notion.query_data_source" => {
                     if input.get("filter").is_some_and(|filter| !filter.is_object())
                         || input.get("sorts").is_some_and(|sorts| {
                             !sorts.as_array().is_some_and(|list| list.iter().all(Value::is_object))
-                        })
-                        || input.get("page_size").is_some_and(|size| {
-                            !size.as_u64().is_some_and(|n| (1..=100).contains(&n))
                         })
                     {
                         return Err(refused());
@@ -385,7 +408,7 @@ fn notion(operation: &str, input: &Value, version: &str) -> HostResult<Projectio
                     "GET",
                     format!(
                         "{path}/children{}",
-                        cursor.map_or_else(String::new, |c| format!("?start_cursor={}", encode(c)))
+                        notion_page_query(cursor, page_size, '?')
                     ),
                     None,
                 ),
@@ -398,7 +421,7 @@ fn notion(operation: &str, input: &Value, version: &str) -> HostResult<Projectio
                     "GET",
                     format!(
                         "/comments?block_id={segment}{}",
-                        cursor.map_or_else(String::new, |c| format!("&start_cursor={}", encode(c)))
+                        notion_page_query(cursor, page_size, '&')
                     ),
                     None,
                 ),
@@ -643,16 +666,16 @@ mod tests {
         let config = json!({"credential_id": CREDENTIAL});
         let cursor = "next+ page/%&?=";
         let encoded = "next%2B%20page%2F%25%26%3F%3D";
-        let input = json!({"block_id":"abc", "start_cursor":cursor});
+        let input = json!({"block_id":"abc", "start_cursor":cursor, "page_size":25});
         let binding = ProviderHttpBinding(Provider::Notion(input));
         for (op, suffix) in [
             (
                 "notion.get_block_children",
-                format!("/blocks/abc/children?start_cursor={encoded}"),
+                format!("/blocks/abc/children?start_cursor={encoded}&page_size=25"),
             ),
             (
                 "notion.list_comments",
-                format!("/comments?block_id=abc&start_cursor={encoded}"),
+                format!("/comments?block_id=abc&start_cursor={encoded}&page_size=25"),
             ),
         ] {
             let mut request = callback(
@@ -668,14 +691,17 @@ mod tests {
                     .unwrap(),
                 ["notion://block/abc"]
             );
-            request.url.push('x');
+            let signed_url = request.url.clone();
+            request.url = signed_url.replace(encoded, "other");
+            assert!(binding.resource_uris(&request, Some(&config), None).is_err());
+            request.url = signed_url.replace("page_size=25", "page_size=26");
             assert!(
                 binding
                     .resource_uris(&request, Some(&config), None)
                     .is_err()
             );
         }
-        let input = json!({"query":"notes", "start_cursor":cursor});
+        let input = json!({"query":"notes", "start_cursor":cursor, "page_size":25});
         let binding = ProviderHttpBinding(Provider::Notion(input.clone()));
         let mut search = callback(
             "notion",
@@ -685,10 +711,29 @@ mod tests {
             Some(&input),
         );
         assert!(binding.resource_uris(&search, Some(&config), None).is_ok());
-        search.body = Some(fcp_manifest::Base64Bytes::from_vec(
-            br#"{"query":"notes"}"#.to_vec(),
-        ));
-        assert!(binding.resource_uris(&search, Some(&config), None).is_err());
+        for omitted in ["page_size", "start_cursor"] {
+            let mut body = input.clone();
+            body.as_object_mut().unwrap().remove(omitted);
+            search.body = Some(fcp_manifest::Base64Bytes::from_vec(
+                serde_json::to_vec(&body).unwrap(),
+            ));
+            assert!(binding.resource_uris(&search, Some(&config), None).is_err());
+        }
+        for (operation, mut input) in [
+            ("notion.get_block_children", json!({"block_id":"abc"})),
+            ("notion.list_comments", json!({"block_id":"abc"})),
+            ("notion.search", json!({})),
+            ("notion.query_database", json!({"database_id":"abc"})),
+            ("notion.query_data_source", json!({"data_source_id":"abc"})),
+        ] {
+            for bad in [Value::Null, json!(0), json!(101), json!(1.5), json!("25")] {
+                input["page_size"] = bad;
+                assert!(
+                    notion(operation, &input, "2026-03-11").is_err(),
+                    "{operation}"
+                );
+            }
+        }
         for bad in [
             Value::Null,
             json!("bad\ncursor"),

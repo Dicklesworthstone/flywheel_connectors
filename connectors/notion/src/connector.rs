@@ -718,6 +718,14 @@ impl NotionConnector {
                 | "notion.list_comments"
         ) {
             optional_safe_cursor(input, "start_cursor")?;
+            if input.get("page_size").is_some_and(|size| {
+                !size.as_u64().is_some_and(|n| (1..=100).contains(&n))
+            }) {
+                return Err(FcpError::InvalidRequest {
+                    code: 1003,
+                    message: "page_size must be an integer between 1 and 100".into(),
+                });
+            }
         }
         resource_uris_for_operation(operation.as_str(), input)
     }
@@ -933,15 +941,11 @@ impl NotionClient {
         let start_cursor = optional_safe_cursor(&input, "start_cursor")?;
 
         let result = self
-            .query_database(database_id, filter, start_cursor.as_deref())
+            .query_database_page(database_id, filter, start_cursor.as_deref(), input["page_size"].as_u64())
             .await
             .map_err(|e: NotionError| e.to_fcp_error())?;
 
-        Ok(json!({
-            "results": result.results,
-            "has_more": result.has_more,
-            "next_cursor": result.next_cursor
-        }))
+        Ok(result.into_output())
     }
 
     async fn invoke_get_data_source(
@@ -970,43 +974,37 @@ impl NotionClient {
             )
             .await
             .map_err(|error| error.to_fcp_error())?;
-        Ok(json!({
-            "results": result.results,
-            "has_more": result.has_more,
-            "next_cursor": result.next_cursor
-        }))
+        Ok(result.into_output())
     }
 
     async fn invoke_search(&self, input: serde_json::Value) -> FcpResult<serde_json::Value> {
         let query = input.get("query").and_then(|v| v.as_str());
         let filter = input.get("filter").cloned();
 
-        let result = self
-            .search_page(query, filter, input["start_cursor"].as_str())
+        let mut result = self
+            .search_page_with_size(query, filter, input["start_cursor"].as_str(), input["page_size"].as_u64())
             .await
             .map_err(|e: NotionError| e.to_fcp_error())?;
 
         // Redact PII from search results — search can expose data across
         // the entire workspace, so strip email/person fields before returning.
-        let redacted: Vec<serde_json::Value> = result
+        result.results = result
             .results
             .into_iter()
             .map(redact_search_result)
             .collect();
 
-        Ok(json!({
-            "results": redacted,
-            "has_more": result.has_more,
-            "next_cursor": result.next_cursor,
-            "result_count": redacted.len(),
-            "sensitivity": "workspace_wide",
-            "provenance": {
-                "source": "notion.search",
-                "derived": false,
-                "scope": "workspace"
-            },
-            "taint": ["external_input", "cross_workspace"]
-        }))
+        let count = result.results.len();
+        let mut output = result.into_output();
+        output["result_count"] = count.into();
+        output["sensitivity"] = json!("workspace_wide");
+        output["provenance"] = json!({
+            "source": "notion.search",
+            "derived": false,
+            "scope": "workspace"
+        });
+        output["taint"] = json!(["external_input", "cross_workspace"]);
+        Ok(output)
     }
 
     async fn invoke_get_block(&self, input: serde_json::Value) -> FcpResult<serde_json::Value> {
@@ -1055,15 +1053,11 @@ impl NotionClient {
         let block_id = require_str(&input, "block_id")?;
 
         let result = self
-            .get_block_children_page(block_id, input["start_cursor"].as_str())
+            .get_block_children_page_with_size(block_id, input["start_cursor"].as_str(), input["page_size"].as_u64())
             .await
             .map_err(|e: NotionError| e.to_fcp_error())?;
 
-        Ok(json!({
-            "results": result.results,
-            "has_more": result.has_more,
-            "next_cursor": result.next_cursor
-        }))
+        Ok(result.into_output())
     }
 
     async fn invoke_append_blocks(&self, input: serde_json::Value) -> FcpResult<serde_json::Value> {
@@ -1105,15 +1099,11 @@ impl NotionClient {
         let block_id = require_str(&input, "block_id")?;
 
         let result = self
-            .list_comments_page(block_id, input["start_cursor"].as_str())
+            .list_comments_page_with_size(block_id, input["start_cursor"].as_str(), input["page_size"].as_u64())
             .await
             .map_err(|e: NotionError| e.to_fcp_error())?;
 
-        Ok(json!({
-            "results": result.results,
-            "has_more": result.has_more,
-            "next_cursor": result.next_cursor
-        }))
+        Ok(result.into_output())
     }
 }
 

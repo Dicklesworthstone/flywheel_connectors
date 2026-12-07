@@ -125,6 +125,32 @@ pub struct PaginatedResponse {
     pub results: Vec<serde_json::Value>,
     pub has_more: bool,
     pub next_cursor: Option<String>,
+    pub request_status: Option<ListRequestStatus>,
+}
+
+/// Notion reports capped result sets even when the final page has no cursor.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ListRequestStatus {
+    Complete,
+    Incomplete {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        incomplete_reason: Option<String>,
+    },
+}
+
+impl PaginatedResponse {
+    pub(crate) fn into_output(self) -> serde_json::Value {
+        let mut output = serde_json::json!({
+            "results": self.results,
+            "has_more": self.has_more,
+            "next_cursor": self.next_cursor,
+        });
+        if let Some(status) = self.request_status {
+            output["request_status"] = serde_json::json!(status);
+        }
+        output
+    }
 }
 
 // ── Error response ──────────────────────────────────────────────
