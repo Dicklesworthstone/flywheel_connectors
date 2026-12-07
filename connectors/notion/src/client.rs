@@ -124,6 +124,16 @@ pub(crate) fn validate_notion_id(id: &str, label: &str) -> NotionResult<()> {
     Ok(())
 }
 
+pub(crate) fn validate_block_content(input: &serde_json::Value) -> NotionResult<()> {
+    if input.get("archived").is_some() || input.get("in_trash").is_some() {
+        return Err(NotionError::Validation {
+            message: "update_block accepts block content only; use delete_block to trash a block"
+                .into(),
+        });
+    }
+    Ok(())
+}
+
 fn validate_pagination_cursor(cursor: &str, label: &str) -> NotionResult<()> {
     if cursor.is_empty() {
         return Err(NotionError::Validation {
@@ -382,12 +392,20 @@ impl NotionClient {
         Ok(serde_json::from_value(data)?)
     }
 
+    fn trash_body(&self) -> serde_json::Value {
+        if self.notion_version.as_str() >= "2026-03-11" {
+            serde_json::json!({ "in_trash": true })
+        } else {
+            serde_json::json!({ "archived": true })
+        }
+    }
+
     /// Archive (soft-delete) a page.
     pub async fn delete_page(&self, page_id: &str) -> NotionResult<Page> {
         validate_notion_id(page_id, "page_id")?;
         let seg = encode_path_segment(page_id);
         let url = format!("{}/pages/{seg}", self.api_url);
-        let body = serde_json::json!({ "archived": true });
+        let body = self.trash_body();
         let data = self.patch(&url, body, true).await?;
         Ok(serde_json::from_value(data)?)
     }
@@ -518,6 +536,7 @@ impl NotionClient {
         validate_notion_id(block_id, "block_id")?;
         let seg = encode_path_segment(block_id);
         let url = format!("{}/blocks/{seg}", self.api_url);
+        validate_block_content(&body)?;
         self.patch(&url, body, true).await
     }
 
@@ -526,7 +545,7 @@ impl NotionClient {
         validate_notion_id(block_id, "block_id")?;
         let seg = encode_path_segment(block_id);
         let url = format!("{}/blocks/{seg}", self.api_url);
-        let body = serde_json::json!({ "archived": true });
+        let body = self.trash_body();
         self.patch(&url, body, true).await
     }
 

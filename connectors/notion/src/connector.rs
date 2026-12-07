@@ -17,6 +17,7 @@ use tracing::{info, instrument};
 use crate::{
     client::{
         DEFAULT_API_URL, DEFAULT_NOTION_VERSION, NotionAuth, NotionClient, normalize_notion_version,
+        validate_block_content,
     },
     error::NotionError,
 };
@@ -672,6 +673,9 @@ impl NotionConnector {
                 operation: operation.as_str().to_owned(),
             })?;
         operation_contracts()?.validate_input(operation, input)?;
+        if operation.as_str() == "notion.update_block" {
+            validate_block_content(input).map_err(|error| error.to_fcp_error())?;
+        }
         if matches!(
             operation.as_str(),
             "notion.query_database"
@@ -1745,6 +1749,24 @@ mod tests {
             let mut request = page_simulation(&token);
             request[field] = value;
             cases.push(request);
+        }
+        let write_token = generate_valid_token(
+            &key,
+            "notion.write",
+            &["notion.update_block"],
+            connector.instance_id(),
+        );
+        let mut update = page_simulation(&write_token);
+        update["operation"] = json!("notion.update_block");
+        update["input"] = json!({"block_id":"block-1","paragraph":{"rich_text":[]}});
+        let allowed: SimulateResponse =
+            serde_json::from_value(connector.handle_simulate(update.clone()).await.unwrap())
+                .unwrap();
+        assert!(allowed.would_succeed);
+        for field in ["archived", "in_trash"] {
+            let mut invalid = update.clone();
+            invalid["input"][field] = json!(true);
+            cases.push(invalid);
         }
         cases.push(page_simulation(&forged));
         cases.push(page_simulation(&denied_resource));

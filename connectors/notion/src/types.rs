@@ -1,6 +1,31 @@
 //! Notion API types.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeMap};
+
+// Older providers can return both names, while 2026-03-11 removed `archived`.
+// Keep the connector's public field and serialized page shape stable.
+fn optional_archived<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<bool>, D::Error> {
+    #[derive(Deserialize)]
+    struct TrashState {
+        in_trash: Option<bool>,
+        archived: Option<bool>,
+    }
+    let state = TrashState::deserialize(deserializer)?;
+    Ok(state.in_trash.or(state.archived))
+}
+
+fn archived_or_false<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(optional_archived(deserializer)?.unwrap_or(false))
+}
+
+fn serialize_archived<T: Serialize, S: Serializer>(
+    archived: &T,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut map = serializer.serialize_map(Some(1))?;
+    map.serialize_entry("archived", archived)?;
+    map.end()
+}
 
 // ── Page ────────────────────────────────────────────────────────
 
@@ -9,7 +34,11 @@ use serde::{Deserialize, Serialize};
 pub struct Page {
     pub id: String,
     pub object: String,
-    #[serde(default)]
+    #[serde(
+        flatten,
+        deserialize_with = "archived_or_false",
+        serialize_with = "serialize_archived"
+    )]
     pub archived: bool,
     pub url: Option<String>,
     pub created_time: Option<String>,
@@ -42,6 +71,11 @@ pub struct Block {
     #[serde(rename = "type")]
     pub block_type: Option<String>,
     pub has_children: Option<bool>,
+    #[serde(
+        flatten,
+        deserialize_with = "optional_archived",
+        serialize_with = "serialize_archived"
+    )]
     pub archived: Option<bool>,
     pub created_time: Option<String>,
     pub last_edited_time: Option<String>,
@@ -146,6 +180,29 @@ mod tests {
         assert!(page.last_edited_time.is_none());
         assert!(page.parent.is_none());
         assert!(page.properties.is_none());
+    }
+
+    #[test]
+    fn trash_state_uses_current_field_even_when_legacy_field_is_present() {
+        for flags in [
+            json!({"in_trash": true}),
+            json!({"in_trash": true, "archived": false}),
+        ] {
+            let mut data = json!({"id":"p1","object":"page"});
+            data.as_object_mut()
+                .unwrap()
+                .extend(flags.as_object().unwrap().clone());
+            let page: Page = serde_json::from_value(data.clone()).unwrap();
+            assert!(page.archived);
+            assert_eq!(serde_json::to_value(page).unwrap()["archived"], true);
+
+            data["object"] = json!("block");
+            data["paragraph"] = json!({"rich_text":[]});
+            let block: Block = serde_json::from_value(data).unwrap();
+            assert_eq!(block.archived, Some(true));
+            assert_eq!(block.extra, json!({"paragraph":{"rich_text":[]}}));
+            assert_eq!(serde_json::to_value(block).unwrap()["archived"], true);
+        }
     }
 
     #[test]

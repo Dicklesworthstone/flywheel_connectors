@@ -74,10 +74,11 @@ impl ProviderHttpBinding {
                 )
             }
             Provider::Notion(input) => {
-                if !notion_headers(request, config, notion_version_env) {
-                    return Err(refused());
-                }
-                ("https://api.notion.com/v1", notion(operation, input)?)
+                let version = validated_notion_version(request, config, notion_version_env)?;
+                (
+                    "https://api.notion.com/v1",
+                    notion(operation, input, version)?,
+                )
             }
         };
         let configured =
@@ -131,11 +132,11 @@ fn json_header(request: &HostEgressHttpRequest) -> bool {
         .any(|h| h.name.eq_ignore_ascii_case("content-type") && h.value == "application/json")
 }
 
-fn notion_headers(
+fn validated_notion_version<'a>(
     request: &HostEgressHttpRequest,
-    config: &Value,
-    environment: Option<&str>,
-) -> bool {
+    config: &'a Value,
+    environment: Option<&'a str>,
+) -> HostResult<&'a str> {
     let version = config
         .get("notion_version")
         .and_then(Value::as_str)
@@ -156,7 +157,7 @@ fn notion_headers(
             })
         })
         .unwrap_or("2026-03-11");
-    request.headers.len() == 3
+    let valid = request.headers.len() == 3
         && json_header(request)
         && request
             .headers
@@ -165,7 +166,8 @@ fn notion_headers(
         && request
             .headers
             .iter()
-            .any(|h| h.name.eq_ignore_ascii_case("notion-version") && h.value == version)
+            .any(|h| h.name.eq_ignore_ascii_case("notion-version") && h.value == version);
+    valid.then_some(version).ok_or_else(refused)
 }
 
 struct Projection {
@@ -297,7 +299,7 @@ fn notion_parent(input: &Value) -> HostResult<String> {
     resource.ok_or_else(refused)
 }
 
-fn notion(operation: &str, input: &Value) -> HostResult<Projection> {
+fn notion(operation: &str, input: &Value, version: &str) -> HostResult<Projection> {
     let cursor = match operation {
         "notion.search"
         | "notion.query_database"
@@ -362,7 +364,12 @@ fn notion(operation: &str, input: &Value) -> HostResult<Projection> {
                     ("GET", path, None)
                 }
                 "notion.delete_block" | "notion.delete_page" => {
-                    ("PATCH", path, Some(json!({"archived": true})))
+                    let field = if version >= "2026-03-11" {
+                        "in_trash"
+                    } else {
+                        "archived"
+                    };
+                    ("PATCH", path, Some(json!({(field): true})))
                 }
                 "notion.update_page" => (
                     "PATCH",
@@ -372,6 +379,9 @@ fn notion(operation: &str, input: &Value) -> HostResult<Projection> {
                     ),
                 ),
                 "notion.update_block" => {
+                    if input.get("archived").is_some() || input.get("in_trash").is_some() {
+                        return Err(refused());
+                    }
                     let mut body = input.clone();
                     body.as_object_mut().ok_or_else(refused)?.remove("block_id");
                     ("PATCH", path, Some(body))
@@ -476,20 +486,29 @@ mod tests {
             .find(|h| h.name == "notion-version")
             .unwrap();
         version.value = "2025-09-03".to_string();
-        assert!(!notion_headers(&request, &json!({}), None));
-        assert!(notion_headers(&request, &json!({}), Some("2025-09-03")));
-        assert!(!notion_headers(
-            &request,
-            &json!({"notion_version":"2026-03-11"}),
-            Some("2025-09-03")
-        ));
+        assert!(validated_notion_version(&request, &json!({}), None).is_err());
+        assert_eq!(
+            validated_notion_version(&request, &json!({}), Some("2025-09-03")).unwrap(),
+            "2025-09-03"
+        );
+        assert!(
+            validated_notion_version(
+                &request,
+                &json!({"notion_version":"2026-03-11"}),
+                Some("2025-09-03")
+            )
+            .is_err()
+        );
         request
             .headers
             .iter_mut()
             .find(|h| h.name == "notion-version")
             .unwrap()
             .value = "2026-03-11".into();
-        assert!(notion_headers(&request, &json!({}), Some("invalid")));
+        assert_eq!(
+            validated_notion_version(&request, &json!({}), Some("invalid")).unwrap(),
+            "2026-03-11"
+        );
     }
 
     #[test]
@@ -619,7 +638,41 @@ mod tests {
             json!(""),
             json!("x".repeat(513)),
         ] {
-            assert!(notion("notion.search", &json!({"start_cursor":bad})).is_err());
+            assert!(notion("notion.search", &json!({"start_cursor":bad}), "2026-03-11").is_err());
+        }
+    }
+
+    #[test]
+    fn notion_legacy_deletes_and_content_updates_have_distinct_wire_bodies() {
+        let binding = ProviderHttpBinding(Provider::Notion(json!({"block_id":"b1"})));
+        let config = json!({"credential_id": CREDENTIAL, "notion_version": "2025-09-03"});
+        let mut request = callback(
+            "notion",
+            "notion.delete_block",
+            "https://api.notion.com/v1/blocks/b1",
+            "PATCH",
+            Some(&json!({"archived":true})),
+        );
+        request
+            .headers
+            .iter_mut()
+            .find(|h| h.name == "notion-version")
+            .unwrap()
+            .value = "2025-09-03".into();
+        assert!(binding.resource_uris(&request, Some(&config), None).is_ok());
+        request.body = Some(fcp_manifest::Base64Bytes::from_vec(
+            br#"{"in_trash":true}"#.to_vec(),
+        ));
+        assert!(binding.resource_uris(&request, Some(&config), None).is_err());
+        for field in ["in_trash", "archived"] {
+            assert!(
+                notion(
+                    "notion.update_block",
+                    &json!({"block_id":"b1",(field):true}),
+                    "2025-09-03",
+                )
+                .is_err()
+            );
         }
     }
 
@@ -633,7 +686,7 @@ mod tests {
             "notion.delete_page",
             &format!("https://notion.example/v1/pages/{id}"),
             "PATCH",
-            Some(&json!({"archived":true})),
+            Some(&json!({"in_trash":true})),
         );
         assert_eq!(
             binding
@@ -642,9 +695,10 @@ mod tests {
             ["notion://page/f441ff71-5c2f-4af7-a275-f587b8cfeb89"]
         );
         for bytes in [
-            br#"{"archived":false}"#.as_slice(),
-            br#"{"archived":false,"archived":true}"#,
-            br#"{"archived":true,"icon":null}"#,
+            br#"{"in_trash":false}"#.as_slice(),
+            br#"{"in_trash":false,"in_trash":true}"#,
+            br#"{"in_trash":true,"icon":null}"#,
+            br#"{"archived":true}"#,
         ] {
             let mut altered = request.clone();
             altered.body = Some(fcp_manifest::Base64Bytes::from_vec(bytes.to_vec()));
@@ -661,11 +715,12 @@ mod tests {
                 .resource_uris(&altered, Some(&config), None)
                 .is_err()
         );
-        assert!(notion("notion.get_page", &json!({"page_id":".."})).is_err());
+        assert!(notion("notion.get_page", &json!({"page_id":".."}), "2026-03-11").is_err());
         assert!(
             notion(
                 "notion.create_page",
-                &json!({"parent":{"page_id":"abc", "workspace":true}})
+                &json!({"parent":{"page_id":"abc", "workspace":true}}),
+                "2026-03-11"
             )
             .is_err()
         );

@@ -17,11 +17,11 @@ use fcp_prelude::{CapabilityConstraints, CapabilityToken, FcpError};
 use serde_json::json;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{header, method, path},
+    matchers::{body_json, header, method, path},
 };
 
 use fcp_notion::{
-    client::{DEFAULT_NOTION_VERSION, NotionClient},
+    client::{DEFAULT_NOTION_VERSION, NotionAuth, NotionClient},
     connector::NotionConnector,
     error::NotionError,
 };
@@ -518,27 +518,38 @@ async fn update_page_success() {
     assert_eq!(page.id, "page-42");
 }
 
-/// `delete_page` archives the page.
 #[fcp_async_core::runtime::test]
-async fn delete_page_success() {
-    let mock_server = MockServer::start().await;
-
-    Mock::given(method("PATCH"))
-        .and(path("/v1/pages/page-42"))
-        .respond_with(ResponseTemplate::new(200).set_body_json({
-            let mut p = page_json("page-42", "Archived");
-            p["archived"] = json!(true);
-            p
-        }))
-        .mount(&mock_server)
-        .await;
-
-    let client = NotionClient::new("ntn_test")
-        .unwrap()
-        .with_api_url(&format!("{}/v1", mock_server.uri()));
-
-    let page = client.delete_page("page-42").await.unwrap();
-    assert_eq!(page.id, "page-42");
+async fn page_and_block_deletes_use_the_configured_version_trash_field() {
+    for (version, field) in [("2025-09-03", "archived"), ("2026-03-11", "in_trash")] {
+        let server = MockServer::start().await;
+        let client =
+            NotionClient::new_with_version(NotionAuth::Token("ntn_test".into()), Some(version))
+                .unwrap()
+                .with_api_url(&format!("{}/v1", server.uri()))
+                .with_retry_config(0);
+        for (collection, kind) in [("pages", "page"), ("blocks", "block")] {
+            Mock::given(method("PATCH"))
+                .and(path(format!("/v1/{collection}/item-42")))
+                .and(header("notion-version", version))
+                .and(body_json(json!({(field): true})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "item-42", "object": kind, (field): true
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        assert!(client.delete_page("item-42").await.unwrap().archived);
+        assert_eq!(client.delete_block("item-42").await.unwrap()[field], true);
+        for key in ["archived", "in_trash"] {
+            let err = client
+                .update_block("item-42", json!({(key): true}))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, NotionError::Validation { .. }));
+        }
+        server.verify().await;
+    }
 }
 
 /// `query_database` returns paginated results.
@@ -834,7 +845,7 @@ async fn invoke_delete_page_through_connector() {
         .and(path("/v1/pages/pg-42"))
         .respond_with(ResponseTemplate::new(200).set_body_json({
             let mut p = page_json("pg-42", "Archived");
-            p["archived"] = json!(true);
+            p["in_trash"] = json!(true);
             p
         }))
         .mount(&mock_server)
@@ -859,6 +870,7 @@ async fn invoke_delete_page_through_connector() {
         .unwrap();
 
     assert_eq!(result["page"]["id"], "pg-42");
+    assert_eq!(result["page"]["archived"], true);
 }
 
 /// Invoke `notion.get_database` through the connector.
@@ -1074,7 +1086,7 @@ async fn invoke_delete_block_through_connector() {
             "id": "blk-1",
             "object": "block",
             "type": "paragraph",
-            "archived": true
+            "in_trash": true
         })))
         .mount(&mock_server)
         .await;
@@ -1098,6 +1110,7 @@ async fn invoke_delete_block_through_connector() {
         .unwrap();
 
     assert_eq!(result["block"]["id"], "blk-1");
+    assert_eq!(result["block"]["in_trash"], true);
 }
 
 /// Invoke `notion.get_block_children` through the connector.
