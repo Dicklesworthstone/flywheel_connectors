@@ -18,6 +18,7 @@ const OP_LIST_REMINDERS: &str = "apple_reminders.list_reminders";
 const OP_CREATE_REMINDER: &str = "apple_reminders.create_reminder";
 const OP_GET_REMINDER: &str = "apple_reminders.get_reminder";
 const OP_COMPLETE_REMINDER: &str = "apple_reminders.complete_reminder";
+const OP_RESCHEDULE_REMINDER: &str = "apple_reminders.reschedule_reminder";
 
 const CAP_READ: &str = "apple_reminders.read";
 const CAP_WRITE: &str = "apple_reminders.write";
@@ -67,6 +68,12 @@ fn apple_reminders_schema_operation_and_error_contracts_are_advertised() {
                 capability: CAP_WRITE,
                 required_input_fields: &["reminder_id"],
                 output_fields: &["id", "title", "completed"],
+            },
+            OperationContract {
+                id: OP_RESCHEDULE_REMINDER,
+                capability: CAP_WRITE,
+                required_input_fields: &["reminder_id", "due_at"],
+                output_fields: &["id", "resource_uri", "due_at", "remind_at"],
             },
         ],
     );
@@ -149,6 +156,14 @@ fn apple_reminders_advertises_complete_operation_matrix_with_user_facing_metadat
         (OP_GET_REMINDER, CAP_READ, RiskLevel::Low, SafetyTier::Safe, IdempotencyClass::Strict, None),
         (
             OP_COMPLETE_REMINDER,
+            CAP_WRITE,
+            RiskLevel::Medium,
+            SafetyTier::Risky,
+            IdempotencyClass::BestEffort,
+            Some(ApprovalMode::Policy),
+        ),
+        (
+            OP_RESCHEDULE_REMINDER,
             CAP_WRITE,
             RiskLevel::Medium,
             SafetyTier::Risky,

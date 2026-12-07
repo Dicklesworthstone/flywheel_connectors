@@ -170,6 +170,25 @@ on run argv
 end run
 "#;
 
+const RESCHEDULE_REMINDER_SCRIPT: &str = r#"
+on run argv
+  set reminderId to item 1 of argv
+  set scheduledDate to missing value
+  if (count of argv) is 2 then set scheduledDate to my dateAtInstant(item 2 of argv)
+  tell application "Reminders"
+    set targetReminder to reminder id reminderId
+    if not my sameId((id of targetReminder as text), reminderId) then error "Reminders returned a different identifier"
+    try
+      if due date of targetReminder is not scheduledDate then set due date of targetReminder to scheduledDate
+      if remind me date of targetReminder is not scheduledDate then set remind me date of targetReminder to scheduledDate
+      return my encodeResult({(id of targetReminder as text), my instantText(due date of targetReminder), my instantText(remind me date of targetReminder)})
+    on error messageText number errorNumber
+      error "FCP_REMINDER_SCHEDULE_UNCONFIRMED" number -27002
+    end try
+  end tell
+end run
+"#;
+
 #[derive(Debug, Clone)]
 pub struct ScriptInvocation {
     pub script: &'static str,
@@ -235,6 +254,62 @@ fn optional_instant(value: &str) -> AppleRemindersResult<Option<String>> {
         .ok_or_else(|| AppleRemindersError::Parse("Invalid timestamp returned by Reminders".into()))
 }
 
+fn scheduled_instant(value: &Value) -> AppleRemindersResult<String> {
+    value.as_str().and_then(normalized_instant).ok_or_else(|| {
+        AppleRemindersError::Config(
+            "due_at must be a whole-second RFC 3339 timestamp with a UTC offset".into(),
+        )
+    })
+}
+
+pub(crate) struct ReminderSchedule(Option<String>);
+
+impl ReminderSchedule {
+    pub(crate) fn from_input(input: &Value) -> AppleRemindersResult<Self> {
+        if input.as_object().is_some_and(|fields| {
+            fields
+                .keys()
+                .any(|field| !matches!(field.as_str(), "reminder_id" | "due_at"))
+        }) {
+            return Err(AppleRemindersError::Config(
+                "reschedule_reminder accepts only reminder_id and due_at".into(),
+            ));
+        }
+        match input.get("due_at") {
+            Some(Value::Null) => Ok(Self(None)),
+            Some(value) => scheduled_instant(value).map(|instant| Self(Some(instant))),
+            None => Err(AppleRemindersError::Config(
+                "due_at is required; pass null to clear the due time and alert".into(),
+            )),
+        }
+    }
+
+    fn invocation(&self, reminder_id: &str) -> ScriptInvocation {
+        let mut args = vec![reminder_id.to_owned()];
+        args.extend(self.0.iter().cloned());
+        ScriptInvocation {
+            script: RESCHEDULE_REMINDER_SCRIPT,
+            args,
+        }
+    }
+
+    fn receipt(&self, raw: &str, requested_id: &str) -> AppleRemindersResult<Value> {
+        let [id, due, alert]: [String; 3] =
+            decode_result(raw).map_err(|_| AppleRemindersError::ScheduleUnconfirmed)?;
+        let due_at =
+            optional_instant(&due).map_err(|_| AppleRemindersError::ScheduleUnconfirmed)?;
+        let remind_at =
+            optional_instant(&alert).map_err(|_| AppleRemindersError::ScheduleUnconfirmed)?;
+        if id != requested_id || due_at != self.0 || remind_at != self.0 {
+            return Err(AppleRemindersError::ScheduleUnconfirmed);
+        }
+        Ok(json!({
+            "id": id, "resource_uri": reminder_resource_uri(&id),
+            "due_at": due_at, "remind_at": remind_at,
+        }))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ReminderDetails<'a> {
     body: &'a str,
@@ -261,13 +336,7 @@ impl<'a> ReminderDetails<'a> {
         };
         let due_at = input
             .get("due_at")
-            .map(|value| {
-                value.as_str().and_then(normalized_instant).ok_or_else(|| {
-                    AppleRemindersError::Config(
-                        "due_at must be a whole-second RFC 3339 timestamp with a UTC offset".into(),
-                    )
-                })
-            })
+            .map(scheduled_instant)
             .transpose()?;
         Ok((title, Self { body, due_at }))
     }
@@ -413,10 +482,21 @@ impl AppleRemindersClient {
     }
 
     fn run_checked_invocation(&self, invocation: ScriptInvocation) -> AppleRemindersResult<String> {
-        let command = self.build_command(invocation);
-        let output: BoundedOutput =
-            run_with_budget(command, self.subprocess_timeout, self.request_budget)
-                .map_err(map_subprocess_error)?;
+        Self::output_text(self.run_script(invocation).map_err(map_subprocess_error)?)
+    }
+
+    fn run_script(
+        &self,
+        invocation: ScriptInvocation,
+    ) -> Result<BoundedOutput, bounded_subprocess::SubprocessError> {
+        run_with_budget(
+            self.build_command(invocation),
+            self.subprocess_timeout,
+            self.request_budget,
+        )
+    }
+
+    fn output_text(output: BoundedOutput) -> AppleRemindersResult<String> {
         if !output.status.success() {
             return Err(AppleRemindersError::Process(
                 String::from_utf8_lossy(&output.stderr).trim().to_string(),
@@ -553,6 +633,44 @@ return my encodeResult({collectionCount})"#,
             args: vec![reminder_id.to_owned()],
         })?;
         reminder_detail(&raw, reminder_id)
+    }
+
+    pub(crate) fn reschedule_reminder(
+        &self,
+        reminder_id: &str,
+        schedule: &ReminderSchedule,
+    ) -> AppleRemindersResult<Value> {
+        Self::ensure_supported()?;
+        self.reschedule_checked(reminder_id, schedule)
+    }
+
+    fn reschedule_checked(
+        &self,
+        reminder_id: &str,
+        schedule: &ReminderSchedule,
+    ) -> AppleRemindersResult<Value> {
+        let output =
+            self.run_script(schedule.invocation(reminder_id))
+                .map_err(|error| match error {
+                    bounded_subprocess::SubprocessError::Wait(_)
+                    | bounded_subprocess::SubprocessError::Timeout { .. } => {
+                        AppleRemindersError::ScheduleUnconfirmed
+                    }
+                    other => map_subprocess_error(other),
+                })?;
+        if output.status.code().is_none() {
+            return Err(AppleRemindersError::ScheduleUnconfirmed);
+        }
+        let raw = Self::output_text(output).map_err(|error| match error {
+            AppleRemindersError::Parse(_) => AppleRemindersError::ScheduleUnconfirmed,
+            AppleRemindersError::Process(message)
+                if message.contains("FCP_REMINDER_SCHEDULE_UNCONFIRMED") =>
+            {
+                AppleRemindersError::ScheduleUnconfirmed
+            }
+            other => other,
+        })?;
+        schedule.receipt(&raw, reminder_id)
     }
 
     pub fn complete_reminder(&self, reminder_id: &str) -> AppleRemindersResult<Value> {
@@ -710,9 +828,17 @@ for arg in "$@"; do
   index=$((index + 1))
 done
 case "$*" in
+  *FCP_FAKE_PARTIAL_SCHEDULE*) printf 'FCP_REMINDER_SCHEDULE_UNCONFIRMED (-27002)\n' >&2; exit 1 ;;
   *FCP_FAKE_NONZERO*) printf 'bounded stderr redacted\n' >&2; exit 7 ;;
   *FCP_FAKE_TIMEOUT*) exec /bin/sleep 30 ;;
   *FCP_FAKE_LARGE_STDERR*) dd if=/dev/zero bs=1024 count=1030 2>/dev/null | tr '\000' x >&2; exit 9 ;;
+  *FCP_REMINDER_SCHEDULE_UNCONFIRMED*)
+    [ "$3" = "--" ] && [ "$4" = "rem-1" ] || exit 2
+    case "$#" in
+      5) printf '["rem-1","%s","%s"]\n' "$5" "$5" ;;
+      4) printf '["rem-1","",""]\n' ;;
+      *) exit 2 ;;
+    esac ;;
   *) printf '["rem-1","Fake Reminder","Personal","L1"]\n'; exit 0 ;;
 esac
 "#,
@@ -755,6 +881,60 @@ esac
         assert_eq!(
             normalized_instant("2026-11-01T01:30:00-05:00").as_deref(),
             Some("2026-11-01T06:30:00Z")
+        );
+    }
+
+    #[test]
+    fn reschedule_requires_an_explicit_valid_schedule_and_receipt_for_the_same_item() {
+        let id = "R/1";
+        for input in [
+            json!({"reminder_id":id}),
+            json!({"reminder_id":id,"due_at":""}),
+            json!({"reminder_id":id,"due_at":"2027-01-14T09:00:00"}),
+            json!({"reminder_id":id,"due_at":"2027-01-14T09:00:00.1Z"}),
+            json!({"reminder_id":id,"due_at":null,"title":"rename"}),
+        ] {
+            assert!(ReminderSchedule::from_input(&input).is_err());
+        }
+        let timed = ReminderSchedule::from_input(&json!({
+            "reminder_id":id,"due_at":"2027-01-14T09:00:00-05:00"
+        }))
+        .unwrap();
+        let instant = "2027-01-14T14:00:00Z";
+        assert_eq!(timed.invocation(id).args, [id, instant]);
+        let receipt = timed
+            .receipt(&json!([id, instant, instant]).to_string(), id)
+            .unwrap();
+        assert_eq!(
+            receipt,
+            json!({"id":id,"resource_uri":reminder_resource_uri(id),
+            "due_at":instant,"remind_at":instant})
+        );
+        for wrong in [
+            json!(["r/1", instant, instant]),
+            json!([id, "", instant]),
+            json!([id, instant, ""]),
+            json!([id, instant, "garbled"]),
+            json!([id, instant]),
+            json!([id, instant, "2027-01-14T09:00:00Z"]),
+        ] {
+            let error = timed.receipt(&wrong.to_string(), id).unwrap_err();
+            assert!(matches!(
+                error.to_fcp_error(),
+                fcp_prelude::FcpError::External {
+                    retryable: false,
+                    ..
+                }
+            ));
+        }
+        let clear = ReminderSchedule::from_input(&json!({"reminder_id":id,"due_at":null})).unwrap();
+        assert_eq!(clear.invocation(id).args, [id]);
+        let cleared = clear.receipt(&json!([id, "", ""]).to_string(), id).unwrap();
+        assert!(cleared["due_at"].is_null() && cleared["remind_at"].is_null());
+        assert!(
+            clear
+                .receipt(&json!([id, "", instant]).to_string(), id)
+                .is_err()
         );
     }
 
@@ -1026,6 +1206,25 @@ end run"#,
             .run_checked_invocation(client.create_reminder_invocation(title, Some(list)))
             .expect("fake osascript should succeed");
         assert!(stdout.contains("Fake Reminder"));
+
+        for requested in [json!("2027-01-14T09:00:00-05:00"), Value::Null] {
+            let schedule =
+                ReminderSchedule::from_input(&json!({"reminder_id":"rem-1","due_at":requested}))
+                    .unwrap();
+            let receipt = client.reschedule_checked("rem-1", &schedule).unwrap();
+            assert_eq!(receipt["due_at"], json!(schedule.0));
+            assert_eq!(receipt["remind_at"], receipt["due_at"]);
+        }
+        let clear = ReminderSchedule::from_input(&json!({"due_at":null})).unwrap();
+        assert!(matches!(
+            client.reschedule_checked("FCP_FAKE_PARTIAL_SCHEDULE", &clear),
+            Err(AppleRemindersError::ScheduleUnconfirmed)
+        ));
+        let limited = client.for_invocation(Instant::now(), Some(100)).unwrap();
+        assert!(matches!(
+            limited.reschedule_checked("FCP_FAKE_TIMEOUT", &clear),
+            Err(AppleRemindersError::DeadlineAfterDispatch)
+        ));
 
         let argv = fs::read_to_string(&argv_log).expect("read fake argv log");
         assert!(argv.contains("argv[0]=-e"));

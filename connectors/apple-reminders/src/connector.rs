@@ -16,7 +16,7 @@ use fcp_sdk::prelude::*;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use crate::client::{AppleRemindersClient, ReminderDetails};
+use crate::client::{AppleRemindersClient, ReminderDetails, ReminderSchedule};
 use crate::types::AppleRemindersConfig;
 
 const MANIFEST_TOML: &str = include_str!("../manifest.toml");
@@ -28,6 +28,7 @@ const OP_LIST_REMINDERS: &str = "apple_reminders.list_reminders";
 const OP_CREATE_REMINDER: &str = "apple_reminders.create_reminder";
 const OP_GET_REMINDER: &str = "apple_reminders.get_reminder";
 const OP_COMPLETE_REMINDER: &str = "apple_reminders.complete_reminder";
+const OP_RESCHEDULE_REMINDER: &str = "apple_reminders.reschedule_reminder";
 const OPERATION_ORDER: &[&str] = &[
     OP_HEALTH,
     OP_LIST_LISTS,
@@ -35,6 +36,7 @@ const OPERATION_ORDER: &[&str] = &[
     OP_CREATE_REMINDER,
     OP_COMPLETE_REMINDER,
     OP_GET_REMINDER,
+    OP_RESCHEDULE_REMINDER,
 ];
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -153,6 +155,12 @@ impl AppleRemindersConnector {
             OP_COMPLETE_REMINDER => client
                 .complete_reminder(item_id(&req.input)?)
                 .map_err(|error| error.to_fcp_error())?,
+            OP_RESCHEDULE_REMINDER => {
+                let schedule = ReminderSchedule::from_input(&req.input)
+                    .map_err(|error| error.to_fcp_error())?;
+                client.reschedule_reminder(item_id(&req.input)?, &schedule)
+                    .map_err(|error| error.to_fcp_error())?
+            }
             operation => {
                 return Err(FcpError::InvalidRequest {
                     code: 1004,
@@ -360,6 +368,16 @@ impl FcpConnector for AppleRemindersConnector {
             let error = error.to_fcp_error();
             return Ok(SimulateResponse::denied(req.id, error.to_string(), error.error_code()));
         }
+        if req.operation.as_str() == OP_RESCHEDULE_REMINDER
+            && let Err(error) = ReminderSchedule::from_input(&req.input)
+        {
+            let error = error.to_fcp_error();
+            return Ok(SimulateResponse::denied(
+                req.id,
+                error.to_string(),
+                error.error_code(),
+            ));
+        }
         if req.check_availability
             && req.operation.as_str() != OP_HEALTH
             && !cfg!(target_os = "macos")
@@ -392,7 +410,10 @@ fn item_id(input: &serde_json::Value) -> FcpResult<&str> {
 }
 
 fn item_resources(operation: &str, input: &serde_json::Value) -> FcpResult<Vec<String>> {
-    if matches!(operation, OP_GET_REMINDER | OP_COMPLETE_REMINDER) {
+    if matches!(
+        operation,
+        OP_GET_REMINDER | OP_COMPLETE_REMINDER | OP_RESCHEDULE_REMINDER
+    ) {
         return Ok(vec![crate::client::reminder_resource_uri(item_id(input)?)]);
     }
     Ok(Vec::new())
@@ -416,7 +437,7 @@ fn list_selector(input: &serde_json::Value) -> FcpResult<(Option<&str>, Option<&
 fn required_capability(operation: &str) -> FcpResult<CapabilityId> {
     match operation {
         OP_HEALTH | OP_LIST_LISTS | OP_LIST_REMINDERS | OP_GET_REMINDER => Ok(CapabilityId::from_static(CAP_READ)),
-        OP_CREATE_REMINDER | OP_COMPLETE_REMINDER => Ok(CapabilityId::from_static(CAP_WRITE)),
+        OP_CREATE_REMINDER | OP_COMPLETE_REMINDER | OP_RESCHEDULE_REMINDER => Ok(CapabilityId::from_static(CAP_WRITE)),
         _ => Err(FcpError::InvalidRequest {
             code: 1004,
             message: format!("Unknown operation: {operation}"),
@@ -549,7 +570,7 @@ mod tests {
     #[test]
     fn operations_catalog_contains_expected_entries() {
         let operations = AppleRemindersConnector::operations_info();
-        assert_eq!(operations.len(), 6);
+        assert_eq!(operations.len(), 7);
         let operation_ids: Vec<_> = operations
             .iter()
             .map(|operation| operation.id.as_str())
@@ -630,6 +651,7 @@ mod tests {
             OP_CREATE_REMINDER,
             OP_COMPLETE_REMINDER,
             OP_GET_REMINDER,
+            OP_RESCHEDULE_REMINDER,
         ] {
             let marker = format!("[provides.operations.\"{operation}\".ai_hints]");
             let maybe_block = MANIFEST_TOML.split_once(&marker).map(|(_, remainder)| {

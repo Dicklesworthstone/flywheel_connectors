@@ -4,8 +4,7 @@ use fcp_prelude::FcpError;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
-pub enum AppleRemindersError {
-    #[error("configuration error: {0}")]
+pub enum AppleRemindersError {    #[error("configuration error: {0}")]
     Config(String),
 
     #[error("unsupported platform: {0}")]
@@ -20,10 +19,15 @@ pub enum AppleRemindersError {
     #[error("Reminders may have created the reminder; inspect the list before creating another")]
     CreateUnconfirmed,
 
+    #[error("Reminders could not confirm the schedule change; read the reminder before retrying")]
+    ScheduleUnconfirmed,
+
     #[error("invocation deadline expired before osascript was launched")]
     DeadlineBeforeDispatch,
 
-    #[error("invocation deadline expired after osascript was launched; inspect Reminders before repeating a write")]
+    #[error(
+        "invocation deadline expired after osascript was launched; inspect Reminders before repeating a write"
+    )]
     DeadlineAfterDispatch,
 
     /// `osascript` did not return within the configured per-invocation
@@ -48,7 +52,7 @@ impl AppleRemindersError {
                 code: 5001,
                 message: message.clone(),
             },
-            Self::CreateUnconfirmed | Self::DeadlineBeforeDispatch | Self::DeadlineAfterDispatch => FcpError::External {
+            Self::CreateUnconfirmed | Self::ScheduleUnconfirmed | Self::DeadlineBeforeDispatch | Self::DeadlineAfterDispatch => FcpError::External {
                 service: "apple-reminders".into(),
                 message: self.to_string(),
                 status_code: None,

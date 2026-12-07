@@ -10,9 +10,9 @@
 
 ## Purpose
 
-This document fixes the operator-facing contract for `fcp.apple-reminders`. The connector exposes the Apple Reminders surface currently implemented in this crate: local connector health, reminder-list inventory, reminder inventory, reminder creation, and reminder completion through a bounded `/usr/bin/osascript` bridge to the macOS Reminders app.
+The `fcp.apple-reminders` connector can list, read, create, reschedule, and complete reminders through a bounded `/usr/bin/osascript` bridge to the macOS Reminders app.
 
-The connector is intentionally a bounded macOS-local bridge. It is not a Reminders sync engine, iCloud API client, EventKit service, Reminders database reader, reminder editor, reminder deleter, list manager, Smart List client, tag/priority/location manager, shared-list assignment manager, streaming event source, or cross-device task replication layer.
+All provider access uses the signed-in user's local Reminders app and macOS Automation permission.
 
 ## Current Runtime Snapshot
 
@@ -24,6 +24,7 @@ The current crate exposes these runtime operation IDs:
 - `apple_reminders.create_reminder`
 - `apple_reminders.get_reminder`
 - `apple_reminders.complete_reminder`
+- `apple_reminders.reschedule_reminder`
 
 Runtime introspection derives operation descriptions, schemas, risk, safety,
 idempotency, approval mode, and AI hints from the checked-in manifest operation
@@ -56,8 +57,8 @@ Important runtime truths the contract preserves:
 - `self_check()` reports degraded when not configured, failed on non-macOS platforms, and otherwise returns ok with an Automation permission hint. It does not touch Reminders.app.
 - Runtime `invoke()` uses the FCP `InvokeRequest` shape: `operation`, `input`, and `capability_token`.
 - Runtime `invoke()` requires configured and handshaken base state and verifies a bound capability token for the operation capability.
-- Inventory and creation return a `resource_uri` for each reminder. A capability for `get_reminder` or `complete_reminder` can restrict `resource_allow` to that exact URI. Both simulation and invocation derive it from the requested ID. The URI suffix is the lowercase hexadecimal encoding of the ID’s UTF-8 bytes.
-- Runtime `simulate()` validates known operation, configured state, handshake state, and bound capability token. It does not validate full input schema, macOS platform availability, Reminders.app availability, or Automation permission.
+- Inventory and creation return a `resource_uri` for each reminder. A capability for `get_reminder`, `reschedule_reminder`, or `complete_reminder` can restrict `resource_allow` to that exact URI. Both simulation and invocation derive it from the requested ID. The URI suffix is the lowercase hexadecimal encoding of the ID’s UTF-8 bytes.
+- Runtime `simulate()` validates the operation, configuration, handshake, bound capability token, item identifiers and scheduling inputs. An availability check also verifies the macOS platform.
 - Runtime `shutdown()` clears config, client, verifier, configured state, and handshaken state.
 - Runtime `subscribe()` and `unsubscribe()` are unsupported.
 
@@ -73,6 +74,7 @@ The runtime uses these local AppleScript request shapes:
 | `apple_reminders.create_reminder` | `apple_reminders.write` | `title` | Create a reminder with optional notes and a time-based alert in the requested `list_name`, configured default list, or first list. |
 | `apple_reminders.get_reminder` | `apple_reminders.read` | `reminder_id` | Read one reminder’s title, body, completion state, and due date. |
 | `apple_reminders.complete_reminder` | `apple_reminders.write` | `reminder_id` | Run a static script that finds a reminder by stable identifier and sets `completed` to true. |
+| `apple_reminders.reschedule_reminder` | `apple_reminders.write` | `reminder_id`, `due_at` | Set both the due time and alert to a whole-second RFC 3339 instant with an explicit offset. Pass JSON null to clear both. |
 
 Process and parsing behavior:
 
@@ -100,9 +102,9 @@ This README documents runtime truth and keeps current drift visible:
 - Runtime has no network capability and intentionally does not call iCloud or any Apple web service.
 - Runtime `health()` can report ready on non-macOS after configuration because platform failure is checked by `doctor()`, `self_check()`, and actual client operations.
 - `self_check()` does not verify that Reminders.app can be automated; it only returns the Automation permission hint on macOS.
-- `simulate()` does not validate required input fields, blank string constraints, platform support, app availability, or Automation permission.
-- Runtime capability verification does not bind reminder list IDs, list names, reminder IDs, or reminder titles as resource URIs.
-- The manifest and introspection expose reminder creation and completion writes. There is no edit, delete, reopen, move, priority, tag, subtask, location, assignment, section, or list-management operation.
+- Schedule simulation checks the requested instant or explicit null before reporting that the update is allowed.
+- Item operations bind reminder IDs to resource URIs. Inventory and creation require collection-wide authority.
+- `reschedule_reminder` returns the confirmed ID, resource URI, due time and alert. If the schedule cannot be confirmed after a write, inspect `get_reminder` before repeating the request.
 - List selection is by display list name only. Duplicate list names are not disambiguated.
 - The connector lists all reminders returned by the Reminders scripting dictionary, including completed reminders.
 - `create_reminder` accepts a title, optional notes in `body`, and a whole-second RFC 3339 `due_at` with an explicit offset (e.g. `2027-01-14T09:00:00-05:00`). A scheduled create sets the due date and alert together. The receipt confirms the stored notes, destination and both instants. `get_reminder` returns `due_at` and `remind_at` in UTC, or null, alongside the existing localized `due` string. If creation times out or the receipt is uncertain, inspect the list before creating another reminder.
@@ -117,9 +119,9 @@ A follow-up parity bead should decide whether to expose richer reminder fields, 
 The current Apple Reminders README slice documents the existing runtime surface:
 
 - macOS-local `osascript` configuration and canonical binary enforcement
-- List inventory, reminder inventory, reminder creation, and reminder completion operations
+- List inventory, reminder inventory, reminder creation, scheduling, and completion operations
 - Local health, doctor, self-check, introspection, simulate, invoke, subscribe, unsubscribe, and shutdown behavior
-- Capability-token verification and current empty resource-URI binding
+- Capability-token verification and reminder-specific resource URI binding
 - Static-script and argv behavior for user values
 - Bounded subprocess timeout, kill, stdout/stderr cap, and process-error behavior
 - Runtime/manifest/platform drift around the subprocess carveout, Automation permission, list ambiguity, limited reminder fields, simulation, deadlines, and unsupported Reminders features
@@ -145,7 +147,7 @@ The current Apple Reminders README slice documents the existing runtime surface:
 - No iCloud API client.
 - No EventKit service.
 - No direct Reminders database access.
-- No reminder edit, delete, reopen, move, priority, URL, tag, subtask, section, or location operation.
+- Schedule changes cover the due time and alert. Other reminder fields cannot be edited through this operation.
 - No reminder-list creation, rename, delete, template, sharing, or assignment operation.
 - No account-scoped list selection.
 - No Smart List management.

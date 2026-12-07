@@ -29,6 +29,7 @@ const OP_LIST_LISTS: &str = "apple_reminders.list_lists";
 const OP_LIST_REMINDERS: &str = "apple_reminders.list_reminders";
 const OP_CREATE_REMINDER: &str = "apple_reminders.create_reminder";
 const OP_COMPLETE_REMINDER: &str = "apple_reminders.complete_reminder";
+const OP_RESCHEDULE_REMINDER: &str = "apple_reminders.reschedule_reminder";
 
 const CAP_READ: &str = "apple_reminders.read";
 const CAP_WRITE: &str = "apple_reminders.write";
@@ -42,10 +43,17 @@ async fn item_grants_allow_only_the_selected_reminder() {
     let instance = make_instance_id("scoped");
     let (connector, key) = configure_and_handshake(&instance).await;
     let resource = "apple-reminders://reminder/522f31";
-    for (op, cap) in [("apple_reminders.get_reminder", CAP_READ), (OP_COMPLETE_REMINDER, CAP_WRITE)] {
+    for (op, cap) in [
+        ("apple_reminders.get_reminder", CAP_READ),
+        (OP_COMPLETE_REMINDER, CAP_WRITE),
+        (OP_RESCHEDULE_REMINDER, CAP_WRITE),
+    ] {
         let token = || scoped_token(&key, &instance, op, cap, &ZoneId::private(), resource);
         for (id, allowed) in [("R/1", true), ("r/1", false), ("*", false), ("", false)] {
-            let input = json!({"reminder_id":id});
+            let mut input = json!({"reminder_id":id});
+            if op == OP_RESCHEDULE_REMINDER {
+                input["due_at"] = Value::Null;
+            }
             let request = SimulateRequest::new(connector.id().clone(), OperationId::from_static(op),
                 ZoneId::private(), input.clone(), token());
             assert_eq!(connector.simulate(request).await.unwrap().would_succeed, allowed);
@@ -55,6 +63,48 @@ async fn item_grants_allow_only_the_selected_reminder() {
                 assert!(matches!(err, FcpError::InvalidRequest { .. } | FcpError::ResourceNotAllowed { .. }));
             }
         }
+    }
+}
+
+#[fcp_async_core::runtime::test]
+async fn malformed_reschedules_cannot_dispatch_or_simulate_successfully() {
+    let instance = make_instance_id("invalid-schedule");
+    let (connector, key) = configure_and_handshake(&instance).await;
+    let zone = ZoneId::private();
+    for input in [
+        json!({"reminder_id":"R/1"}),
+        json!({"reminder_id":"R/1","due_at":"2027-01-14"}),
+        json!({"reminder_id":"R/1","due_at":null,"completed":true}),
+    ] {
+        let token = || {
+            scoped_token(
+                &key,
+                &instance,
+                OP_RESCHEDULE_REMINDER,
+                CAP_WRITE,
+                &zone,
+                "apple-reminders://reminder/522f31",
+            )
+        };
+        let request = SimulateRequest::new(
+            connector.id().clone(),
+            OperationId::from_static(OP_RESCHEDULE_REMINDER),
+            zone.clone(),
+            input.clone(),
+            token(),
+        );
+        assert!(!connector.simulate(request).await.unwrap().would_succeed);
+        let error = connector
+            .invoke(invoke_request(
+                connector.id(),
+                OP_RESCHEDULE_REMINDER,
+                &zone,
+                input,
+                token(),
+            ))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, FcpError::InvalidRequest { .. }));
     }
 }
 

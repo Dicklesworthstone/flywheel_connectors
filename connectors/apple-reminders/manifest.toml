@@ -5,13 +5,13 @@ min_mesh_version = "2.0.0"
 min_protocol = "fcp2-sym/2.0"
 protocol_features = []
 max_datagram_bytes = 65000
-interface_hash = "blake3-256:fcp.interface.v2:7ed107e39337647d76682e4918628ed5f73e3efb8ee04225239a31846fa59c67"
+interface_hash = "blake3-256:fcp.interface.v2:43678144f893aa4d6bf05c06fe77b5a003660bab3e3a5985c2f67c741cf46e72"
 
 [connector]
 id = "fcp.apple-reminders"
 name = "Apple Reminders"
 version = "0.1.0"
-description = "macOS-local Apple Reminders connector for list inventory, reminder inventory, reminder creation, and completion"
+description = "macOS-local Apple Reminders connector for reading, creating, scheduling, and completing reminders"
 archetypes = ["knowledge", "operational"]
 format = "native"
 
@@ -348,6 +348,62 @@ type = "string"
 
 [provides.operations."apple_reminders.complete_reminder".output_schema.properties.completed]
 type = "boolean"
+
+[provides.operations."apple_reminders.reschedule_reminder"]
+description = "Set or clear a reminder's due time and alert"
+capability = "apple_reminders.write"
+risk_level = "medium"
+safety_tier = "risky"
+requires_approval = "policy"
+idempotency = "best_effort"
+
+[provides.operations."apple_reminders.reschedule_reminder".network_constraints]
+host_allow = ["none.invalid"]
+port_allow = [0]
+ip_allow = []
+cidr_deny = []
+deny_localhost = true
+deny_private_ranges = true
+deny_tailnet_ranges = true
+require_sni = false
+spki_pins = []
+deny_ip_literals = true
+require_host_canonicalization = true
+dns_max_ips = 0
+max_redirects = 0
+connect_timeout_ms = 10000
+total_timeout_ms = 30000
+max_response_bytes = 65536
+
+[provides.operations."apple_reminders.reschedule_reminder".ai_hints]
+when_to_use = "Use the stable reminder ID to change an existing due time and alert, or clear both with an explicit null."
+common_mistakes = ["Omitting due_at when the user requested clearing the schedule.", "Sending a local time without its UTC offset.", "Retrying an uncertain write without checking get_reminder first."]
+examples = ['{"reminder_id":"REMINDER-ID","due_at":"2027-01-14T09:00:00-05:00"}', '{"reminder_id":"REMINDER-ID","due_at":null}']
+related = ["apple_reminders.get_reminder", "apple_reminders.list_reminders"]
+
+[provides.operations."apple_reminders.reschedule_reminder".input_schema]
+type = "object"
+required = ["reminder_id", "due_at"]
+additionalProperties = false
+
+[provides.operations."apple_reminders.reschedule_reminder".input_schema.properties.reminder_id]
+type = "string"
+minLength = 1
+
+[provides.operations."apple_reminders.reschedule_reminder".input_schema.properties.due_at]
+type = ["string", "null"]
+format = "date-time"
+description = "Whole-second RFC 3339 instant with an explicit offset, or null to remove both the due time and alert."
+
+[provides.operations."apple_reminders.reschedule_reminder".output_schema]
+type = "object"
+required = ["id", "resource_uri", "due_at", "remind_at"]
+
+[provides.operations."apple_reminders.reschedule_reminder".output_schema.properties]
+id = { type = "string" }
+resource_uri = { type = "string" }
+due_at = { type = ["string", "null"], format = "date-time" }
+remind_at = { type = ["string", "null"], format = "date-time" }
 
 [provides.operations."apple_reminders.get_reminder"]
 description = "Read a single reminder by its stable identifier"
