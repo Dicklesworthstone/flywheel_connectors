@@ -246,6 +246,39 @@ async fn local_non_mock_temp_vault_exercises_read_write_request_response_paths()
     .await;
     assert_eq!(search["count"], 1);
     assert_eq!(search["results"][0]["path"], "projects/acceptance.md");
+    assert!(search.get("next_cursor").is_none());
+
+    let page = invoke_ok(
+        &connector, &signing_key, &instance_id, CAP_READ, OP_SEARCH,
+        json!({ "query": "acceptance", "limit": 1 }),
+    ).await;
+    assert_eq!(page["results"][0]["path"], "daily/2026-05-14.md");
+    assert_eq!(page["next_cursor"], json!({ "path": "daily/2026-05-14.md", "line": 3 }));
+    let next = invoke_ok(
+        &connector, &signing_key, &instance_id, CAP_READ, OP_SEARCH,
+        json!({ "query": "acceptance", "cursor": page["next_cursor"] }),
+    ).await;
+    assert!(next["results"].as_array().unwrap().iter().all(|note| {
+        note["path"].as_str().unwrap() > "daily/2026-05-14.md"
+    }));
+    assert!(next["results"].as_array().unwrap().iter().any(|note| note["path"] == "projects/flywheel.md"));
+    assert!(next.get("next_cursor").is_none());
+    for invalid in [
+        json!({"query": "hit", "limit": 0}),
+        json!({"query": "hit", "limit": 101}),
+        json!({"query": "hit", "cursor": {"path": "note.md"}}),
+        json!({"query": "hit", "cursor": {"path": "note.md", "line": 0}}),
+        json!({"query": "hit", "cursor": {"path": "../note.md", "line": 1}}),
+    ] {
+        let token = capability_token(&signing_key, CAP_READ, OP_SEARCH, &instance_id);
+        let request = invoke_request(OP_SEARCH, invalid.clone(), token.clone());
+        let simulation = fcp_prelude::SimulateRequest::new(
+            request.connector_id.clone(), request.operation.clone(), request.zone_id.clone(),
+            invalid, token,
+        );
+        assert!(!connector.simulate(simulation).await.unwrap().would_succeed);
+        assert!(connector.invoke(request).await.is_err());
+    }
 
     let tags = invoke_ok(
         &connector,

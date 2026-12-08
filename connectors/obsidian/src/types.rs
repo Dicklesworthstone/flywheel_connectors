@@ -51,6 +51,14 @@ pub struct SearchMatch {
     pub text: String,
 }
 
+/// Exclusive position in a search ordered by vault-relative path and line.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SearchCursor {
+    pub path: String,
+    pub line: usize,
+}
+
 /// Tag with usage count.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TagInfo {

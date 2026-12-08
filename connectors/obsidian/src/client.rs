@@ -10,7 +10,7 @@ use cap_std::fs::{Dir, OpenOptions};
 use fcp_sdk::{ConnectorRuntime, ConnectorRuntimeConfig};
 
 use crate::error::{ObsidianError, ObsidianResult};
-use crate::types::{Backlink, Note, NoteEntry, SearchMatch, SearchResult, TagInfo, VaultHealth};
+use crate::types::{Backlink, Note, NoteEntry, SearchCursor, SearchMatch, SearchResult, TagInfo, VaultHealth};
 
 /// Client for interacting with an Obsidian vault on the local filesystem.
 pub struct ObsidianClient {
@@ -265,6 +265,59 @@ impl ObsidianClient {
         })?;
         results.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(results)
+    }
+
+    /// Find a bounded page of matching lines after an exclusive path/line position.
+    pub(crate) fn search_page(
+        &self,
+        query: &str,
+        limit: usize,
+        after: Option<&SearchCursor>,
+    ) -> ObsidianResult<(Vec<SearchResult>, Option<SearchCursor>)> {
+        if !(1..=100).contains(&limit) {
+            return Err(ObsidianError::InvalidInput("limit must be between 1 and 100".into()));
+        }
+        if let Some(cursor) = after {
+            sanitize_path_segment(&cursor.path)?;
+            if cursor.line == 0 || !cursor.path.ends_with(".md") {
+                return Err(ObsidianError::InvalidInput("cursor requires a markdown path and a positive line".into()));
+            }
+        }
+        let query_lower = query.to_lowercase();
+        let mut paths = Vec::new();
+        self.visit_notes(Path::new("."), |path| {
+            if let Some(path) = path.to_str()
+                && after.is_none_or(|cursor| path >= cursor.path.as_str())
+            {
+                paths.push(path.to_owned());
+            }
+        })?;
+        paths.sort_unstable();
+        let mut results: Vec<SearchResult> = Vec::new();
+        let mut remaining = limit;
+        for path in paths {
+            let Ok(content) = self.vault.read_to_string(&path) else { continue };
+            let skip = after.filter(|cursor| cursor.path == path).map_or(0, |cursor| cursor.line);
+            let mut lines = content.lines().enumerate().skip(skip)
+                .filter(|(_, text)| text.to_lowercase().contains(&query_lower));
+            let matches: Vec<_> = lines.by_ref().take(remaining)
+                .map(|(index, text)| SearchMatch { line: index + 1, text: text.to_owned() })
+                .collect();
+            remaining -= matches.len();
+            if !matches.is_empty() {
+                let title = Path::new(&path).file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                results.push(SearchResult { path, title, matches });
+            }
+            // Look ahead for a real match, even if it occurs in the next note.
+            // The last full page therefore has no spurious continuation.
+            if remaining == 0 && lines.next().is_some() {
+                let last = results.last().expect("a positive page limit was filled");
+                let line = last.matches.last().expect("search groups are nonempty").line;
+                let cursor = SearchCursor { path: last.path.clone(), line };
+                return Ok((results, Some(cursor)));
+            }
+        }
+        Ok((results, None))
     }
 
     /// List all tags across the vault.
@@ -725,6 +778,42 @@ mod tests {
         client.create_note("test.md", "HELLO world").unwrap();
         let results = client.search("hello").unwrap();
         assert_eq!(results.len(), 1);
+    }
+
+    #[test]
+    fn search_pages_resume_between_lines_and_across_notes() {
+        let (_dir, client) = setup_vault();
+        client.create_note("z.md", "hiT\nhit").unwrap();
+        client.create_note("folder/a.md", "unmatched\nHit\nHIT").unwrap();
+        client.create_note(".hidden/ignore.md", "hit").unwrap();
+        let (first, cursor) = client.search_page("hit", 1, None).unwrap();
+        assert_eq!(first[0].path, "folder/a.md");
+        assert_eq!(first[0].matches[0].line, 2);
+        let (second, cursor) = client.search_page("hit", 2, Some(&cursor.unwrap())).unwrap();
+        assert_eq!(second.len(), 2);
+        assert_eq!(second[0].matches[0].line, 3);
+        assert_eq!(second[1].path, "z.md");
+        assert_eq!(second[1].matches[0].line, 1);
+        let (last, cursor) = client.search_page("hit", 1, Some(&cursor.unwrap())).unwrap();
+        assert_eq!(last[0].matches[0].line, 2);
+        assert!(cursor.is_none());
+        let (empty, cursor) = client.search_page("absent", 2, None).unwrap();
+        assert!(empty.is_empty() && cursor.is_none());
+    }
+
+    #[test]
+    fn search_continuation_resumes_after_a_deleted_note_in_the_current_vault() {
+        let (_dir, client) = setup_vault();
+        client.create_note("b.md", "hit").unwrap();
+        client.create_note("z.md", "hit").unwrap();
+        let (_, cursor) = client.search_page("hit", 1, None).unwrap();
+        client.delete_note("b.md").unwrap();
+        client.create_note("a.md", "hit").unwrap();
+        client.create_note("c.md", "hit").unwrap();
+        let (results, continuation) = client.search_page("hit", 100, cursor.as_ref()).unwrap();
+        let paths: Vec<_> = results.iter().map(|note| note.path.as_str()).collect();
+        assert_eq!(paths, ["c.md", "z.md"]);
+        assert!(continuation.is_none());
     }
 
     #[test]

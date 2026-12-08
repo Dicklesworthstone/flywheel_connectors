@@ -467,6 +467,18 @@ type = "object"
 description = "Text to search for"
 type = "string"
 
+[provides.operations."obsidian.search".input_schema.properties.limit]
+type = "integer"
+minimum = 1
+maximum = 100
+description = "Maximum matching lines per page"
+
+[provides.operations."obsidian.search".input_schema.properties.cursor]
+type = "object"
+required = ["path", "line"]
+additionalProperties = false
+properties = { path = { type = "string", minLength = 1 }, line = { type = "integer", minimum = 1 } }
+
 [provides.operations."obsidian.search".output_schema]
 type = "object"
 
@@ -475,6 +487,12 @@ type = "integer"
 
 [provides.operations."obsidian.search".output_schema.properties.results]
 type = "array"
+
+[provides.operations."obsidian.search".output_schema.properties.next_cursor]
+type = "object"
+required = ["path", "line"]
+additionalProperties = false
+properties = { path = { type = "string", minLength = 1 }, line = { type = "integer", minimum = 1 } }
 
 [provides.operations."obsidian.search".ai_hints]
 when_to_use = "When you need to find notes containing specific text"

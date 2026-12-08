@@ -194,18 +194,44 @@ fn operation_contracts() -> FcpResult<&'static OperationContractSet> {
         .map_err(Clone::clone)
 }
 
-fn validate_input(operation: &OperationId, input: &serde_json::Value) -> FcpResult<()> {
+struct SearchPageRequest {
+    limit: usize,
+    cursor: Option<crate::types::SearchCursor>,
+}
+
+fn validate_input(operation: &OperationId, input: &serde_json::Value) -> FcpResult<Option<SearchPageRequest>> {
     operation_contracts()?.validate_input(operation, input)?;
     // The same lexical checks apply to preflight and to real vault operations.
+    if operation.as_str() == OP_SEARCH && (input.get("limit").is_some() || input.get("cursor").is_some()) {
+        let limit = input.get("limit").map_or(Some(50), serde_json::Value::as_u64)
+            .filter(|n| (1..=100).contains(n))
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| FcpError::InvalidRequest {
+                code: 1005, message: "limit must be an integer between 1 and 100".into(),
+            })?;
+        let cursor: Option<crate::types::SearchCursor> = input.get("cursor").cloned()
+            .map(serde_json::from_value).transpose().map_err(|_| FcpError::InvalidRequest {
+                code: 1005, message: "Invalid search cursor".into(),
+            })?;
+        if let Some(cursor) = &cursor {
+            crate::client::sanitize_path_segment(&cursor.path).map_err(|error| error.to_fcp_error())?;
+            if cursor.line == 0 || !cursor.path.ends_with(".md") {
+                return Err(FcpError::InvalidRequest {
+                    code: 1005, message: "A search cursor requires a markdown path and a positive line".into(),
+                });
+            }
+        }
+        return Ok(Some(SearchPageRequest { limit, cursor }));
+    }
     let path_field = match operation.as_str() {
         OP_NOTES_CREATE | OP_NOTES_UPDATE | OP_NOTES_GET | OP_NOTES_DELETE | OP_BACKLINKS_GET => "path",
         OP_NOTES_LIST => "folder",
-        _ => return Ok(()),
+        _ => return Ok(None),
     };
     if let Some(path) = input.get(path_field).and_then(serde_json::Value::as_str) {
         crate::client::sanitize_path_segment(path).map_err(|error| error.to_fcp_error())?;
     }
-    Ok(())
+    Ok(None)
 }
 
 impl ObsidianConnector {
@@ -588,14 +614,22 @@ pub fn operations_info() -> Vec<OperationInfo> {
                 "type": "object",
                 "required": ["query"],
                 "properties": {
-                    "query": { "type": "string", "description": "Text to search for" }
+                    "query": { "type": "string", "description": "Text to search for" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100,
+                               "description": "Maximum matching lines per page" },
+                    "cursor": { "type": "object", "required": ["path", "line"], "additionalProperties": false,
+                                "properties": { "path": { "type": "string", "minLength": 1 },
+                                                "line": { "type": "integer", "minimum": 1 } } }
                 }
             }),
             output_schema: json!({
                 "type": "object",
                 "properties": {
                     "results": { "type": "array" },
-                    "count": { "type": "integer" }
+                    "count": { "type": "integer" },
+                    "next_cursor": { "type": "object", "required": ["path", "line"], "additionalProperties": false,
+                                     "properties": { "path": { "type": "string", "minLength": 1 },
+                                                     "line": { "type": "integer", "minimum": 1 } } }
                 }
             }),
             capability: CapabilityId::from_static(CAP_READ),
@@ -837,7 +871,7 @@ impl FcpConnector for ObsidianConnector {
             });
         }
         let result = self.session().and_then(|session| {
-            validate_input(&req.operation, &req.input)?;
+            let _ = validate_input(&req.operation, &req.input)?;
             session.authorize(
                 &req.connector_id,
                 &req.zone_id,
@@ -896,7 +930,7 @@ impl ObsidianConnector {
     fn invoke_inner(&self, req: InvokeRequest) -> FcpResult<InvokeResponse> {
         let started = Instant::now();
         let session = self.session()?;
-        validate_input(&req.operation, &req.input)?;
+        let search_page = validate_input(&req.operation, &req.input)?;
         let admission = session.admit_bounded(&req, &[VAULT_RESOURCE.to_owned()], u64::MAX)?;
         let operation = req.operation.as_str();
 
@@ -1008,9 +1042,16 @@ impl ObsidianConnector {
                         code: 1005,
                         message: "Missing 'query' field".into(),
                     })?;
-                let results = client.search(query).map_err(|e| e.to_fcp_error())?;
-                let count = results.len();
-                json!({ "results": results, "count": count })
+                let (results, continuation) = if let Some(page) = search_page {
+                    client.search_page(query, page.limit, page.cursor.as_ref()).map_err(|e| e.to_fcp_error())?
+                } else {
+                    (client.search(query).map_err(|e| e.to_fcp_error())?, None)
+                };
+                let mut output = json!({ "results": results, "count": results.len() });
+                if let Some(cursor) = continuation {
+                    output["next_cursor"] = json!(cursor);
+                }
+                output
             }
             OP_TAGS_LIST => {
                 let tags = client.list_tags().map_err(|e| e.to_fcp_error())?;

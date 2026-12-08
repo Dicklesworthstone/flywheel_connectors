@@ -34,6 +34,8 @@ Important runtime truths that the contract must preserve:
 - Note paths are always relative to the vault root and reject `..`, absolute paths, and null bytes.
 - Note discovery only includes `.md` files.
 - Hidden directories such as `.obsidian` are skipped during note listing, search, tag collection, backlink scans, and health note counts.
+- To page `obsidian.search`, send `{"query":"meeting","limit":20}`. The limit counts matching lines across notes and accepts 1–100. The response groups those lines by note, and `count` gives the number of note groups on that page. Supply the returned `next_cursor` as `cursor` with the same query. A cursor without a limit uses 50. The last page omits `next_cursor`.
+- Pages scan UTF-8 note paths in lexical order and resume after the last returned one-based line number. Paged searches skip filenames that cannot be represented in UTF-8 because a JSON cursor cannot identify them unambiguously. Each request reads the current vault, so edits or renames between requests can change subsequent pages. Omitting both pagination fields returns the full search result.
 - `notes.create` automatically creates missing parent directories for nested note paths.
 - `backlinks.get` is a best-effort wikilink scan keyed off the target note stem and the literal pattern `[[<stem>`, not a full Obsidian graph resolver.
 - `tags.list` is a best-effort extractor for inline `#tags` plus simple YAML-style frontmatter tag declarations. It is not a full YAML parser.
@@ -61,7 +63,7 @@ This slice is optimized for note-centric workflows, not for every artifact Obsid
 | Note browsing | In scope | Recursive markdown note discovery, optionally narrowed by folder. |
 | Note read | In scope | Reads full note content plus metadata and extracted tags. |
 | Note create/update/delete | In scope | Whole-file markdown writes only; no partial patching or rename flow. |
-| Search | In scope | Case-insensitive substring search with per-line match output. |
+| Search | In scope | Case-insensitive substring search with per-line match output and optional pagination. |
 | Tags | In scope | Best-effort vault-wide tag aggregation from note content. |
 | Backlinks | In scope | Best-effort `[[wikilink]]` stem scan across markdown notes. |
 | Vault health | In scope | Reports readability, writability, note count, and total vault size. |
