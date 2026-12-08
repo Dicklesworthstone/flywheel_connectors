@@ -894,6 +894,7 @@ impl FcpConnector for ObsidianConnector {
 impl ObsidianConnector {
     #[allow(clippy::too_many_lines)]
     fn invoke_inner(&self, req: InvokeRequest) -> FcpResult<InvokeResponse> {
+        let started = Instant::now();
         let session = self.session()?;
         validate_input(&req.operation, &req.input)?;
         let admission = session.admit_bounded(&req, &[VAULT_RESOURCE.to_owned()], u64::MAX)?;
@@ -981,8 +982,22 @@ impl ObsidianConnector {
                         code: 1005,
                         message: "Missing 'path' field".into(),
                     })?;
-                client.delete_note(path).map_err(|e| e.to_fcp_error())?;
-                json!({ "deleted": true, "path": path })
+                let response = InvokeResponse::ok(
+                    req.id.clone(),
+                    json!({ "deleted": true, "path": path }),
+                );
+                operation_contracts()?.validate_response(&req.operation, &req.id, &response)?;
+                let timeout = self.config.as_ref().ok_or(FcpError::NotConfigured)?.request_timeout_ms;
+                let deadline = started.checked_add(Duration::from_millis(timeout)).ok_or_else(|| {
+                    FcpError::InvalidRequest {
+                        code: 1003,
+                        message: "Configured request timeout exceeds the monotonic clock range".into(),
+                    }
+                })?;
+                admission.publish_local_response_before_deadline(&response, deadline, || {
+                    client.delete_note(path).map_err(|e| e.to_fcp_error())
+                })?;
+                return Ok(response);
             }
             OP_SEARCH => {
                 let query = req

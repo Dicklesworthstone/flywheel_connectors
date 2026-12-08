@@ -16,7 +16,8 @@ use fcp_crypto::{cose::CapabilityTokenBuilder, ed25519::Ed25519SigningKey};
 use fcp_obsidian::connector::{ObsidianConnector, operations_info};
 use fcp_prelude::{
     ApprovalMode, CapabilityConstraints, CapabilityId, CapabilityToken, ConnectorId, FcpConnector,
-    HandshakeRequest, InvokeRequest, InvokeStatus, OperationId, RequestId, SimulateRequest, ZoneId,
+    HandshakeRequest, InvokeRequest, InvokeResponse, InvokeStatus, OperationId, RequestId,
+    SimulateRequest, ZoneId,
 };
 use fcp_testkit::readiness_helpers::{assert_doctor_response_valid, assert_self_check_ready};
 use serde_json::json;
@@ -131,16 +132,18 @@ fn handshake_req(host_public_key: [u8; 32]) -> HandshakeRequest {
     }
 }
 
-fn generate_delete_token(signing_key: &Ed25519SigningKey, instance_id: &str) -> CapabilityToken {
+fn generate_delete_token(signing_key: &Ed25519SigningKey, instance_id: &str, max_bytes: Option<u64>) -> CapabilityToken {
     let now = Utc::now();
     // C3.4: tokens MUST include constraints (default-deny)
     let constraints = CapabilityConstraints {
         resource_allow: vec!["*".into()],
+        max_bytes,
         ..Default::default()
     };
     let mut cbor = Vec::new();
     ciborium::into_writer(&constraints, &mut cbor).expect("serialize constraints");
     let raw = CapabilityTokenBuilder::new()
+        .token_id(b"delete-vault-note")
         .capability_id("obsidian.write")
         .zone_id("z:local")
         .principal("user:test")
@@ -312,6 +315,25 @@ async fn self_check_ready_with_vault_evidence() {
 }
 
 #[fcp_async_core::runtime::test]
+async fn refused_delete_receipt_preserves_the_note() {
+    let (dir, connector, signing_key) = setup_connector().await;
+    let path = "daily/2026-03-21.md";
+    let before = fs::read(dir.path().join(path)).unwrap();
+    let limit = 8192_usize;
+    let token = generate_delete_token(&signing_key, connector.instance_id(), Some(limit as u64));
+    let mut request = invoke_req(OP_NOTES_DELETE, json!({ "path": path }), token);
+    // The ID occurs once in each envelope. Fill the signed byte budget so that
+    // the smallest success fits admission, but the actual receipt cannot fit.
+    let minimum = InvokeResponse::ok(request.id.clone(), json!(0));
+    let used = serde_json::to_vec(&request).unwrap().len() + serde_json::to_vec(&minimum).unwrap().len();
+    request.id.0.push_str(&"x".repeat((limit - used) / 2));
+
+    let error = connector.invoke(request).await.unwrap_err();
+    assert!(error.to_string().contains("outcome is unknown"), "{error}");
+    assert_eq!(fs::read(dir.path().join(path)).unwrap(), before);
+}
+
+#[fcp_async_core::runtime::test]
 async fn invoke_delete_note_removes_target_file() {
     let (dir, connector, signing_key) = setup_connector().await;
     let note_path = "scratch/delete-me.md";
@@ -324,7 +346,7 @@ async fn invoke_delete_note_removes_target_file() {
     assert_eq!(details["configured"], true);
     assert_eq!(details["handshaken"], true);
     let instance = details["instance_id"].as_str().expect("host-visible instance");
-    let token = generate_delete_token(&signing_key, instance);
+    let token = generate_delete_token(&signing_key, instance, None);
     let preflight = SimulateRequest::new(
         ConnectorId::from_static("fcp.obsidian"),
         OperationId::from_static(OP_NOTES_DELETE),
@@ -386,7 +408,7 @@ async fn replacement_sessions_revoke_old_vault_authority() {
     let (dir, mut connector, key) = setup_connector().await;
     let path = "projects/flywheel.md";
     let old_instance = connector.instance_id().to_owned();
-    let old_token = generate_delete_token(&key, &old_instance);
+    let old_token = generate_delete_token(&key, &old_instance, None);
     let mut forbidden = handshake_req(key.verifying_key().to_bytes());
     forbidden.zone = ZoneId::work();
     assert!(connector.handshake(forbidden).await.is_err());
