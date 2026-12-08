@@ -595,13 +595,29 @@ impl SqliteClient {
 
     /// Run `VACUUM`.
     pub fn vacuum(&self) -> SqliteResult<ExecuteResult> {
-        self.require_writable()?;
-        self.check_execution()?;
-        self.classify_execution(self.connection.execute_batch("VACUUM").map_err(Into::into))?;
-        Ok(ExecuteResult {
+        let result = self.vacuum_result();
+        self.run_vacuum()?;
+        Ok(result)
+    }
+
+    // VACUUM affects no user rows and preserves the connection's insert rowid.
+    // Its exact response is available without starting the database rebuild.
+    pub(crate) fn vacuum_result(&self) -> ExecuteResult {
+        ExecuteResult {
             rows_affected: 0,
             last_insert_rowid: self.connection.last_insert_rowid(),
-        })
+        }
+    }
+
+    pub(crate) fn run_vacuum(&self) -> SqliteResult<()> {
+        self.require_writable()?;
+        self.check_execution()?;
+        // The progress handler bounds the rebuild. SQLite has committed when
+        // it reports success, including if the clock ticks during its return.
+        match self.connection.execute_batch("VACUUM") {
+            Ok(()) => Ok(()),
+            Err(error) => self.classify_execution(Err(error.into())),
+        }
     }
 
     fn with_authorizer<T>(

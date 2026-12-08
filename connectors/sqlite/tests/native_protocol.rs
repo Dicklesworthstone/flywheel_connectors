@@ -460,32 +460,32 @@ fn native_transaction_ownership_lease_fencing_and_eof_preserve_file_integrity() 
     );
 }
 
-#[test]
-fn native_unreturned_transaction_identifier_does_not_strand_a_transaction() {
-    let mut process = NativeProcess::start();
-    let key = Ed25519SigningKey::generate();
-    let (instance, resource) = process.establish(&key, json!({"database_path": ":memory:"}));
+fn small_response_request(
+    key: &Ed25519SigningKey,
+    instance: &str,
+    resource: &str,
+    operation: &str,
+) -> Value {
     let mut ceiling = 4_096_u64;
-    let mut selected = None;
     // The grant's own serialized bytes count toward its allowance. Calibrate
     // using the actual typed message until admission can fit a minimal response
-    // but cannot fit BEGIN's larger transaction-ID envelope. COSE signatures
+    // but cannot fit the operation result with its resource URIs. COSE signatures
     // serialize as byte arrays, so their decimal lengths vary slightly.
     for _ in 0..128 {
         let mut request = support::request(
-            &key,
-            &instance,
-            &resource,
-            "sqlite.transaction.begin",
+            key,
+            instance,
+            resource,
+            operation,
             json!({}),
         );
         request["capability_token"] = json!(support::token(
-            &key,
-            &instance,
-            "sqlite.transaction.begin",
+            key,
+            instance,
+            operation,
             "user:sqlite-test",
             CapabilityConstraints {
-                resource_allow: vec![resource.clone()],
+                resource_allow: vec![resource.to_owned()],
                 max_bytes: Some(ceiling),
                 ..Default::default()
             }
@@ -497,14 +497,54 @@ fn native_unreturned_transaction_identifier_does_not_strand_a_transaction() {
             .len() as u64;
         let available = ceiling.saturating_sub(request_bytes);
         if (minimum_response..minimum_response + 64).contains(&available) {
-            selected = Some(request);
-            break;
+            return request;
         }
         ceiling = request_bytes + minimum_response + 32;
     }
+    panic!("could not calibrate finite response allowance");
+}
+
+#[test]
+fn native_refused_vacuum_preserves_free_pages_until_response_can_be_admitted() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("vacuum.sqlite");
+    let database = rusqlite::Connection::open(&path).unwrap();
+    database.execute_batch(
+        "PRAGMA auto_vacuum = NONE;
+         CREATE TABLE retained (data BLOB);
+         INSERT INTO retained VALUES (zeroblob(131072));
+         DELETE FROM retained;",
+    ).unwrap();
+    let free_pages = || database.pragma_query_value(
+        None, "freelist_count", |row| row.get::<_, u64>(0),
+    ).unwrap();
+    let before = free_pages();
+    assert!(before > 0);
+
+    let mut process = NativeProcess::start();
+    let key = Ed25519SigningKey::generate();
+    let (instance, resource) = process.establish(&key, json!({"database_path": path}));
+    let refused = process.rpc(
+        "invoke",
+        small_response_request(&key, &instance, &resource, "sqlite.vacuum"),
+    );
+    assert!(refused["error"].to_string().contains("outcome is unknown"), "{refused}");
+    assert_eq!(free_pages(), before);
+    let success = process.invoke(support::request(
+        &key, &instance, &resource, "sqlite.vacuum", json!({}),
+    ));
+    assert_eq!(success.result.unwrap()["result"]["rows_affected"], 0);
+    assert_eq!(free_pages(), 0);
+}
+
+#[test]
+fn native_unreturned_transaction_identifier_does_not_strand_a_transaction() {
+    let mut process = NativeProcess::start();
+    let key = Ed25519SigningKey::generate();
+    let (instance, resource) = process.establish(&key, json!({"database_path": ":memory:"}));
     let response = process.rpc(
         "invoke",
-        selected.expect("calibrate finite BEGIN response allowance"),
+        small_response_request(&key, &instance, &resource, "sqlite.transaction.begin"),
     );
     assert!(
         response["error"].to_string().contains("outcome is unknown"),

@@ -48,6 +48,7 @@ enum Publication<'a> {
     Statement(PreparedWrite<'a>),
     Commit(&'a SqliteClient),
     Rollback(&'a SqliteClient),
+    Vacuum(&'a SqliteClient),
 }
 
 impl Publication<'_> {
@@ -56,6 +57,7 @@ impl Publication<'_> {
             Self::Statement(write) => write.publish(),
             Self::Commit(client) => client.commit_transaction(),
             Self::Rollback(client) => client.rollback_transaction(),
+            Self::Vacuum(client) => client.run_vacuum(),
         }
         .map_err(|error| error.to_fcp_error())
     }
@@ -609,7 +611,7 @@ impl SqliteConnector {
             .map_err(|error| error.to_fcp_error())?;
         if matches!(
             request.operation.as_str(),
-            "sqlite.execute" | "sqlite.batch" | "sqlite.transaction.commit" | "sqlite.transaction.rollback"
+            "sqlite.execute" | "sqlite.batch" | "sqlite.transaction.commit" | "sqlite.transaction.rollback" | "sqlite.vacuum"
         ) {
             let result = self.publish_mutation(&request, resources, witness, deadline);
             // RELEASE, an explicit end, or SQLite's own interrupt/conflict
@@ -715,6 +717,10 @@ impl SqliteConnector {
                 };
                 Ok((action, json!({ "result": { "txn_id": txn_id, "status": status } })))
             }
+            "sqlite.vacuum" => Ok((
+                Publication::Vacuum(client),
+                json!({ "result": client.vacuum_result() }),
+            )),
             _ => Err(SqliteError::InvalidInput(format!("unsupported mutation {operation}"))),
         }
     }
@@ -756,7 +762,6 @@ impl SqliteConnector {
             "sqlite.schema.columns" => self.invoke_schema_columns(input).await,
             "sqlite.transaction.begin" => self.invoke_transaction_begin(input).await,
             "sqlite.health" => self.invoke_sqlite_health().await,
-            "sqlite.vacuum" => self.invoke_vacuum(input).await,
             "sqlite.pragma" => self.invoke_pragma(input).await,
             _ => Err(SqliteError::InvalidInput(format!(
                 "unknown SQLite operation `{operation}`"
@@ -1004,25 +1009,6 @@ impl SqliteConnector {
             "health": health,
             "active_transaction_id": self.active_transaction_id,
         }))
-    }
-
-    async fn invoke_vacuum(
-        &self,
-        input: &serde_json::Value,
-    ) -> Result<serde_json::Value, SqliteError> {
-        if input.get("txn_id").is_some() {
-            return Err(SqliteError::InvalidInput(
-                "sqlite.vacuum does not accept txn_id".into(),
-            ));
-        }
-        if self.active_transaction_id.is_some() {
-            return Err(SqliteError::Transaction(
-                "sqlite.vacuum cannot run while a transaction is active".into(),
-            ));
-        }
-        let client = self.require_client()?;
-        let result = client.vacuum()?;
-        Ok(json!({ "result": result }))
     }
 
     async fn invoke_pragma(
