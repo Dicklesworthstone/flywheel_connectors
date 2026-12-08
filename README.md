@@ -2464,6 +2464,8 @@ pressure into additional burst credit.
 
 On Unix, `FCP_HOST_EGRESS_SOCKET` binds a second host listener dedicated to `POST /rpc/egress/http` and `POST /rpc/egress/tcp`. Give it an absolute socket path in an existing directory owned by the host user with mode `0700`. For example, create a private runtime directory and set `FCP_HOST_EGRESS_SOCKET=/run/user/1000/fcp/egress.sock` on the host. Set `host_egress_proxy_url` or `FCP_HOST_EGRESS_PROXY_URL` to that same path on the connector. `FCP_HOST_BIND` continues to serve the operator API.
 
+Each TCP or Unix HTTP listener serves up to 256 connections at once. Additional connections wait in the operating system's listen backlog. A peer has 30 seconds to submit its first request headers. After 30 seconds without a new request, the host retires an established connection once its admitted responses and HTTP/2 streams finish.
+
 Both listeners share the egress request limit. Calls require a live invocation permit, and previously admitted work can continue to use the callback socket during shutdown drain. The host sets the socket mode to `0600` and refuses occupied paths. Strict native launch still requires a working OS sandbox handoff.
 
 During shutdown, the operator listener stops accepting connections and lets active HTTP responses finish. HTTP/1 keep-alive connections close after their response and HTTP/2 streams drain through GOAWAY. The egress callback listener stays available while operator requests and invocation jobs finish. Each listener allows 65 seconds for active connections to finish. If the deadline expires, the host cancels the remaining connection workers, reports the failure, and proceeds with connector retirement.

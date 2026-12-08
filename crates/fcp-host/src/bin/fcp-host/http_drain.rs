@@ -16,9 +16,16 @@ use hyper_util::server::conn::auto::Builder;
 use hyper_util::service::TowerToHyperService;
 use tower::ServiceExt;
 
+// Per listener, so traffic on the public TCP endpoint cannot consume slots
+// reserved for the private Unix egress socket.
+const MAX_CONNECTIONS: usize = 256;
+const REQUEST_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub(super) struct Connections {
     workers: FuturesUnordered<task::JoinHandle<()>>,
     stop: watch::Receiver<bool>,
+    capacity: usize,
+    request_idle_timeout: Duration,
 }
 
 impl Connections {
@@ -26,6 +33,8 @@ impl Connections {
         Self {
             workers: FuturesUnordered::new(),
             stop,
+            capacity: MAX_CONNECTIONS,
+            request_idle_timeout: REQUEST_IDLE_TIMEOUT,
         }
     }
 
@@ -35,6 +44,16 @@ impl Connections {
         let mut stop = pin!(wait_for_shutdown(&mut self.stop).fuse());
         let workers = &mut self.workers;
         loop {
+            // Leave excess connections in the kernel's bounded backlog.
+            // Do not accept a socket, allocate a worker, or poll the listener
+            // while every slot is occupied.
+            let at_capacity = workers.len() >= self.capacity;
+            let next_socket = async {
+                if at_capacity {
+                    pending::<()>().await;
+                }
+                accept.as_mut().await
+            };
             let completed = async {
                 if workers.is_empty() {
                     return pending().await;
@@ -48,7 +67,7 @@ impl Connections {
                         tracing::warn!(%error, "HTTP connection worker failed");
                     }
                 }
-                result = accept => return Some(result),
+                result = next_socket.fuse() => return Some(result),
             }
         }
     }
@@ -58,6 +77,7 @@ impl Connections {
         IO: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
     {
         let mut stop = self.stop.clone();
+        let request_idle_timeout = self.request_idle_timeout;
         self.workers.push(task::spawn(async move {
             // HTTP/2 dispatches stream work through Hyper's executor. Closing
             // its owner also cancels handlers waiting after the socket is gone.
@@ -70,11 +90,38 @@ impl Connections {
             });
             let mut builder = Builder::new(executor);
             builder.http2().enable_connect_protocol();
-            let service = app.map_request(|r: hyper::Request<Incoming>| r.map(Body::new));
+            let (started, mut requests) = watch::channel(false);
+            let service = app.map_request(move |r: hyper::Request<Incoming>| {
+                let _ = started.send(true);
+                r.map(Body::new)
+            });
             let mut conn =
                 pin!(builder.serve_connection_with_upgrades(io, TowerToHyperService::new(service)));
-            let result = match select(pin!(wait_for_shutdown(&mut stop)), conn.as_mut()).await {
-                Either::Left((_, mut conn)) => {
+            // Hyper's protocol auto-detection and a partial request header
+            // both precede service dispatch. Bound that entire interval,
+            // without imposing a response deadline on streaming operations.
+            let idle = async {
+                loop {
+                    match fcp_async_core::time::timeout(request_idle_timeout, requests.changed())
+                        .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => return pending().await,
+                        Err(_) => return *requests.borrow(),
+                    }
+                }
+            };
+            let stop_accepting = async {
+                match select(pin!(wait_for_shutdown(&mut stop)), pin!(idle)).await {
+                    Either::Left(_) => true,
+                    Either::Right((admitted, _)) => admitted,
+                }
+            };
+            let result = match select(pin!(stop_accepting), conn.as_mut()).await {
+                Either::Left((false, _)) => return,
+                Either::Left((true, mut conn)) => {
+                    // Stop taking new work while already admitted responses
+                    // and streams finish under their own operation budgets.
                     conn.as_mut().graceful_shutdown();
                     conn.await
                 }
@@ -129,6 +176,86 @@ mod tests {
     use std::io::{Read, Write};
 
     const DEADLINE: Duration = Duration::from_secs(10);
+
+    #[fcp_async_core::runtime::test]
+    async fn saturated_listener_waits_for_worker_exit_or_shutdown_without_polling_accept() {
+        let (stop, stopping) = watch::channel(false);
+        let mut connections = Connections::new(stopping);
+        connections.capacity = 1;
+        let (release, released) = oneshot::channel();
+        connections.workers.push(task::spawn(async move {
+            let _ = released.await;
+        }));
+
+        let polled = std::sync::atomic::AtomicBool::new(false);
+        let accept = || async {
+            polled.store(true, std::sync::atomic::Ordering::SeqCst);
+        };
+        assert!(connections.accept(accept()).now_or_never().is_none());
+        assert!(!polled.load(std::sync::atomic::Ordering::SeqCst));
+        release.send(()).unwrap();
+        assert_eq!(
+            timeout(DEADLINE, connections.accept(accept()))
+                .await
+                .unwrap(),
+            Some(())
+        );
+        assert!(polled.load(std::sync::atomic::Ordering::SeqCst));
+
+        connections.workers.push(task::spawn(pending::<()>()));
+        stop.send(true).unwrap();
+        assert_eq!(
+            connections
+                .accept(async { panic!("accepted after shutdown") })
+                .await,
+            None::<()>
+        );
+        for worker in connections.workers.iter() {
+            worker.abort();
+        }
+        timeout(DEADLINE, connections.join_workers()).await.unwrap();
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn incomplete_tcp_request_releases_its_slot_for_the_next_client() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_stop, stopping) = watch::channel(false);
+        let server = task::spawn(async move {
+            let mut connections = Connections::new(stopping);
+            connections.capacity = 1;
+            connections.request_idle_timeout = Duration::from_millis(150);
+            let app = Router::new().route("/", get(|| async { "admitted" }));
+            for _ in 0..2 {
+                let (stream, _) = connections
+                    .accept(listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                connections.spawn(HyperIo::new(stream), app.clone());
+            }
+            connections.drain("tcp", DEADLINE).await
+        });
+        let (sent, received) = oneshot::channel();
+        let slow = std::thread::spawn(move || {
+            let mut stream = std::net::TcpStream::connect_timeout(&addr, DEADLINE).unwrap();
+            stream.set_read_timeout(Some(DEADLINE)).unwrap();
+            stream.write_all(b"GET /").unwrap();
+            sent.send(()).unwrap();
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        });
+        timeout(DEADLINE, received).await.unwrap().unwrap();
+        let response = read_keep_alive_reply(move || {
+            let stream = std::net::TcpStream::connect_timeout(&addr, DEADLINE)?;
+            stream.set_read_timeout(Some(DEADLINE))?;
+            Ok(stream)
+        });
+        let response = timeout(DEADLINE, response).await.unwrap().unwrap().unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.ends_with("admitted"), "{response}");
+        timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+        slow.join().unwrap();
+    }
 
     fn held_response() -> (Router, watch::Receiver<bool>, watch::Sender<bool>) {
         let (entered, seen) = watch::channel(false);
@@ -243,6 +370,41 @@ mod tests {
             .await?;
         let body = axum::body::to_bytes(Body::new(response.into_body()), 1024).await?;
         Ok(String::from_utf8(body.to_vec())?)
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn idle_timeout_allows_an_admitted_http2_stream_to_finish() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (app, mut seen, release) = held_response();
+        let (_stop, stopping) = watch::channel(false);
+        let mut server = task::spawn(async move {
+            let mut connections = Connections::new(stopping);
+            connections.request_idle_timeout = Duration::from_millis(100);
+            let (stream, _) = connections
+                .accept(listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            connections.spawn(HyperIo::new(stream), app);
+            connections.drain("tcp", DEADLINE).await
+        });
+        let response = task::spawn(h2_reply(addr));
+        let _ = timeout(DEADLINE, wait_for_shutdown(&mut seen))
+            .await
+            .unwrap();
+        assert!(*seen.borrow());
+        assert!(
+            timeout(Duration::from_millis(250), &mut server)
+                .await
+                .is_err()
+        );
+        release.send(true).unwrap();
+        assert_eq!(
+            timeout(DEADLINE, response).await.unwrap().unwrap().unwrap(),
+            "admitted reply"
+        );
+        timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
     }
 
     #[fcp_async_core::runtime::test]
