@@ -115,6 +115,7 @@ members = [
     "connectors/cloudflare",
     "connectors/dockerhub",
     "connectors/netlify",
+    "connectors/floo",
     "connectors/shopify",
     "connectors/paypal",
     "connectors/gcp",

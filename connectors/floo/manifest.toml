@@ -1,0 +1,398 @@
+[manifest]
+format = "fcp-connector-manifest"
+schema_version = "2.1"
+min_mesh_version = "2.0.0"
+min_protocol = "fcp2-sym/2.0"
+protocol_features = []
+max_datagram_bytes = 65000
+interface_hash = "blake3-256:fcp.interface.v2:2fa409d699f31c35749739a3bc4ed83fcad49604f7ab0ea7c7739d947c0bb32c"
+
+[connector]
+id = "fcp.floo"
+name = "Floo"
+version = "0.1.0"
+description = "Floo connector for orgs, apps, deploys, runtime logs, environment variables, and API-key verification over the hosted MCP server"
+archetypes = ["operational"]
+format = "native"
+status = "ready"
+
+[connector.state]
+model = "stateless"
+state_schema_version = "1"
+migration_hint = "No durable connector state; one Floo API key is injected at runtime."
+
+[zones]
+home = "z:work"
+allowed_sources = ["z:work", "z:private"]
+allowed_targets = ["z:work"]
+forbidden = ["z:public", "z:community"]
+
+[capabilities]
+required = [
+    "network.dns",
+    "network.egress",
+    "network.tls.sni",
+]
+optional = [
+    "floo.apps.read",
+    "floo.apps.write",
+    "floo.deploys.read",
+    "floo.deploys.write",
+    "floo.logs.read",
+    "floo.env.write",
+]
+forbidden = [
+    "system.exec",
+    "network.listen",
+    "system.privileged",
+]
+
+[provides.operations."floo.orgs.list"]
+description = "List Floo orgs (MCP tool list_orgs)"
+capability = "floo.apps.read"
+risk_level = "low"
+safety_tier = "safe"
+requires_approval = "none"
+idempotency = "none"
+input_schema = { type = "object", description = "Arguments for the underlying Floo MCP tool, per its published schema" }
+output_schema = { type = "object", description = "MCP tool result" }
+
+[provides.operations."floo.orgs.list".network_constraints]
+host_allow = ["api.getfloo.com"]
+port_allow = [443]
+ip_allow = []
+cidr_deny = []
+deny_localhost = true
+deny_private_ranges = true
+deny_tailnet_ranges = true
+require_sni = true
+spki_pins = []
+deny_ip_literals = true
+require_host_canonicalization = true
+dns_max_ips = 16
+max_redirects = 0
+connect_timeout_ms = 10000
+total_timeout_ms = 30000
+max_response_bytes = 4194304
+
+[provides.operations."floo.orgs.list".ai_hints]
+when_to_use = "List the orgs the API key can access."
+common_mistakes = []
+examples = []
+related = []
+
+[provides.operations."floo.apps.list"]
+description = "List Floo apps in an org (MCP tool list_apps)"
+capability = "floo.apps.read"
+risk_level = "low"
+safety_tier = "safe"
+requires_approval = "none"
+idempotency = "none"
+input_schema = { type = "object", description = "Arguments for the underlying Floo MCP tool, per its published schema" }
+output_schema = { type = "object", description = "MCP tool result" }
+
+[provides.operations."floo.apps.list".network_constraints]
+host_allow = ["api.getfloo.com"]
+port_allow = [443]
+ip_allow = []
+cidr_deny = []
+deny_localhost = true
+deny_private_ranges = true
+deny_tailnet_ranges = true
+require_sni = true
+spki_pins = []
+deny_ip_literals = true
+require_host_canonicalization = true
+dns_max_ips = 16
+max_redirects = 0
+connect_timeout_ms = 10000
+total_timeout_ms = 30000
+max_response_bytes = 4194304
+
+[provides.operations."floo.apps.list".ai_hints]
+when_to_use = "List apps in a Floo org."
+common_mistakes = []
+examples = []
+related = []
+
+[provides.operations."floo.apps.create"]
+description = "Create a Floo app (MCP tool create_app)"
+capability = "floo.apps.write"
+risk_level = "medium"
+safety_tier = "risky"
+requires_approval = "none"
+idempotency = "strict"
+input_schema = { type = "object", description = "Arguments for the underlying Floo MCP tool, per its published schema" }
+output_schema = { type = "object", description = "MCP tool result" }
+
+[provides.operations."floo.apps.create".network_constraints]
+host_allow = ["api.getfloo.com"]
+port_allow = [443]
+ip_allow = []
+cidr_deny = []
+deny_localhost = true
+deny_private_ranges = true
+deny_tailnet_ranges = true
+require_sni = true
+spki_pins = []
+deny_ip_literals = true
+require_host_canonicalization = true
+dns_max_ips = 16
+max_redirects = 0
+connect_timeout_ms = 10000
+total_timeout_ms = 30000
+max_response_bytes = 4194304
+
+[provides.operations."floo.apps.create".ai_hints]
+when_to_use = "Create an app from a GitHub repository or Floo-hosted code."
+common_mistakes = []
+examples = []
+related = []
+
+[provides.operations."floo.apps.status"]
+description = "Get Floo app status (MCP tool get_app_status)"
+capability = "floo.apps.read"
+risk_level = "low"
+safety_tier = "safe"
+requires_approval = "none"
+idempotency = "none"
+input_schema = { type = "object", description = "Arguments for the underlying Floo MCP tool, per its published schema" }
+output_schema = { type = "object", description = "MCP tool result" }
+
+[provides.operations."floo.apps.status".network_constraints]
+host_allow = ["api.getfloo.com"]
+port_allow = [443]
+ip_allow = []
+cidr_deny = []
+deny_localhost = true
+deny_private_ranges = true
+deny_tailnet_ranges = true
+require_sni = true
+spki_pins = []
+deny_ip_literals = true
+require_host_canonicalization = true
+dns_max_ips = 16
+max_redirects = 0
+connect_timeout_ms = 10000
+total_timeout_ms = 30000
+max_response_bytes = 4194304
+
+[provides.operations."floo.apps.status".ai_hints]
+when_to_use = "Check whether an app commit is live on dev."
+common_mistakes = []
+examples = []
+related = []
+
+[provides.operations."floo.deploys.list"]
+description = "List Floo deploys (MCP tool list_deploys)"
+capability = "floo.deploys.read"
+risk_level = "low"
+safety_tier = "safe"
+requires_approval = "none"
+idempotency = "none"
+input_schema = { type = "object", description = "Arguments for the underlying Floo MCP tool, per its published schema" }
+output_schema = { type = "object", description = "MCP tool result" }
+
+[provides.operations."floo.deploys.list".network_constraints]
+host_allow = ["api.getfloo.com"]
+port_allow = [443]
+ip_allow = []
+cidr_deny = []
+deny_localhost = true
+deny_private_ranges = true
+deny_tailnet_ranges = true
+require_sni = true
+spki_pins = []
+deny_ip_literals = true
+require_host_canonicalization = true
+dns_max_ips = 16
+max_redirects = 0
+connect_timeout_ms = 10000
+total_timeout_ms = 30000
+max_response_bytes = 4194304
+
+[provides.operations."floo.deploys.list".ai_hints]
+when_to_use = "See deploy history for a Floo app."
+common_mistakes = []
+examples = []
+related = []
+
+[provides.operations."floo.deploys.create"]
+description = "Create a Floo deploy (MCP tool create_deploy)"
+capability = "floo.deploys.write"
+risk_level = "high"
+safety_tier = "risky"
+requires_approval = "none"
+idempotency = "strict"
+input_schema = { type = "object", description = "Arguments for the underlying Floo MCP tool, per its published schema" }
+output_schema = { type = "object", description = "MCP tool result" }
+
+[provides.operations."floo.deploys.create".network_constraints]
+host_allow = ["api.getfloo.com"]
+port_allow = [443]
+ip_allow = []
+cidr_deny = []
+deny_localhost = true
+deny_private_ranges = true
+deny_tailnet_ranges = true
+require_sni = true
+spki_pins = []
+deny_ip_literals = true
+require_host_canonicalization = true
+dns_max_ips = 16
+max_redirects = 0
+connect_timeout_ms = 10000
+total_timeout_ms = 30000
+max_response_bytes = 4194304
+
+[provides.operations."floo.deploys.create".ai_hints]
+when_to_use = "Start a deploy for a Floo app."
+common_mistakes = []
+examples = []
+related = []
+
+[provides.operations."floo.deploys.get"]
+description = "Get a Floo deploy (MCP tool get_deploy)"
+capability = "floo.deploys.read"
+risk_level = "low"
+safety_tier = "safe"
+requires_approval = "none"
+idempotency = "none"
+input_schema = { type = "object", description = "Arguments for the underlying Floo MCP tool, per its published schema" }
+output_schema = { type = "object", description = "MCP tool result" }
+
+[provides.operations."floo.deploys.get".network_constraints]
+host_allow = ["api.getfloo.com"]
+port_allow = [443]
+ip_allow = []
+cidr_deny = []
+deny_localhost = true
+deny_private_ranges = true
+deny_tailnet_ranges = true
+require_sni = true
+spki_pins = []
+deny_ip_literals = true
+require_host_canonicalization = true
+dns_max_ips = 16
+max_redirects = 0
+connect_timeout_ms = 10000
+total_timeout_ms = 30000
+max_response_bytes = 4194304
+
+[provides.operations."floo.deploys.get".ai_hints]
+when_to_use = "Check deploy status; pass wait to block briefly."
+common_mistakes = []
+examples = []
+related = []
+
+[provides.operations."floo.logs.get"]
+description = "Get Floo app runtime logs (MCP tool get_logs)"
+capability = "floo.logs.read"
+risk_level = "low"
+safety_tier = "safe"
+requires_approval = "none"
+idempotency = "none"
+input_schema = { type = "object", description = "Arguments for the underlying Floo MCP tool, per its published schema" }
+output_schema = { type = "object", description = "MCP tool result" }
+
+[provides.operations."floo.logs.get".network_constraints]
+host_allow = ["api.getfloo.com"]
+port_allow = [443]
+ip_allow = []
+cidr_deny = []
+deny_localhost = true
+deny_private_ranges = true
+deny_tailnet_ranges = true
+require_sni = true
+spki_pins = []
+deny_ip_literals = true
+require_host_canonicalization = true
+dns_max_ips = 16
+max_redirects = 0
+connect_timeout_ms = 10000
+total_timeout_ms = 30000
+max_response_bytes = 4194304
+
+[provides.operations."floo.logs.get".ai_hints]
+when_to_use = "Read runtime logs for a Floo app."
+common_mistakes = []
+examples = []
+related = []
+
+[provides.operations."floo.env.set"]
+description = "Set a Floo app environment variable (MCP tool set_env_var)"
+capability = "floo.env.write"
+risk_level = "medium"
+safety_tier = "risky"
+requires_approval = "none"
+idempotency = "strict"
+input_schema = { type = "object", description = "Arguments for the underlying Floo MCP tool, per its published schema" }
+output_schema = { type = "object", description = "MCP tool result" }
+
+[provides.operations."floo.env.set".network_constraints]
+host_allow = ["api.getfloo.com"]
+port_allow = [443]
+ip_allow = []
+cidr_deny = []
+deny_localhost = true
+deny_private_ranges = true
+deny_tailnet_ranges = true
+require_sni = true
+spki_pins = []
+deny_ip_literals = true
+require_host_canonicalization = true
+dns_max_ips = 16
+max_redirects = 0
+connect_timeout_ms = 10000
+total_timeout_ms = 30000
+max_response_bytes = 4194304
+
+[provides.operations."floo.env.set".ai_hints]
+when_to_use = "Set a variable or secret on a Floo app."
+common_mistakes = []
+examples = []
+related = []
+
+[provides.operations."floo.health"]
+description = "Verify Floo API key via MCP tools/list"
+capability = "floo.apps.read"
+risk_level = "low"
+safety_tier = "safe"
+requires_approval = "none"
+idempotency = "strict"
+input_schema = { type = "object", additionalProperties = false, properties = {} }
+output_schema = { type = "object", required = ["healthy", "tool_count"], additionalProperties = false, properties = { healthy = { type = "boolean", const = true }, tool_count = { type = "integer", description = "Number of tools the Floo MCP server exposes" } } }
+
+[provides.operations."floo.health".network_constraints]
+host_allow = ["api.getfloo.com"]
+port_allow = [443]
+ip_allow = []
+cidr_deny = []
+deny_localhost = true
+deny_private_ranges = true
+deny_tailnet_ranges = true
+require_sni = true
+spki_pins = []
+deny_ip_literals = true
+require_host_canonicalization = true
+dns_max_ips = 16
+max_redirects = 0
+connect_timeout_ms = 10000
+total_timeout_ms = 30000
+max_response_bytes = 4194304
+
+[provides.operations."floo.health".ai_hints]
+when_to_use = "Check credentials and MCP reachability."
+common_mistakes = []
+examples = []
+related = []
+
+[sandbox]
+profile = "strict"
+memory_mb = 128
+cpu_percent = 25
+wall_clock_timeout_ms = 30000
+fs_readonly_paths = []
+fs_writable_paths = []
+deny_exec = true
+deny_ptrace = true
