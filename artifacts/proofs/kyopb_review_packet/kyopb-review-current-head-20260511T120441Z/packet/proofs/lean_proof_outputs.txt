@@ -1,0 +1,29 @@
+Command: lake build
+Reviewed revision: a243c6ac54b0810aeb6f611005d1a3acadba2540
+
+Result:
+Built Fcp.Invariants.Audit
+Built Fcp.Invariants.Capability
+Built Fcp.Invariants.Revocation
+Built Fcp.Invariants.Symbol
+Built Fcp.Invariants.Zone
+Built Fcp.Invariants.LatticeDelegation
+Built Fcp
+Build completed successfully (9 jobs).
+
+Theorem names:
+- Fcp.Invariants.LatticeDelegation.lattice_delegation_chain_corruption_rejected
+- Fcp.Invariants.LatticeDelegation.lattice_delegation_sis_assumption_boundary_complete
+- Fcp.Invariants.LatticeDelegation.lattice_trapdoor_capability_unforgeability_reduces_to_sis_assumptions
+
+Assumption ids:
+- FCP-PQ-SIS-HARDNESS-V1
+- FCP-PQ-RANDOM-ORACLE-DOMAIN-SEPARATION-V1
+- FCP-PQ-MP12-CHKP-GPV-ROUTE-CORRESPONDENCE-V1
+- FCP-PQ-IMPLEMENTATION-ENCODING-CORRESPONDENCE-V1
+- FCP-POLICY-DISPATCHER-BINDING-CORRESPONDENCE-V1
+- FCP-POLICY-REPLAY-DENIAL-CORRESPONDENCE-V1
+
+Primary Lean file:
+- lean/Fcp/Invariants/LatticeDelegation.lean
+

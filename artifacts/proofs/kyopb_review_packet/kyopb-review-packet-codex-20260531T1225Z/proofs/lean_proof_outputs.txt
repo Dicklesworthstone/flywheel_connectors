@@ -1,0 +1,31 @@
+Lean proof summary from proof gauntlet `codex-full-gauntlet-origin-20260531T0403Z`.
+
+Reviewed git revision:
+20409b6efac8ec681d5f8482c26790ffa136dd51
+
+Lean source:
+lean/Fcp/Invariants/LatticeDelegation.lean
+
+Source SHA-256:
+003c87900b1e93998e8f4d9b9af4092447002a1ceb069f99d1927d877051c7ee
+
+Theorem ids validated by the gauntlet:
+- lattice_delegation_chain_corruption_rejected
+- lattice_delegation_sis_assumption_boundary_complete
+- lattice_trapdoor_capability_unforgeability_reduces_to_sis_assumptions
+
+Assumption ids validated by the gauntlet:
+- FCP-PQ-SIS-HARDNESS-V1
+- FCP-PQ-RANDOM-ORACLE-DOMAIN-SEPARATION-V1
+- FCP-PQ-MP12-CHKP-GPV-ROUTE-CORRESPONDENCE-V1
+- FCP-PQ-IMPLEMENTATION-ENCODING-CORRESPONDENCE-V1
+- FCP-POLICY-DISPATCHER-BINDING-CORRESPONDENCE-V1
+- FCP-POLICY-REPLAY-DENIAL-CORRESPONDENCE-V1
+
+Gauntlet step result:
+- `validate_lean_ids`: pass
+- `lean_lake_build`: pass
+
+Reviewer note:
+The packet includes theorem and assumption identifiers plus the source hash.
+The full proof-gauntlet record is in `proofs/proof_gauntlet.jsonl`.

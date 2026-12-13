@@ -1,0 +1,31 @@
+{
+  "schema": "fcp.proof_bundle.v1",
+  "run_id": "lattice-assurance-brighttower-current-head-20260511T093946Z",
+  "git_revision": "a243c6ac54b0810aeb6f611005d1a3acadba2540",
+  "source_checkout": "clean current-head clone",
+  "bundle_note": "Original gauntlet script reached an rch SSH/rsync reset at cargo_clippy_host_dispatcher before Cargo ran; the same lane was retried with RCH_REQUIRE_REMOTE=1 and passed, then post-lint checks and evidence materialization/redaction were completed.",
+  "original_gauntlet": {
+    "artifact": "proofs/original-gauntlet.jsonl",
+    "result": "infra_fail",
+    "failed_step": "cargo_clippy_host_dispatcher",
+    "artifact_hash": "sha256:19a0acc5d92473814c811e1168a1e5f4056b37976fa2feb0832cb9dbf473af3d"
+  },
+  "postretry": {
+    "artifact": "proofs/postretry-summary.jsonl",
+    "result": "pass",
+    "artifact_hash": "sha256:c2f3556f98dac32e9225d7e4a47c1de4fdc1ac09aff941546a0bf2890e78ddb9"
+  },
+  "evidence": {
+    "jsonl_records": 55,
+    "artifacts": [
+      "proofs/representation-profile-evidence.jsonl",
+      "proofs/trapgen-delegate-route-evidence.jsonl",
+      "proofs/public-matrix-reconstruction-evidence.jsonl",
+      "proofs/sample-pre-verify-evidence.jsonl",
+      "proofs/lattice-delegation-formal-correspondence-evidence.jsonl",
+      "proofs/lattice-delegation-policy-correspondence-evidence.jsonl",
+      "proofs/lattice-policy-dispatcher-evidence.jsonl"
+    ]
+  },
+  "redaction_scan": "pass"
+}

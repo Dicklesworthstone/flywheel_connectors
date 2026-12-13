@@ -1,0 +1,109 @@
+{
+  "schema_version": "1.0.0",
+  "packet_id": "kyopb-review-packet-codex-20260531T1225Z",
+  "generated_at": "2026-05-31T12:25:00Z",
+  "bead_id": "flywheel_connectors-kyopb.1.3.1.1.6.3",
+  "proof_bead_id": "flywheel_connectors-kyopb.1.3.1.1.6.2",
+  "reviewed_git_revision": "20409b6efac8ec681d5f8482c26790ffa136dd51",
+  "packaging_git_revision": "e56318ef842082dc87994f73edbeb5fe8115dfc3",
+  "primary_contact": "Beads thread flywheel_connectors-kyopb.1.3.1.1.6.3",
+  "review_status": "packet_assembled_not_reviewed",
+  "redaction_policy": {
+    "scope": "packet-local summaries and proof JSONL",
+    "forbidden_private_material_scan": "passed in source gauntlet final redaction scan and packet-local scan",
+    "notes": "Original design docs are cited by repo-relative path and hash. Packet-local summaries avoid private machine paths and private payload labels."
+  },
+  "proof_gauntlet": {
+    "run_id": "codex-full-gauntlet-origin-20260531T0403Z",
+    "result": "pass",
+    "artifact": "proofs/proof_gauntlet.jsonl",
+    "artifact_sha256": "d22e5f9bb773ba20006becf94f3f98cc4e9557b6107d91f1299ff03524412863",
+    "profile_ids": [
+      "SMALL_TEST",
+      "V4_REFERENCE"
+    ],
+    "scenario_ids": [
+      "allow_small_test",
+      "allow_v4_reference",
+      "deny_forged_preimage",
+      "deny_forged_v4_reference",
+      "deny_mismatched_zone",
+      "deny_mismatched_period",
+      "deny_mismatched_operation",
+      "deny_mismatched_principal",
+      "deny_malformed_preimage",
+      "deny_missing_certificate",
+      "deny_incomplete_delegation_chain",
+      "deny_chain_too_deep",
+      "deny_trust_set_replay",
+      "deny_trust_set_replay_v4_reference"
+    ],
+    "benchmark_groups": [
+      "trap_gen",
+      "delegate",
+      "sample_pre",
+      "verify",
+      "full_crypto_route",
+      "host_dispatcher_pipeline"
+    ]
+  },
+  "source_materials": [
+    {
+      "path": "docs/post-quantum/lattice_trapdoor_delegation.md",
+      "sha256": "bcc3646a0c70d9cfa51004a12b274bf9cc42308c9b12ff268ba7f29e5cc0ceb3"
+    },
+    {
+      "path": "docs/post-quantum/lattice_primitive_route_packet_2026-05-08.md",
+      "sha256": "e95b4aeae45adfcb3a82232deeace0ec80812a7a9735b14c92ac91981f10510e"
+    },
+    {
+      "path": "docs/post-quantum/evidence/lattice_primitive_route_packet_2026-05-08.jsonl",
+      "sha256": "ee6ab78962af9bc0ca1693d34537a05d47e832459ee74ddd93c14ec06b7b8bc2"
+    },
+    {
+      "path": "scripts/e2e/lattice_delegation_assurance_gauntlet.sh",
+      "sha256": "58f304ddf513339173245616f9be03f20165bf803df474f833095f391a5ea7ad"
+    },
+    {
+      "path": "scripts/e2e/lattice_delegation_formal_correspondence.sh",
+      "sha256": "6006bc61dca1f23ac26495493c5fb4cf459a58d420376d486904ea3ec53c99fb"
+    },
+    {
+      "path": "lean/Fcp/Invariants/LatticeDelegation.lean",
+      "sha256": "003c87900b1e93998e8f4d9b9af4092447002a1ceb069f99d1927d877051c7ee"
+    },
+    {
+      "path": "crates/fcp-policy/tests/lattice_delegation_proptest.rs",
+      "sha256": "51609e0568801a2e849ac822e05d6f361a0ec79b366fbd3eb78c4dfae653db5e"
+    },
+    {
+      "path": "crates/fcp-host/tests/lattice_policy_dispatcher_e2e.rs",
+      "sha256": "342caede1313689e6a8ec296f68cb5efab80287692bd0a8b38e6b01d813a8beb"
+    },
+    {
+      "path": "crates/fcp-crypto-pq/benches/lattice_vs_ed25519_vs_mldsa.rs",
+      "sha256": "e2ae3612ec2a2875e503fb9ef0bde4e796027154c8e5f5cf2882464cf8a017d1"
+    }
+  ],
+  "files": {
+    "README.md": "1822e73d1cc5908575f9ce6528fe69b90782f9911f0771d3b645cd9853b8c970",
+    "binding_rationale.md": "c044b07921e5fc2b169505ee5c697ad6696fe2edbcf8094811ad22d2f66817df",
+    "design/source_materials.md": "52587e5b29b5806a041a709dcbfa546710c994cfc6effc2c0a434093ef3f6b0d",
+    "findings/README.md": "c941e19d13ccef50afff0e6d7bb02ab4470246198e5150a67a38e96e589285b2",
+    "implementation_file_list.md": "44dc5c89c453e26ccde5bc6ab2c54e63a6c33d35b5cc549446496bfddbb701ee",
+    "invariants/public_material.md": "02f0943eeebb41122f1508b6e9d90fbfff021e7ac2fb368a5522a0004863cbcd",
+    "known_limitations.md": "9c5d6d2c68e1d14ccc922803f6cfb1157551f84cc139f7d5b1c11d4b621a5b46",
+    "parameters/rationale.md": "a567d724adabaf215ed247f7aab5144059189ac117199979d1d1b6e07e468d0b",
+    "proofs/evidence/lattice-delegation-formal-correspondence-evidence.jsonl": "bd01f2bd03731325f634ec21a7c6025d696a810e7fc2ad293ff375804889aa62",
+    "proofs/evidence/lattice-delegation-policy-correspondence-evidence.jsonl": "b71778305669a68ed553d2afb091ac1f3bcf5608fa3c3b391cd075b3ecf6b7bf",
+    "proofs/evidence/lattice-policy-dispatcher-evidence.jsonl": "91d1f9ac437080d59765ed941363e3867d8964588b2bdb0da77554056ae1d126",
+    "proofs/evidence/public-matrix-reconstruction-evidence.jsonl": "c22d70d8d2a9bcd4ea24e56c60ba08607dae6522282ba89431b67be41704c6d9",
+    "proofs/evidence/representation-profile-evidence.jsonl": "294cc5050df45db861e07261c2e18b899ed5810093a94cd87452de06582c4f4c",
+    "proofs/evidence/sample-pre-verify-evidence.jsonl": "540cbc110bd192e6ee20293d31ae01803f4ae2d4092371742c0c568fbfb5c4f7",
+    "proofs/evidence/trapgen-delegate-route-evidence.jsonl": "670cf313f1b80daeeea94ef0457346152f84192a751a5a9fdd56f2e1dfd45d19",
+    "proofs/lean_proof_outputs.txt": "f8bcb0b10cb89ceb721495c6bfde34d4735c2cfd14ad035fca97bd766b357b81",
+    "proofs/proof_gauntlet.jsonl": "d22e5f9bb773ba20006becf94f3f98cc4e9557b6107d91f1299ff03524412863",
+    "replay_denial_evidence.jsonl": "91d1f9ac437080d59765ed941363e3867d8964588b2bdb0da77554056ae1d126",
+    "side_channel_redaction.md": "96f5efe0d9d29721cbbbbbaf80a3a22018ef3d085533e914a3a7d64817186242"
+  }
+}
