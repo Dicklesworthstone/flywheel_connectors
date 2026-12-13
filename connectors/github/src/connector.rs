@@ -663,10 +663,11 @@ impl GitHubConnector {
                             "title": { "type": "string" },
                             "body": { "type": "string" },
                             "assignees": { "type": "array", "items": { "type": "string" } },
-                            "labels": { "type": "array", "items": { "type": "string" } }
+                            "labels": { "type": "array", "items": { "type": "string" } },
+                            "milestone": { "type": "integer", "minimum": 1, "maximum": 4_294_967_295_u64 }
                         }
                     }),
-                    json!({ "type": "object", "properties": { "issue": { "type": "object" } } }),
+                    json!({ "type": "object", "required": ["issue"], "properties": { "issue": { "type": "object" } } }),
                     "github.write",
                     RiskLevel::Medium,
                     SafetyTier::Risky,
@@ -850,7 +851,7 @@ impl GitHubConnector {
                             "draft": { "type": "boolean" }
                         }
                     }),
-                    json!({ "type": "object", "properties": { "pull_request": { "type": "object" } } }),
+                    json!({ "type": "object", "required": ["pull_request"], "properties": { "pull_request": { "type": "object" } } }),
                     "github.write",
                     RiskLevel::Medium,
                     SafetyTier::Risky,
@@ -900,10 +901,22 @@ impl GitHubConnector {
                             "owner": { "type": "string" },
                             "repo": { "type": "string" },
                             "pull_number": { "type": "integer" },
-                            "merge_method": { "type": "string", "enum": ["merge", "squash", "rebase"] }
+                            "merge_method": { "type": "string", "enum": ["merge", "squash", "rebase"] },
+                            "commit_title": { "type": "string" },
+                            "commit_message": { "type": "string" },
+                            "sha": { "type": "string", "minLength": 1, "pattern": r"^\S+$",
+                                "description": "Only merge if the pull request head still matches this commit SHA." }
                         }
                     }),
-                    json!({ "type": "object", "properties": { "merged": { "type": "boolean" } } }),
+                    json!({
+                        "type": "object",
+                        "required": ["merged", "sha", "message"],
+                        "properties": {
+                            "merged": { "type": "boolean" },
+                            "sha": { "type": "string" },
+                            "message": { "type": "string" }
+                        }
+                    }),
                     "github.admin",
                     RiskLevel::High,
                     SafetyTier::Risky,
@@ -1336,17 +1349,10 @@ impl GitHubConnector {
 
         let req = CreateIssueRequest {
             title: title.into(),
-            body: input.get("body").and_then(|v| v.as_str()).map(Into::into),
-            assignees: input
-                .get("assignees")
-                .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok()),
-            labels: input
-                .get("labels")
-                .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok()),
-            milestone: input
-                .get("milestone")
-                .and_then(|v| v.as_u64())
-                .and_then(|v| u32::try_from(v).ok()),
+            body: optional_write_field(&input, "body")?,
+            assignees: optional_write_field(&input, "assignees")?,
+            labels: optional_write_field(&input, "labels")?,
+            milestone: optional_write_field(&input, "milestone")?,
         };
 
         let issue = client
@@ -1462,8 +1468,8 @@ impl GitHubConnector {
             title: title.into(),
             head: head.into(),
             base: base.into(),
-            body: input.get("body").and_then(|v| v.as_str()).map(Into::into),
-            draft: input.get("draft").and_then(|v| v.as_bool()),
+            body: optional_write_field(&input, "body")?,
+            draft: optional_write_field(&input, "draft")?,
         };
 
         let pr = client
@@ -1499,19 +1505,10 @@ impl GitHubConnector {
         let pull_number = require_u32(&input, "pull_number")?;
 
         let req = MergePullRequestRequest {
-            commit_title: input
-                .get("commit_title")
-                .and_then(|v| v.as_str())
-                .map(Into::into),
-            commit_message: input
-                .get("commit_message")
-                .and_then(|v| v.as_str())
-                .map(Into::into),
-            merge_method: input
-                .get("merge_method")
-                .and_then(|v| v.as_str())
-                .map(Into::into),
-            sha: input.get("sha").and_then(|v| v.as_str()).map(Into::into),
+            commit_title: optional_write_field(&input, "commit_title")?,
+            commit_message: optional_write_field(&input, "commit_message")?,
+            merge_method: optional_write_field(&input, "merge_method")?,
+            sha: optional_write_field(&input, "sha")?,
         };
 
         let result = client
@@ -1859,6 +1856,23 @@ fn require_u32(input: &serde_json::Value, field: &str) -> FcpResult<u32> {
         })
 }
 
+// Only omission means "use the provider default". A malformed value must
+// never strip an approved write option such as the expected pull request head.
+fn optional_write_field<T: serde::de::DeserializeOwned>(
+    input: &serde_json::Value,
+    field: &str,
+) -> FcpResult<Option<T>> {
+    input
+        .get(field)
+        .map(|value| {
+            T::deserialize(value).map_err(|_| FcpError::InvalidRequest {
+                code: 1003,
+                message: format!("Invalid value for {field}"),
+            })
+        })
+        .transpose()
+}
+
 fn page_request(input: &serde_json::Value, search: bool) -> FcpResult<PageRequest> {
     let defaults = PageRequest::default();
     let pagination = PageRequest {
@@ -2024,6 +2038,11 @@ fn validate_github_input(operation: &str, input: &serde_json::Value) -> FcpResul
             require_str(input, "owner")?;
             require_str(input, "repo")?;
             require_str(input, "title")?;
+            // JSON Schema's integer type also accepts 1.0. The provider
+            // request and host binding require an actual unsigned integer.
+            if input.get("milestone").is_some() {
+                require_u32(input, "milestone")?;
+            }
         }
         "github.set_issue_state" => {
             crate::client::validate_issue_state_input(

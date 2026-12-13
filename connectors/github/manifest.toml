@@ -5,7 +5,7 @@ min_mesh_version = "2.0.0"
 min_protocol = "fcp2-sym/2.0"
 protocol_features = []
 max_datagram_bytes = 65000
-interface_hash = "blake3-256:fcp.interface.v2:1a7c167d022e3732e063d653d7f92fdedf08c2a9a887295440c66f9071d97254"
+interface_hash = "blake3-256:fcp.interface.v2:08d96d23c1944984d3fe3a0e1b3ae30c8d0cd360f5b5a9f02fd934f7ffece597"
 
 [connector]
 id = "fcp.github"
@@ -61,6 +61,16 @@ type = "string"
 type = "string"
 [provides.operations."github.create_issue".input_schema.properties.body]
 type = "string"
+[provides.operations."github.create_issue".input_schema.properties.assignees]
+type = "array"
+items = { type = "string" }
+[provides.operations."github.create_issue".input_schema.properties.labels]
+type = "array"
+items = { type = "string" }
+[provides.operations."github.create_issue".input_schema.properties.milestone]
+type = "integer"
+minimum = 1
+maximum = 4294967295
 
 [provides.operations."github.create_issue".output_schema]
 required = ["issue"]
@@ -469,6 +479,10 @@ type = "string"
 type = "string"
 [provides.operations."github.create_pull_request".input_schema.properties.base]
 type = "string"
+[provides.operations."github.create_pull_request".input_schema.properties.body]
+type = "string"
+[provides.operations."github.create_pull_request".input_schema.properties.draft]
+type = "boolean"
 
 [provides.operations."github.create_pull_request".output_schema]
 required = ["pull_request"]
@@ -567,12 +581,26 @@ type = "string"
 type = "integer"
 [provides.operations."github.merge_pull_request".input_schema.properties.merge_method]
 type = "string"
+enum = ["merge", "squash", "rebase"]
+[provides.operations."github.merge_pull_request".input_schema.properties.commit_title]
+type = "string"
+[provides.operations."github.merge_pull_request".input_schema.properties.commit_message]
+type = "string"
+[provides.operations."github.merge_pull_request".input_schema.properties.sha]
+type = "string"
+minLength = 1
+pattern = '^\S+$'
+description = "Only merge if the pull request head still matches this commit SHA."
 
 [provides.operations."github.merge_pull_request".output_schema]
-required = ["merged"]
+required = ["merged", "sha", "message"]
 type = "object"
 [provides.operations."github.merge_pull_request".output_schema.properties.merged]
 type = "boolean"
+[provides.operations."github.merge_pull_request".output_schema.properties.sha]
+type = "string"
+[provides.operations."github.merge_pull_request".output_schema.properties.message]
+type = "string"
 
 [provides.operations."github.merge_pull_request".network_constraints]
 host_allow = ["api.github.com"]

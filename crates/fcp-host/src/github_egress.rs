@@ -422,21 +422,26 @@ fn mutation_body(operation: &str, input: &Value) -> HostResult<Option<Value>> {
     }
     for &name in optional {
         if let Some(value) = input.get(name) {
-            // Mirror the connector's optional typed projection; malformed
-            // optional values are omitted by its existing operation handlers.
+            // Omitting a malformed option can change the approved effect,
+            // including turning an expected-head merge into an unguarded one.
             let valid = match name {
                 "assignees" | "labels" => value
                     .as_array()
                     .is_some_and(|values| values.iter().all(Value::is_string)),
                 "milestone" => value
                     .as_u64()
-                    .is_some_and(|number| u32::try_from(number).is_ok()),
+                    .is_some_and(|number| number != 0 && u32::try_from(number).is_ok()),
                 "draft" => value.is_boolean(),
+                "merge_method" => matches!(value.as_str(), Some("merge" | "squash" | "rebase")),
+                "sha" => value
+                    .as_str()
+                    .is_some_and(|sha| !sha.is_empty() && !sha.chars().any(char::is_whitespace)),
                 _ => value.is_string(),
             };
-            if valid {
-                fields.insert(name.to_owned(), value.clone());
+            if !valid {
+                return Err(refused());
             }
+            fields.insert(name.to_owned(), value.clone());
         }
     }
     Ok(Some(Value::Object(fields)))
@@ -827,6 +832,63 @@ mod tests {
             assert!(
                 GitHubHttpResourceBinding::invocation_resource("fcp.github", op, &request).is_err()
             );
+        }
+    }
+
+    #[test]
+    fn malformed_write_options_never_project_to_an_unconditional_request() {
+        let issue = "github.create_issue";
+        let pull = "github.create_pull_request";
+        let merge = "github.merge_pull_request";
+        for (operation, field, bad) in [
+            (issue, "milestone", json!(0)),
+            (issue, "milestone", json!(4_294_967_296_u64)),
+            (issue, "milestone", json!("3")),
+            (issue, "assignees", json!(["one", null])),
+            (issue, "labels", json!(["one", 2])),
+            (pull, "draft", json!("false")),
+            (pull, "body", json!(false)),
+            (merge, "sha", json!(null)),
+            (merge, "sha", json!(" ")),
+            (merge, "sha", json!(["abc"])),
+            (merge, "merge_method", json!("force")),
+            (merge, "commit_title", json!(true)),
+            (merge, "commit_message", json!({})),
+        ] {
+            let mut input = json!({
+                "owner": "o", "repo": "r", "title": "Approved", "head": "topic",
+                "base": "main", "pull_number": 7
+            });
+            input[field] = bad;
+            assert!(
+                GitHubHttpResourceBinding::invocation_resource("fcp.github", operation, &input)
+                    .is_err(),
+                "{operation} accepted malformed {field}"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_callback_must_preserve_head_guard_and_commit_metadata() {
+        let operation = "github.merge_pull_request";
+        let url = "https://api.github.com/repos/o/r/pulls/7/merge";
+        let approved = json!({
+            "sha":"b1690e8e14dcaf37d76cc18e40b2311690f39bab",
+            "commit_title":"Approved", "commit_message":"Reviewed", "merge_method":"squash"
+        });
+        let mut input = approved.clone();
+        input["owner"] = json!("o");
+        input["repo"] = json!("r");
+        input["pull_number"] = json!(7);
+        let ctx = binding(operation, input);
+        let check = |body| ctx.resource_uris(&request(operation, "PUT", url, Some(body)), None);
+        assert!(check(approved.clone()).is_ok());
+        for field in ["sha", "commit_title", "commit_message", "merge_method"] {
+            let mut altered = approved.clone();
+            assert!(altered.as_object_mut().unwrap().remove(field).is_some());
+            assert!(check(altered.clone()).is_err());
+            altered[field] = json!("changed");
+            assert!(check(altered).is_err());
         }
     }
 

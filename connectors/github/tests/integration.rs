@@ -276,6 +276,10 @@ async fn create_issue_happy_path() {
 
     Mock::given(method("POST"))
         .and(path("/repos/octocat/hello-world/issues"))
+        .and(body_json(json!({
+            "title": "Bug report", "body": "Found a bug", "milestone": 27,
+            "labels": ["bug"], "assignees": ["octocat"]
+        })))
         .respond_with(ResponseTemplate::new(201).set_body_json(created_fixture(
             &mock_server.uri(),
             false,
@@ -298,7 +302,10 @@ async fn create_issue_happy_path() {
                 "owner": "octocat",
                 "repo": "hello-world",
                 "title": "Bug report",
-                "body": "Found a bug"
+                "body": "Found a bug",
+                "milestone": 27,
+                "labels": ["bug"],
+                "assignees": ["octocat"]
             },
             "capability_token": token
         }))
@@ -395,6 +402,9 @@ async fn create_pull_request_happy_path() {
 
     Mock::given(method("POST"))
         .and(path("/repos/octocat/hello-world/pulls"))
+        .and(body_json(json!({
+            "title":"Fix typo", "head":"feature", "base":"main", "body":"PR body", "draft":false
+        })))
         .respond_with(ResponseTemplate::new(201).set_body_json(created_fixture(
             &mock_server.uri(),
             true,
@@ -418,7 +428,9 @@ async fn create_pull_request_happy_path() {
                 "repo": "hello-world",
                 "title": "Fix typo",
                 "head": "feature",
-                "base": "main"
+                "base": "main",
+                "body": "PR body",
+                "draft": false
             },
             "capability_token": token
         }))
@@ -473,6 +485,10 @@ async fn merge_pull_request_happy_path() {
 
     Mock::given(method("PUT"))
         .and(path("/repos/octocat/hello-world/pulls/1/merge"))
+        .and(body_json(json!({
+            "sha": "b1690e8e14dcaf37d76cc18e40b2311690f39bab",
+            "merge_method": "squash", "commit_title": "Fix typo", "commit_message": "Reviewed"
+        })))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "sha": "abc123def456",
             "merged": true,
@@ -493,7 +509,10 @@ async fn merge_pull_request_happy_path() {
                 "owner": "octocat",
                 "repo": "hello-world",
                 "pull_number": 1,
-                "merge_method": "squash"
+                "merge_method": "squash",
+                "sha": "b1690e8e14dcaf37d76cc18e40b2311690f39bab",
+                "commit_title": "Fix typo",
+                "commit_message": "Reviewed"
             },
             "capability_token": token
         }))
@@ -502,6 +521,62 @@ async fn merge_pull_request_happy_path() {
 
     assert!(result["merged"].as_bool().unwrap());
     assert_eq!(result["sha"], "abc123def456");
+}
+
+#[fcp_async_core::test]
+async fn malformed_write_options_are_denied_in_simulation_and_before_provider_io() {
+    let server = MockServer::start().await;
+    let mut connector = GitHubConnector::new();
+    setup_configure(&mut connector, &server.uri()).await;
+    let key = setup_handshake(&mut connector, &["github.write", "github.admin"]).await;
+    let issue = "github.create_issue";
+    let pull = "github.create_pull_request";
+    let merge = "github.merge_pull_request";
+    for (operation, field, bad) in [
+        (issue, "milestone", json!("3")),
+        (issue, "milestone", json!(0)),
+        (issue, "milestone", json!(4_294_967_296_u64)),
+        (issue, "milestone", json!(1.0)),
+        (issue, "labels", json!(["bug", 2])),
+        (issue, "assignees", json!(null)),
+        (pull, "draft", json!("true")),
+        (pull, "body", json!({})),
+        (merge, "sha", json!(null)),
+        (merge, "sha", json!(42)),
+        (merge, "sha", json!("")),
+        (merge, "sha", json!("wrong head")),
+        (merge, "commit_message", json!([])),
+        (merge, "commit_title", json!(false)),
+        (merge, "merge_method", json!("force")),
+    ] {
+        let token = generate_valid_bound_token(&key, &connector, operation);
+        let mut input = match operation {
+            "github.create_issue" => json!({"owner":"o","repo":"r","title":"Bug"}),
+            "github.create_pull_request" => json!({
+                "owner":"o","repo":"r","title":"Fix","head":"topic","base":"main"
+            }),
+            _ => json!({"owner":"o","repo":"r","pull_number":7}),
+        };
+        input[field] = bad;
+        let preview = connector
+            .handle_simulate(json!({
+                "type":"simulate", "id":"check-options", "connector_id":"fcp.github",
+                "zone_id":"z:work", "operation":operation, "input":input, "capability_token":token
+            }))
+            .await
+            .unwrap();
+        assert_eq!(preview["would_succeed"], false, "{operation} {field}");
+        let result = connector
+            .handle_invoke(json!({
+                "operation":operation, "input":input, "capability_token":token
+            }))
+            .await;
+        assert!(
+            matches!(result, Err(fcp_core::FcpError::InvalidRequest { .. })),
+            "{operation} {field}"
+        );
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
 }
 
 // ============================================================================
@@ -1398,6 +1473,9 @@ async fn pagination_and_content_schemas_match_manifest_and_introspection() {
             .unwrap();
     let introspection = GitHubConnector::new().handle_introspect().await.unwrap();
     for operation in [
+        "github.create_issue",
+        "github.create_pull_request",
+        "github.merge_pull_request",
         "github.search_issues",
         "github.search_repos",
         "github.search_code",
