@@ -7257,16 +7257,20 @@ impl HostAdminClient {
         // The host enforces one outer batch budget across planning, queued
         // members and dependency waves. Do not sum or replace member deadlines.
         let timeout = host_execution_http_timeout(request.options.timeout_ms)?;
-        self.post_json_with_timeout("/rpc/batch", request, timeout)
-            .and_then(|response: HostBatchInvokeResponse| {
+        // Bound the body before parsing, including chunked responses and HTTP
+        // errors. An aggregate reply fits the same ceiling as a stream terminal.
+        let limit = batch_stream::MAX_FRAME_BYTES as u64;
+        self.clone()
+            .with_response_limit(self.response_limit_bytes.unwrap_or(limit).min(limit))
+            .post_json_with_timeout("/rpc/batch", request, timeout)
+            .and_then(|record: batch_stream::ResponseRecord| {
+                let response = HostBatchInvokeResponse::from(record);
                 anyhow::ensure!(
-                    response.results.len() == request.operations.len()
-                        && response
-                            .results
-                            .iter()
-                            .zip(&request.operations)
-                            .all(|(result, operation)| result.id == operation.id),
-                    "host returned batch results for different operations"
+                    batch_stream::validate_aggregate(
+                        &response,
+                        &batch_stream::expected_members(request),
+                    ),
+                    "host returned an inconsistent batch response"
                 );
                 Ok(response)
             })
@@ -7313,11 +7317,7 @@ impl HostAdminClient {
                 .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/x-ndjson")),
             "host returned an unsupported batch stream content type"
         );
-        let ids = request
-            .operations
-            .iter()
-            .map(|member| member.id.clone())
-            .collect::<Vec<_>>();
+        let ids = batch_stream::expected_members(request);
         batch_stream::consume(response, &ids, on_result).map_err(Into::into)
     }
 
@@ -26942,6 +26942,12 @@ fn live_auth_dispatch(
     }
 }
 
+/// Run keys and history entries outlive the CLI process. The wire request
+/// counter restarts at one in each process, so it cannot identify these.
+fn fresh_execution_id() -> String {
+    format!("req_{}", uuid::Uuid::new_v4().simple())
+}
+
 fn derive_live_request_id(
     connector_id: &str,
     operation_name: &str,
@@ -29234,7 +29240,7 @@ fn append_history_entry(
     let store = cli_history_store()?;
     let active_session = cli_session_store().active_session().ok().flatten();
     let entry = history::HistoryEntry {
-        entry_id: RequestId::random().to_string(),
+        entry_id: fresh_execution_id(),
         timestamp: chrono::Utc::now(),
         connector_id: connector_id.to_owned(),
         operation_id: operation_id.to_owned(),
@@ -30594,7 +30600,7 @@ fn replay_dispatch(args: &ReplayArgs, explicit_host: Option<&str>) -> Result<Dis
     let idempotency_key = args
         .idempotency_key
         .clone()
-        .unwrap_or_else(|| format!("replay-{}", RequestId::random()));
+        .unwrap_or_else(|| format!("replay-{}", fresh_execution_id()));
     let request = InvokeArgs {
         connector: entry.connector_id.clone(),
         operation: entry.operation_id.clone(),
@@ -32542,10 +32548,7 @@ fn pipe_dispatch(args: &PipeArgs, explicit_host: Option<&str>) -> Result<Dispatc
     // a late terminal reply cannot renew the target's execution authority.
     let run_budget =
         pipe::budget::ExecutionBudget::start(Some(args.timeout_ms), std::time::Instant::now());
-    let run_key = args
-        .idempotency_key
-        .clone()
-        .unwrap_or_else(|| RequestId::random().to_string());
+    let run_key = args.idempotency_key.clone().unwrap_or_else(fresh_execution_id);
     let Some(host) = resolve_host_config(explicit_host)? else {
         return Ok(missing_host_dispatch(
             "pipe",
@@ -34082,8 +34085,7 @@ fn execute_live_pipeline_plan(
     let mut blocked_steps = 0usize;
     let mut denied_steps = 0usize;
     let mut error_steps = 0usize;
-    let mut run_key =
-        requested_run_key.map_or_else(|| RequestId::random().to_string(), str::to_owned);
+    let mut run_key = requested_run_key.map_or_else(fresh_execution_id, str::to_owned);
     let mut failure = None;
     let mut stopped_after = None::<String>;
     // Keep the handle (and its exclusive lock) alive until every result has
@@ -36341,10 +36343,7 @@ fn map_dispatch_with_stream(
 ) -> Result<DispatchOutcome> {
     let run_budget =
         pipe::budget::ExecutionBudget::start(Some(args.timeout_ms), std::time::Instant::now());
-    let run_key = args
-        .idempotency_key
-        .clone()
-        .unwrap_or_else(|| RequestId::random().to_string());
+    let run_key = args.idempotency_key.clone().unwrap_or_else(fresh_execution_id);
     // Parse the on-error mode.
     let on_error = batch::OnError::parse(&args.on_error).ok_or_else(|| {
         anyhow::anyhow!(
@@ -36622,10 +36621,7 @@ fn batch_file_dispatch_with_stream(
 ) -> Result<DispatchOutcome> {
     let run_budget =
         pipe::budget::ExecutionBudget::start(Some(args.timeout_ms), std::time::Instant::now());
-    let run_key = args
-        .idempotency_key
-        .clone()
-        .unwrap_or_else(|| RequestId::random().to_string());
+    let run_key = args.idempotency_key.clone().unwrap_or_else(fresh_execution_id);
     let content = std::fs::read_to_string(&args.file)?;
     let batch = batch_file::BatchFile::parse(&content).map_err(|e| anyhow::anyhow!("{e}"))?;
     let plan = batch_file::ExecutionPlan::from_batch(&batch, args.concurrency, &args.on_error);
@@ -40927,7 +40923,11 @@ mod tests {
                         response["request_id"] = json!(request.id.to_string());
                         response
                     }
-                    "batch" => mock_batch_response_json(&["member"]),
+                    "batch" => {
+                        let mut response = mock_batch_response_json(&["member"]);
+                        response["results"][0]["output"]["id"] = json!(request.id);
+                        response
+                    }
                     _ => unreachable!(),
                 };
                 let mut held = hold_host_response_json(hold_body, response);
@@ -42744,6 +42744,21 @@ max_state_replication_staleness_secs = 120
     }
 
     fn bind_mock_invoke_response(key: &str, body: &str, request_body: &str) -> String {
+        if key == "POST /rpc/batch" {
+            let mut response: Value = serde_json::from_str(body).expect("mock batch is JSON");
+            let request: Value = serde_json::from_str(request_body).expect("batch request is JSON");
+            if let Some(results) = response["results"].as_array_mut() {
+                for (index, result) in results.iter_mut().enumerate() {
+                    // Only bind explicit placeholders. Mismatch tests must
+                    // receive their deliberately wrong envelope unchanged.
+                    if result["output"]["id"] == "bind-from-member" {
+                        result["output"]["id"] =
+                            request["operations"][index]["request"]["id"].clone();
+                    }
+                }
+            }
+            return serde_json::to_string(&response).unwrap();
+        }
         if key != "POST /rpc/invoke" {
             return body.to_owned();
         }
@@ -43601,6 +43616,13 @@ max_state_replication_staleness_secs = 120
             .expect("invoke response should serialize")
     }
 
+    fn mock_batch_output() -> Value {
+        json!(InvokeResponse::ok(
+            RequestId::new("bind-from-member"),
+            json!({"ok":true})
+        ))
+    }
+
     fn mock_batch_response_json(ids: &[&str]) -> Value {
         json!({
             "status": "success",
@@ -43611,9 +43633,7 @@ max_state_replication_staleness_secs = 120
                 json!({
                     "id": id,
                     "status": "success",
-                    "output": {
-                        "ok": true,
-                    },
+                    "output": mock_batch_output(),
                     "duration_ms": 1,
                 })
             }).collect::<Vec<_>>(),
@@ -68010,6 +68030,70 @@ depends_on = ["missing"]
     }
 
     #[test]
+    fn batch_map_rejects_cross_request_output_and_false_accounting_without_retry() {
+        let token = test_capability_token_arg();
+        for fault in ["correlation", "missing-result", "totals", "status", "both"] {
+            let mut reply = mock_batch_response_json(&["item-1", "item-2"]);
+            reply["results"][0]["output"]["result"] = json!("private-batch-data");
+            match fault {
+                "correlation" => reply["results"][1]["output"]["id"] = json!("other-request"),
+                "missing-result" => {
+                    reply["results"][1]["output"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("result");
+                }
+                "totals" => reply["completed"] = json!(1),
+                "status" => reply["status"] = json!("all_failed"),
+                "both" => {
+                    reply["results"][1]["error"] = json!({"code":"bad","message":"private-error"});
+                }
+                _ => unreachable!(),
+            }
+            let (host, server, log) = spawn_mock_host_sequence_with_body_log(vec![
+                (
+                    "POST /rpc/discover".to_owned(),
+                    mock_discovery_response_json(),
+                ),
+                (
+                    "GET /rpc/introspect/fcp.github:enterprise:v1".to_owned(),
+                    mock_introspection_response_json(),
+                ),
+                ("POST /rpc/batch".to_owned(), reply),
+            ]);
+            let (exit, payload) = execute_json(&[
+                "fwc",
+                "--json",
+                "--host",
+                &host,
+                "map",
+                "github.get_issue",
+                "--inputs",
+                r#"[{"owner":"octocat","repo":"hello-world","number":1},{"owner":"octocat","repo":"hello-world","number":2}]"#,
+                "--capability-token",
+                &token,
+            ]);
+            server.join().unwrap();
+            assert_eq!(exit, CliExitCode::Transport.into(), "{fault}");
+            assert_eq!(payload["outcome"], "outcome_unknown");
+            assert_eq!(payload["automatic_retry_allowed"], false);
+            let sent = log.lock().unwrap();
+            assert_eq!(sent.len(), 3);
+            let batch: Value = serde_json::from_str(&sent[2].1).unwrap();
+            for index in 0..2 {
+                assert_eq!(
+                    payload["execution"]["members"][index]["request_id"],
+                    batch["operations"][index]["request"]["id"]
+                );
+            }
+            let rendered = payload.to_string();
+            assert!(!rendered.contains("private-batch-data"));
+            assert!(!rendered.contains("private-error"));
+            assert!(!rendered.contains(&token));
+        }
+    }
+
+    #[test]
     fn batch_map_partial_failure_reports_mixed_results() {
         let capability_token = test_capability_token_arg();
         let (host, server) = spawn_mock_host(
@@ -68021,8 +68105,8 @@ depends_on = ["missing"]
                     "failed": 1,
                     "skipped": 0,
                     "results": [
-                        {"id": "item-1", "status": "success", "output": {"ok": true}, "duration_ms": 1},
-                        {"id": "item-2", "status": "error", "output": null, "error": {"code": "timeout", "message": "upstream timeout"}, "duration_ms": 5000},
+                        {"id": "item-1", "status": "success", "output": mock_batch_output(), "duration_ms": 1},
+                        {"id": "item-2", "status": "error", "error": {"code": "timeout", "message": "upstream timeout"}, "duration_ms": 5000},
                     ],
                     "total_duration_ms": 5001,
                 }),
@@ -68061,8 +68145,8 @@ depends_on = ["missing"]
                     "failed": 2,
                     "skipped": 0,
                     "results": [
-                        {"id": "item-1", "status": "error", "output": null, "error": {"code": "unavailable", "message": "service down"}, "duration_ms": 100},
-                        {"id": "item-2", "status": "error", "output": null, "error": {"code": "unavailable", "message": "service down"}, "duration_ms": 100},
+                        {"id": "item-1", "status": "error", "error": {"code": "unavailable", "message": "service down"}, "duration_ms": 100},
+                        {"id": "item-2", "status": "error", "error": {"code": "unavailable", "message": "service down"}, "duration_ms": 100},
                     ],
                     "total_duration_ms": 200,
                 }),
@@ -68103,6 +68187,17 @@ depends_on = ["missing"]
         assert_eq!(exit_code, CliExitCode::Validation.into());
         assert_eq!(payload["command"], "map");
         assert_eq!(payload["error"]["type"], "missing-inputs");
+    }
+
+    #[test]
+    fn execution_ids_use_a_fresh_uuid_instead_of_a_process_local_counter() {
+        let first = super::fresh_execution_id();
+        let second = super::fresh_execution_id();
+        assert_ne!(first, second);
+        for id in [first, second] {
+            let uuid = uuid::Uuid::parse_str(id.strip_prefix("req_").unwrap()).unwrap();
+            assert_eq!(uuid.get_version_num(), 4);
+        }
     }
 
     #[test]
@@ -69896,14 +69991,14 @@ depends_on = ["missing"]
                 fcp_host::OperationResult {
                     id: "item-1".to_owned(),
                     status: fcp_host::OperationResultStatus::Success,
-                    output: Some(json!({"ok": true})),
+                    output: Some(mock_batch_output()),
                     error: None,
                     duration_ms: 5,
                 },
                 fcp_host::OperationResult {
                     id: "item-2".to_owned(),
                     status: fcp_host::OperationResultStatus::Success,
-                    output: Some(json!({"ok": true})),
+                    output: Some(mock_batch_output()),
                     error: None,
                     duration_ms: 3,
                 },
@@ -70573,8 +70668,10 @@ depends_on = ["missing"]
     }
 
     struct CliStreamReply {
-        first: Vec<u8>,
-        remaining: Vec<u8>,
+        ids: Vec<String>,
+        aborted: bool,
+        truncate: bool,
+        mismatch: bool,
         result_flushed: Option<std::sync::mpsc::Receiver<()>>,
         allow_disconnect: bool,
     }
@@ -70684,7 +70781,7 @@ depends_on = ["missing"]
                 log.lock().unwrap().push(CliStreamRequest {
                     route,
                     headers: headers.clone(),
-                    body,
+                    body: body.clone(),
                 });
                 if index < 2 {
                     let body = serde_json::to_vec(&metadata[index]).unwrap();
@@ -70705,17 +70802,16 @@ depends_on = ["missing"]
                         Some("application/json")
                     );
                     let reply = reply.take().expect("one streaming response");
-                    write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: application/x-ndjson\r\ncache-control: no-store\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", reply.first.len() + reply.remaining.len()).unwrap();
-                    stream.write_all(&reply.first).unwrap();
+                    let (first, remaining) = cli_stream_bytes(&reply, &body);
+                    write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: application/x-ndjson\r\ncache-control: no-store\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", first.len() + remaining.len()).unwrap();
+                    stream.write_all(&first).unwrap();
                     stream.flush().unwrap();
                     if let Some(gate) = reply.result_flushed {
                         gate.recv_timeout(Duration::from_secs(5)).expect(
                             "CLI must flush the first result before terminal bytes are sent",
                         );
                     }
-                    let sent = stream
-                        .write_all(&reply.remaining)
-                        .and_then(|()| stream.flush());
+                    let sent = stream.write_all(&remaining).and_then(|()| stream.flush());
                     if !reply.allow_disconnect {
                         sent.expect("flush mock terminal");
                     }
@@ -70771,12 +70867,33 @@ depends_on = ["missing"]
     }
 
     fn cli_stream_success_reply(ids: &[&str], aborted: bool) -> CliStreamReply {
+        CliStreamReply {
+            ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+            aborted,
+            truncate: false,
+            mismatch: false,
+            result_flushed: None,
+            allow_disconnect: false,
+        }
+    }
+
+    fn cli_stream_bytes(reply: &CliStreamReply, body: &Value) -> (Vec<u8>, Vec<u8>) {
+        let ids = &reply.ids;
         let results = ids
             .iter()
-            .map(|id| fcp_host::OperationResult {
-                id: (*id).to_owned(),
+            .enumerate()
+            .map(|(index, id)| fcp_host::OperationResult {
+                id: id.clone(),
                 status: fcp_host::OperationResultStatus::Success,
-                output: Some(json!({"member": id, "ok": true})),
+                output: Some(if reply.mismatch && index == 0 {
+                    json!({"type":"response","status":"ok",
+                        "id":body["operations"][1]["request"]["id"],
+                        "result":"private-wrong-member-output"})
+                } else {
+                    json!({"type":"response","status":"ok",
+                        "id":body["operations"][index]["request"]["id"],
+                        "result":{"member": id, "ok": true}})
+                }),
                 error: None,
                 duration_ms: 1,
             })
@@ -70792,7 +70909,7 @@ depends_on = ["missing"]
         let terminal = fcp_host::BatchBoundedStreamingResponse {
             bounded: fcp_host::BatchBoundedResponse {
                 response: fcp_host::BatchInvokeResponse {
-                    status: if aborted {
+                    status: if reply.aborted {
                         fcp_host::BatchStatus::Aborted
                     } else {
                         fcp_host::BatchStatus::Success
@@ -70813,18 +70930,16 @@ depends_on = ["missing"]
         };
         let first = cli_stream_line(&json!({"type":"result","result":results.last().unwrap()}));
         let mut remaining = Vec::new();
+        if reply.truncate {
+            return (first, remaining);
+        }
         for result in &results[..results.len() - 1] {
             remaining.extend(cli_stream_line(&json!({"type":"result","result":result})));
         }
         remaining.extend(cli_stream_line(
             &json!({"type":"complete","batch":terminal}),
         ));
-        CliStreamReply {
-            first,
-            remaining,
-            result_flushed: None,
-            allow_disconnect: false,
-        }
+        (first, remaining)
     }
 
     fn cli_stream_fixture(directory: &Path) -> PathBuf {
@@ -70989,6 +71104,53 @@ depends_on = ["missing"]
     }
 
     #[test]
+    fn streaming_cli_rejects_another_members_output_before_emission_or_retention() {
+        let directory = tempfile::tempdir().unwrap();
+        let (token, holder, _) = test_live_holder_auth(directory.path());
+        let path = cli_stream_fixture(directory.path());
+        let start = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut reply = cli_stream_success_reply(&["a", "b"], false);
+        // b finishes first. The following frame claims a but echoes b's ID.
+        reply.mismatch = true;
+        let mock = spawn_cli_stream_mock(Some(reply), Arc::clone(&start));
+        let prepared = prepare_cli(&cli_stream_args(
+            "batch-file",
+            &mock.endpoint,
+            &path,
+            &token,
+            &holder,
+        ))
+        .unwrap();
+        let mut writer = CliStreamWriter {
+            bytes: Vec::new(),
+            flushed: 0,
+            start_flushed: start,
+            result_flushed: None,
+        };
+        let exit = super::execute_streaming_batch_with_writer(&prepared, &mut writer).unwrap();
+        let requests = mock.finish(1);
+        assert_eq!(exit, CliExitCode::Transport.into());
+        assert!(
+            !std::str::from_utf8(&writer.bytes)
+                .unwrap()
+                .contains("private-wrong-member-output")
+        );
+        let records = cli_stream_records(&writer.bytes);
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[1]["result"]["id"], "b");
+        assert_eq!(records[2]["type"], "interrupted");
+        let summary = &records[2]["summary"];
+        assert_eq!(summary["stream"]["failure"], "invalid_result");
+        assert_eq!(summary["known_results"].as_array().unwrap().len(), 1);
+        assert_eq!(summary["known_results"][0]["id"], "b");
+        assert_eq!(summary["automatic_retry_allowed"], false);
+        assert_eq!(
+            summary["unobserved_members"][0]["request_id"],
+            requests[2].body["operations"][0]["request"]["id"]
+        );
+    }
+
+    #[test]
     fn streaming_cli_truncation_preserves_known_results_and_every_member_identity_without_retry() {
         let directory = tempfile::tempdir().unwrap();
         let (token, holder, _) = test_live_holder_auth(directory.path());
@@ -71001,7 +71163,7 @@ depends_on = ["missing"]
             };
             let start = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let mut reply = cli_stream_success_reply(&ids, false);
-            reply.remaining.clear();
+            reply.truncate = true;
             let mock = spawn_cli_stream_mock(Some(reply), Arc::clone(&start));
             let prepared = prepare_cli(&cli_stream_args(
                 command,
@@ -72152,14 +72314,14 @@ depends_on = ["missing"]
                 fcp_host::OperationResult {
                     id: "step-1".to_owned(),
                     status: fcp_host::OperationResultStatus::Success,
-                    output: Some(json!({"ok": true})),
+                    output: Some(mock_batch_output()),
                     error: None,
                     duration_ms: 4,
                 },
                 fcp_host::OperationResult {
                     id: "step-2".to_owned(),
                     status: fcp_host::OperationResultStatus::Success,
-                    output: Some(json!({"ok": true})),
+                    output: Some(mock_batch_output()),
                     error: None,
                     duration_ms: 6,
                 },

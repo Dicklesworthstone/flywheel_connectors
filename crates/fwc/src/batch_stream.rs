@@ -1,4 +1,4 @@
-//! Incremental, bounded decoding of the host's batch NDJSON transport.
+//! Bounded validation of the host's aggregate and streaming batch transports.
 //!
 //! Each validated member is offered once, immediately, in observed completion
 //! order. Only a validated terminal record followed by EOF establishes complete
@@ -22,10 +22,11 @@ use fcp_host::{
     BatchOperationError, BatchResultLimits, BatchScheduleReport, BatchStatus, OperationResult,
     OperationResultStatus,
 };
+use fcp_kernel::{InvokeResponse, InvokeStatus, RequestId};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+pub(super) const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
 
 /// Stable, payload-free classifications suitable for machine-readable output.
@@ -162,7 +163,7 @@ struct BoundedRecord {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ResponseRecord {
+pub(super) struct ResponseRecord {
     status: BatchStatus,
     completed: usize,
     failed: usize,
@@ -173,21 +174,26 @@ struct ResponseRecord {
     schedule_report: Option<BatchScheduleReport>,
 }
 
+impl From<ResponseRecord> for BatchInvokeResponse {
+    fn from(record: ResponseRecord) -> Self {
+        Self {
+            status: record.status,
+            completed: record.completed,
+            failed: record.failed,
+            skipped: record.skipped,
+            results: record.results.into_iter().map(Into::into).collect(),
+            total_duration_ms: record.total_duration_ms,
+            schedule_report: record.schedule_report,
+        }
+    }
+}
+
 impl From<CompleteRecord> for BatchBoundedStreamingResponse {
     fn from(record: CompleteRecord) -> Self {
         let bounded = record.bounded;
-        let response = bounded.response;
         Self {
             bounded: BatchBoundedResponse {
-                response: BatchInvokeResponse {
-                    status: response.status,
-                    completed: response.completed,
-                    failed: response.failed,
-                    skipped: response.skipped,
-                    results: response.results.into_iter().map(Into::into).collect(),
-                    total_duration_ms: response.total_duration_ms,
-                    schedule_report: response.schedule_report,
-                },
+                response: bounded.response.into(),
                 limits: bounded.limits,
                 retained_result_bytes: bounded.retained_result_bytes,
                 withheld_results: bounded.withheld_results,
@@ -196,6 +202,52 @@ impl From<CompleteRecord> for BatchBoundedStreamingResponse {
             delivery_status: record.delivery_status,
         }
     }
+}
+
+/// A DAG label is reusable across batches. Only the invocation ID identifies
+/// which actual request a successful envelope answers.
+type ExpectedMember<'a> = (&'a str, RequestId);
+
+pub(super) fn expected_members(request: &super::HostBatchInvokeRequest) -> Vec<ExpectedMember<'_>> {
+    request
+        .operations
+        .iter()
+        .map(|member| (member.id.as_str(), member.request.id.clone()))
+        .collect()
+}
+
+fn index_members<'a>(expected: &[ExpectedMember<'a>]) -> HashMap<&'a str, usize> {
+    expected
+        .iter()
+        .enumerate()
+        .map(|(index, (id, _))| (*id, index))
+        .collect()
+}
+
+/// Called only after the member's shape and encoded size have been checked.
+/// Error and skip records carry scheduler diagnostics, not invoke envelopes.
+fn validate_success(
+    result: &OperationResult,
+    expected: &RequestId,
+) -> Result<(), BatchStreamFailureKind> {
+    if result.status != OperationResultStatus::Success {
+        return Ok(());
+    }
+    let invalid = BatchStreamFailureKind::InvalidResult;
+    let output = result.output.as_ref().ok_or(invalid)?;
+    let response = InvokeResponse::deserialize(output).map_err(|_| invalid)?;
+    if response.status != InvokeStatus::Ok {
+        return Err(invalid);
+    }
+    fcp_manifest::OperationContractSet::validate_response_envelope(expected, &response)
+        .map_err(|_| invalid)
+}
+
+pub(super) fn validate_aggregate(
+    response: &BatchInvokeResponse,
+    expected: &[ExpectedMember<'_>],
+) -> bool {
+    validate_summary(response, expected, &index_members(expected)).is_ok()
 }
 
 /// Consume a host response without buffering the whole stream or retrying IO.
@@ -208,7 +260,7 @@ impl From<CompleteRecord> for BatchBoundedStreamingResponse {
 /// deliberately discarded because they may contain credentials or result data.
 pub(crate) fn consume<R, F, E>(
     reader: R,
-    expected_ids: &[String],
+    expected_ids: &[ExpectedMember<'_>],
     on_result: F,
 ) -> Result<BatchBoundedStreamingResponse, BatchStreamFailure>
 where
@@ -226,7 +278,7 @@ where
 
 fn consume_with_limits<R, F, E>(
     reader: R,
-    expected_ids: &[String],
+    expected_ids: &[ExpectedMember<'_>],
     mut on_result: F,
     frame_limit: usize,
     stream_limit: usize,
@@ -235,11 +287,7 @@ where
     R: Read,
     F: FnMut(&OperationResult) -> Result<(), E>,
 {
-    let members: HashMap<_, _> = expected_ids
-        .iter()
-        .enumerate()
-        .map(|(index, id)| (id.as_str(), index))
-        .collect();
+    let members = index_members(expected_ids);
     let mut results = Vec::new();
     let fail = |kind, results| BatchStreamFailure { kind, results };
     if members.is_empty() || members.len() != expected_ids.len() {
@@ -276,6 +324,10 @@ where
                     return Err(fail(BatchStreamFailureKind::DuplicateMember, results));
                 }
                 if let Err(kind) = accounting.include(&result) {
+                    return Err(fail(kind, results));
+                }
+                // Do not retain or emit the payload on a correlation failure.
+                if let Err(kind) = validate_success(&result, &expected_ids[index].1) {
                     return Err(fail(kind, results));
                 }
                 seen[index] = true;
@@ -482,7 +534,7 @@ fn fixed_error(error: &BatchOperationError, skipped: bool) -> bool {
 
 fn validate_terminal(
     terminal: &BatchBoundedStreamingResponse,
-    expected_ids: &[String],
+    expected_ids: &[ExpectedMember<'_>],
     members: &HashMap<&str, usize>,
     observed: &[OperationResult],
 ) -> Result<(), BatchStreamFailureKind> {
@@ -493,8 +545,45 @@ fn validate_terminal(
     if bounded.limits.per_result_bytes != limits.per_result_bytes
         || bounded.limits.total_result_bytes != limits.total_result_bytes
         || bounded.retained_result_bytes > limits.total_result_bytes
-        || response.results.len() != expected_ids.len()
         || terminal.acknowledged_results != observed.len()
+        || (terminal.delivery_status == BatchDeliveryStatus::Complete
+            && observed.len() != expected_ids.len())
+        || ((terminal.delivery_status != BatchDeliveryStatus::Complete
+            || bounded.withheld_results > 0)
+            && response.status != BatchStatus::Aborted)
+    {
+        return Err(invalid);
+    }
+    let accounting = validate_summary(response, expected_ids, members)?;
+    if bounded.retained_result_bytes < accounting.required
+        || bounded.retained_result_bytes > accounting.possible
+        // A handler could return exactly the same error text as a synthesized
+        // retention failure. The wire shape cannot distinguish that collision;
+        // it contributes a candidate, not proof that a payload was withheld.
+        || bounded.withheld_results > accounting.withheld_candidates
+    {
+        return Err(invalid);
+    }
+    for earlier in observed {
+        let final_result = &response.results[members[earlier.id.as_str()]];
+        if !same_result(earlier, final_result) {
+            return Err(invalid);
+        }
+    }
+    Ok(())
+}
+
+/// Ordinary replies and stream terminals must prove the same ordered outcomes,
+/// including members first observed in an interrupted stream's terminal.
+fn validate_summary(
+    response: &BatchInvokeResponse,
+    expected_ids: &[ExpectedMember<'_>],
+    members: &HashMap<&str, usize>,
+) -> Result<PayloadAccounting, BatchStreamFailureKind> {
+    let invalid = BatchStreamFailureKind::InvalidTerminal;
+    if members.is_empty()
+        || members.len() != expected_ids.len()
+        || response.results.len() != expected_ids.len()
     {
         return Err(invalid);
     }
@@ -502,12 +591,13 @@ fn validate_terminal(
     let mut completed = 0;
     let mut failed = 0;
     let mut skipped = 0;
-    let mut requires_aborted = bounded.withheld_results > 0;
-    for (result, expected) in response.results.iter().zip(expected_ids) {
+    let mut requires_aborted = false;
+    for (result, (expected, request_id)) in response.results.iter().zip(expected_ids) {
         if result.id != *expected {
             return Err(invalid);
         }
         accounting.include(result).map_err(|_| invalid)?;
+        validate_success(result, request_id).map_err(|_| invalid)?;
         match result.status {
             OperationResultStatus::Success => completed += 1,
             OperationResultStatus::Error => failed += 1,
@@ -521,37 +611,18 @@ fn validate_terminal(
             _ => return Err(invalid),
         }
     }
-    if (response.completed, response.failed, response.skipped) != (completed, failed, skipped)
-        || bounded.retained_result_bytes < accounting.required
-        || bounded.retained_result_bytes > accounting.possible
-        // A handler could return exactly the same error text as a synthesized
-        // retention failure. The wire shape cannot distinguish that collision;
-        // it contributes a candidate, not proof that a payload was withheld.
-        || bounded.withheld_results > accounting.withheld_candidates
-    {
+    if (response.completed, response.failed, response.skipped) != (completed, failed, skipped) {
         return Err(invalid);
     }
     let valid_status = match response.status {
         BatchStatus::Success => failed == 0 && skipped == 0,
-        BatchStatus::PartialSuccess => completed > 0 && (failed > 0 || skipped > 0),
+        BatchStatus::PartialSuccess => completed > 0 && failed > 0,
         BatchStatus::AllFailed => completed == 0 && failed > 0,
         BatchStatus::Aborted => true,
         _ => false,
     };
-    if !valid_status
-        || (requires_aborted && response.status != BatchStatus::Aborted)
-        || (terminal.delivery_status == BatchDeliveryStatus::Complete
-            && observed.len() != expected_ids.len())
-        || (terminal.delivery_status != BatchDeliveryStatus::Complete
-            && response.status != BatchStatus::Aborted)
-    {
+    if !valid_status || (requires_aborted && response.status != BatchStatus::Aborted) {
         return Err(invalid);
-    }
-    for earlier in observed {
-        let final_result = &response.results[members[earlier.id.as_str()]];
-        if !same_result(earlier, final_result) {
-            return Err(invalid);
-        }
     }
     if let Some(report) = &response.schedule_report {
         if report.total_operations != expected_ids.len()
@@ -574,7 +645,7 @@ fn validate_terminal(
             return Err(invalid);
         }
     }
-    Ok(())
+    Ok(accounting)
 }
 
 fn exact_members<'a>(members: &HashMap<&str, usize>, ids: impl Iterator<Item = &'a str>) -> bool {
@@ -637,11 +708,15 @@ mod tests {
 
     use super::*;
 
+    fn request_id(id: &str) -> RequestId {
+        RequestId::new(format!("request-{id}"))
+    }
+
     fn success(id: &str, output: Value) -> OperationResult {
         OperationResult {
             id: id.to_owned(),
             status: OperationResultStatus::Success,
-            output: Some(output),
+            output: Some(json!(InvokeResponse::ok(request_id(id), output))),
             error: None,
             duration_ms: 7,
         }
@@ -710,8 +785,11 @@ mod tests {
         line(&json!({"type": "complete", "batch": terminal}))
     }
 
-    fn ids(values: &[&str]) -> Vec<String> {
-        values.iter().map(|value| (*value).to_owned()).collect()
+    fn ids<'a>(values: &[&'a str]) -> Vec<ExpectedMember<'a>> {
+        values
+            .iter()
+            .map(|value| (*value, request_id(value)))
+            .collect()
     }
 
     fn read(
@@ -770,8 +848,12 @@ mod tests {
         .unwrap();
         assert_eq!(observed, ["b", "a"]);
         assert_eq!(
-            response.bounded.response.results[0].output,
-            Some(Value::Null)
+            response.bounded.response.results[0]
+                .output
+                .as_ref()
+                .unwrap()
+                .get("result"),
+            Some(&Value::Null)
         );
         assert_eq!(response.acknowledged_results, 2);
     }
@@ -801,7 +883,7 @@ mod tests {
             for observed in [&emitted[0], &parsed.bounded.response.results[0]] {
                 assert_eq!(observed.output, result.output);
                 assert_eq!(
-                    observed.output.as_ref().unwrap()["measurement"]
+                    observed.output.as_ref().unwrap()["result"]["measurement"]
                         .as_f64()
                         .unwrap()
                         .to_bits(),
@@ -914,6 +996,36 @@ mod tests {
             );
             assert_eq!(failure.results.len(), 2);
         }
+    }
+
+    #[test]
+    fn terminal_only_success_must_match_its_own_invocation_in_both_transports() {
+        let a = success("a", Value::Null);
+        let mut b = success("b", json!("private-result"));
+        b.output.as_mut().unwrap()["id"] = json!(request_id("a"));
+        let bad = terminal(vec![a.clone(), b], 1);
+        let expected = ids(&["a", "b"]);
+        assert!(!validate_aggregate(&bad.bounded.response, &expected));
+        let mut bytes = result_line(&a);
+        bytes.extend(complete_line(&bad));
+        let failure = read(&bytes, &["a", "b"]).unwrap_err();
+        assert_eq!(failure.kind, BatchStreamFailureKind::InvalidTerminal);
+        assert_eq!(failure.results.len(), 1);
+        assert_eq!(failure.results[0].id, "a");
+        assert!(!format!("{failure:?}").contains("private-result"));
+
+        let good = terminal(vec![a.clone(), success("b", json!(42))], 1);
+        assert!(validate_aggregate(&good.bounded.response, &expected));
+        let mut bytes = result_line(&a);
+        bytes.extend(complete_line(&good));
+        assert_eq!(
+            read(&bytes, &["a", "b"])
+                .unwrap()
+                .bounded
+                .response
+                .completed,
+            2
+        );
     }
 
     #[test]
@@ -1086,7 +1198,7 @@ mod tests {
         let expected = request
             .operations
             .iter()
-            .map(|operation| operation.id.clone())
+            .map(|operation| (operation.id.as_str(), request_id(&operation.id)))
             .collect::<Vec<_>>();
         consume(bytes.as_slice(), &expected, |_| Ok::<(), ()>(())).unwrap()
     }
@@ -1136,7 +1248,10 @@ mod tests {
                     if operation.id == "op-1" {
                         pending::<()>().await;
                     }
-                    Ok(json!(operation.id))
+                    Ok(json!(InvokeResponse::ok(
+                        request_id(&operation.id),
+                        json!(operation.id)
+                    )))
                 },
                 |_| {
                     offered.set(offered.get() + 1);
