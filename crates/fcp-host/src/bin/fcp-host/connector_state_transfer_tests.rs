@@ -231,6 +231,7 @@ fn directory_bytes(path: &StdPath) -> BTreeMap<String, Vec<u8>> {
 
 fn pull_app(state: Arc<AppState>) -> Router {
     Router::new()
+        .route(cutover_placement::ROUTE, get(cutover_placement::handler))
         .route(
             PULL_ROUTE,
             post(pull_handler).layer(axum::extract::DefaultBodyLimit::max(PULL_REQUEST_MAX_BYTES)),
@@ -240,6 +241,37 @@ fn pull_app(state: Arc<AppState>) -> Router {
             admin_auth_middleware,
         ))
         .with_state(state)
+}
+
+async fn read_replication_gate(fixture: &LiveTransfer, query: &str, expected: StatusCode) -> Value {
+    let before = directory_bytes(&fixture.replica_dir());
+    let request = Request::builder()
+        .method("GET")
+        .uri(format!("{}?{query}", cutover_placement::ROUTE))
+        .header(axum::http::header::AUTHORIZATION, "Bearer topsecret")
+        .header(ADMIN_ZONE_HEADER, "z:owner")
+        .body(Body::empty())
+        .unwrap();
+    let response = pull_app(Arc::clone(&fixture.recipient))
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), expected);
+    assert_eq!(before, directory_bytes(&fixture.replica_dir()));
+    if expected != StatusCode::OK {
+        return Value::Null;
+    }
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let payload: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(!payload.to_string().contains(GRANT));
+    assert!(
+        !payload
+            .to_string()
+            .contains(&fixture.request.request.root_object_id.to_string())
+    );
+    payload["gates"][1].clone()
 }
 
 async fn request_pull(
@@ -362,6 +394,47 @@ impl LiveTransfer {
         let recipient_service =
             open_service(recipient_config, &private_bind()).expect("exclusive retained replica");
 
+        let (donor_endpoint, mesh_requests, shutdown, server) =
+            Self::serve_donor(donor_service, "donor", 0xd1).await;
+        let recipient = Arc::new(AppState {
+            connector_state_replication: Some(Arc::new(recipient_service)),
+            mesh: Some(Self::recipient_router("recipient", 0xc1, &donor_endpoint)),
+            ..(*crate::tests::cancel_route_test_state()).clone()
+        });
+        Self {
+            source,
+            source_dir,
+            replica_root,
+            recipient,
+            recipient_writer,
+            request: ConnectorStatePullRequest {
+                peer_node: "donor".to_owned(),
+                request: ConnectorStateExportRequest {
+                    grant_id: GRANT.to_owned(),
+                    scope: transfer_scope(),
+                    root_object_id: root,
+                    limits: transfer_limits(),
+                },
+            },
+            ancestry,
+            donor_endpoint,
+            mesh_requests,
+            shutdown,
+            server,
+            _directory: directory,
+        }
+    }
+
+    async fn serve_donor(
+        donor_service: ConnectorStateReplicationService,
+        node: &str,
+        seed: u8,
+    ) -> (
+        String,
+        Arc<AtomicU64>,
+        fcp_async_core::channel::watch::Sender<bool>,
+        JoinHandle<HostResult<()>>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("donor listener");
@@ -370,8 +443,8 @@ impl LiveTransfer {
             connector_state_replication: Some(Arc::new(donor_service)),
             mesh: Some(Arc::new(
                 MeshRouter::new(MeshRoutingSettings {
-                    node_id: TailscaleNodeId::new("donor"),
-                    signing_key: signing_key(0xd1),
+                    node_id: TailscaleNodeId::new(node),
+                    signing_key: signing_key(seed),
                     peers_json: json!([
                         {
                             "node_id": "recipient",
@@ -409,33 +482,7 @@ impl LiveTransfer {
             .with_state(donor);
         let (shutdown, shutdown_rx) = fcp_async_core::channel::watch::channel(false);
         let server = task::spawn(async move { serve_tcp(listener, app, shutdown_rx).await });
-        let recipient = Arc::new(AppState {
-            connector_state_replication: Some(Arc::new(recipient_service)),
-            mesh: Some(Self::recipient_router("recipient", 0xc1, &donor_endpoint)),
-            ..(*crate::tests::cancel_route_test_state()).clone()
-        });
-        Self {
-            source,
-            source_dir,
-            replica_root,
-            recipient,
-            recipient_writer,
-            request: ConnectorStatePullRequest {
-                peer_node: "donor".to_owned(),
-                request: ConnectorStateExportRequest {
-                    grant_id: GRANT.to_owned(),
-                    scope: transfer_scope(),
-                    root_object_id: root,
-                    limits: transfer_limits(),
-                },
-            },
-            ancestry,
-            donor_endpoint,
-            mesh_requests,
-            shutdown,
-            server,
-            _directory: directory,
-        }
+        (donor_endpoint, mesh_requests, shutdown, server)
     }
 
     fn recipient_router(node: &str, key: u8, endpoint: &str) -> Arc<MeshRouter> {
@@ -596,6 +643,7 @@ impl LiveTransfer {
 
 #[fcp_async_core::runtime::test(flavor = "multi_thread")]
 async fn follow_sync_discovers_and_advances_a_real_durable_replica_without_restarting() {
+    const QUERY: &str = "live_replication=true&zone=z:work&min_connectors=1&replica_count=2";
     let fixture = LiveTransfer::start_with_authority(writer_pin(), false, true).await;
     let request = sync_request();
     let body = json!({"sync": &request});
@@ -630,47 +678,29 @@ async fn follow_sync_discovers_and_advances_a_real_durable_replica_without_resta
     assert_eq!(directory_bytes(&fixture.source_dir), initial_source);
     fixture.assert_ancestry().await;
 
+    for invalid in [
+        "live_replication=true",
+        &format!("{QUERY}&state_staleness_seconds=0"),
+    ] {
+        read_replication_gate(&fixture, invalid, StatusCode::BAD_REQUEST).await;
+    }
+    for query in ["zone=z:work", "live_replication=true&zone=z:private"] {
+        let gate = read_replication_gate(&fixture, query, StatusCode::OK).await;
+        assert_eq!(gate["status"], "skip");
+    }
+    assert_eq!(fixture.mesh_requests.load(Ordering::SeqCst), 2);
+    let baseline = read_replication_gate(&fixture, QUERY, StatusCode::OK).await;
+    assert_eq!(baseline["status"], "skip");
+    assert_eq!(baseline["measured_value"]["advancement_verified"], false);
+
     let previous = *fixture.ancestry.last().unwrap();
-    let lease = ObjectId::from_bytes([0x17; 32]);
-    let mut state = ConnectorStateObject {
-        header: header(
-            FcpStoreConnectorStateStore::state_object_schema_id(),
-            vec![lease, previous],
-            1_800_200_003,
-        ),
-        connector_id: transfer_scope().connector_id,
-        instance_id: None,
-        zone_id: transfer_scope().zone_id,
-        prev: Some(previous),
-        seq: 2,
-        state_cbor: vec![0xa1, 0x61, b'n', 2],
-        updated_at: 1_800_200_003,
-        lease_seq: 17,
-        lease_object_id: lease,
-        writer_public_key: [0; 32],
-        signature: Signature::zero(),
-    };
-    state.sign_with(&signing_key(0x51)).unwrap();
-    let state = stored(&state.header, &state);
-    let head = state.object_id;
-    fixture.source.put(state).await.unwrap();
-    let root = ConnectorStateRoot {
-        header: header(
-            FcpStoreConnectorStateStore::root_schema_id(),
-            vec![head],
-            1_800_200_004,
-        ),
-        connector_id: transfer_scope().connector_id,
-        instance_id: None,
-        zone_id: transfer_scope().zone_id,
-        model: ConnectorStateModel::SingletonWriter,
-        head: Some(head),
-        state_schema_version: 1,
-    };
-    let root = stored(&root.header, &root);
-    let next_root = root.object_id;
-    fixture.source.put(root).await.unwrap();
+    let (head, next_root) = advance_source(&fixture.source, previous).await;
     let advanced_source = directory_bytes(&fixture.source_dir);
+
+    // A newer donor alone cannot prove replication or import anything.
+    let behind = read_replication_gate(&fixture, QUERY, StatusCode::OK).await;
+    assert_eq!(behind["status"], "red");
+    assert_eq!(behind["measured_value"]["connectors_meeting_predicate"], 0);
 
     for published in [true, false] {
         let response = request_pull(
@@ -696,15 +726,166 @@ async fn follow_sync_discovers_and_advances_a_real_durable_replica_without_resta
     assert_eq!(ancestry.len(), 3);
     assert_eq!(ancestry[2].0, head);
     assert_eq!(ancestry[2].1.prev, Some(previous));
-    assert_eq!(fixture.mesh_requests.load(Ordering::SeqCst), 6);
+    let advanced = read_replication_gate(&fixture, QUERY, StatusCode::OK).await;
+    let measurement = &advanced["measured_value"];
+    assert_eq!(measurement["advancement_verified"], true);
+    assert_eq!(measurement["last_replicated_seq"], 2);
+    assert_eq!(measurement["replica_count"], 2);
+    assert_eq!(measurement["connectors_meeting_predicate"], 1);
+    assert_eq!(measurement["node_count"], 2);
+    // A single donor proves progress but cannot satisfy the three-node floor.
+    assert_eq!(advanced["status"], "red");
+    assert_eq!(fixture.mesh_requests.load(Ordering::SeqCst), 9);
     assert_eq!(directory_bytes(&fixture.source_dir), advanced_source);
     assert!(fixture.recipient.registry.inventory().await.is_empty());
+    fixture.stop().await;
+}
+
+async fn advance_source(source: &DurableObjectStore, previous: ObjectId) -> (ObjectId, ObjectId) {
+    let lease = ObjectId::from_bytes([0x17; 32]);
+    let mut state = ConnectorStateObject {
+        header: header(
+            FcpStoreConnectorStateStore::state_object_schema_id(),
+            vec![lease, previous],
+            1_800_200_003,
+        ),
+        connector_id: transfer_scope().connector_id,
+        instance_id: None,
+        zone_id: transfer_scope().zone_id,
+        prev: Some(previous),
+        seq: 2,
+        state_cbor: vec![0xa1, 0x61, b'n', 2],
+        updated_at: 1_800_200_003,
+        lease_seq: 17,
+        lease_object_id: lease,
+        writer_public_key: [0; 32],
+        signature: Signature::zero(),
+    };
+    state.sign_with(&signing_key(0x51)).unwrap();
+    let state = stored(&state.header, &state);
+    let head = state.object_id;
+    source.put(state).await.unwrap();
+    let root = ConnectorStateRoot {
+        header: header(
+            FcpStoreConnectorStateStore::root_schema_id(),
+            vec![head],
+            1_800_200_004,
+        ),
+        connector_id: transfer_scope().connector_id,
+        instance_id: None,
+        zone_id: transfer_scope().zone_id,
+        model: ConnectorStateModel::SingletonWriter,
+        head: Some(head),
+        state_schema_version: 1,
+    };
+    let root = stored(&root.header, &root);
+    let next_root = root.object_id;
+    source.put(root).await.unwrap();
+    (head, next_root)
+}
+
+#[fcp_async_core::runtime::test(flavor = "multi_thread")]
+async fn live_replication_requires_the_same_advancing_root_on_three_independent_stores() {
+    const QUERY: &str = "live_replication=true&zone=z:work&min_connectors=1&replica_count=3";
+    const SECOND: &str = "second-follow";
+
+    async fn sync_primary(fixture: &LiveTransfer) {
+        let response = request_pull(
+            Arc::clone(&fixture.recipient),
+            &json!({"sync": sync_request()}),
+            Some("Bearer topsecret"),
+            Some("z:owner"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    let mut fixture = LiveTransfer::start_with_authority(writer_pin(), false, true).await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("second-source");
+    let second = DurableObjectStore::open(DurableObjectStoreConfig::new(&path)).unwrap();
+    let (initial, ancestry) = seed_source(&second).await;
+    assert_eq!(initial, fixture.request.request.root_object_id);
+    let mut export = follow_grant(ConnectorStateTransferDirection::Export, "recipient");
+    export.grant_id = SECOND.to_owned();
+    let service = open_service(
+        TransferConfig {
+            replica_root: None,
+            stores: vec![store_config(Some(path), false, writer_pin())],
+            grants: vec![],
+            follow_grants: vec![export],
+        },
+        &private_bind(),
+    )
+    .unwrap();
+    let (endpoint, requests, shutdown, server) =
+        LiveTransfer::serve_donor(service, "second", 0xd2).await;
+    let recipient = Arc::get_mut(&mut fixture.recipient).unwrap();
+    let mut import = follow_grant(ConnectorStateTransferDirection::Import, "second");
+    import.grant_id = SECOND.to_owned();
+    Arc::get_mut(recipient.connector_state_replication.as_mut().unwrap())
+        .unwrap()
+        .add_follow_grant(import)
+        .unwrap();
+    recipient.mesh = Some(Arc::new(
+        MeshRouter::new(MeshRoutingSettings {
+            node_id: TailscaleNodeId::new("recipient"),
+            signing_key: signing_key(0xc1),
+            peers_json: json!([
+                {
+                    "node_id": "donor",
+                    "endpoint": fixture.donor_endpoint,
+                    "public_key_hex": hex::encode(signing_key(0xd1).verifying_key().to_bytes()),
+                },
+                {
+                    "node_id": "second",
+                    "endpoint": endpoint,
+                    "public_key_hex": hex::encode(signing_key(0xd2).verifying_key().to_bytes()),
+                }
+            ])
+            .to_string(),
+            forward_timeout: Duration::from_secs(5),
+        })
+        .unwrap(),
+    ));
+
+    sync_primary(&fixture).await;
+    let baseline = read_replication_gate(&fixture, QUERY, StatusCode::OK).await;
+    assert_eq!(baseline["status"], "skip", "{baseline}");
+    assert_eq!(baseline["measured_value"]["node_count"], 3);
+
+    let previous = *ancestry.last().unwrap();
+    let advanced = advance_source(&fixture.source, previous).await;
+    sync_primary(&fixture).await;
+    let behind = read_replication_gate(&fixture, QUERY, StatusCode::OK).await;
+    assert_eq!(behind["status"], "red", "{behind}");
+    assert_eq!(behind["measured_value"]["replica_count"], 2);
+
+    // The second donor must actually retain the new history. The recipient
+    // already matches the first donor, so no further sync should be necessary.
+    assert_eq!(advance_source(&second, previous).await, advanced);
+    let gate = read_replication_gate(&fixture, QUERY, StatusCode::OK).await;
+    assert_eq!(gate["status"], "green", "{gate}");
+    assert_eq!(gate["measured_value"]["node_count"], 3);
+    assert_eq!(gate["measured_value"]["replica_count"], 3);
+    assert_eq!(gate["measured_value"]["last_replicated_seq"], 2);
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+    shutdown.send(true).unwrap();
+    server.await.unwrap().unwrap();
     fixture.stop().await;
 }
 
 #[fcp_async_core::runtime::test(flavor = "multi_thread")]
 async fn exact_root_grants_cannot_be_used_for_discovery_or_sync() {
     let fixture = LiveTransfer::start(writer_pin()).await;
+    let gate = read_replication_gate(
+        &fixture,
+        "live_replication=true&zone=z:work",
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(gate["status"], "skip");
+    assert_eq!(fixture.mesh_requests.load(Ordering::SeqCst), 0);
     let request = sync_request();
     let source = directory_bytes(&fixture.source_dir);
     let replica = directory_bytes(&fixture.replica_dir());
