@@ -1,7 +1,18 @@
 //! Resolve the resource that a live connector operation actually addresses.
 
 use fcp_host::{HostError, HostResult};
+use fcp_kernel::InvokeRequest;
 use serde_json::Value;
+
+/// Admission and dispatch must bind the same target, independent of the
+/// transport chosen after the request was admitted.
+pub(super) fn for_request(request: &InvokeRequest) -> HostResult<Option<String>> {
+    for_invocation(
+        request.connector_id.as_str(),
+        request.operation.as_str(),
+        &request.input,
+    )
+}
 
 pub(super) fn for_invocation(
     connector: &str,

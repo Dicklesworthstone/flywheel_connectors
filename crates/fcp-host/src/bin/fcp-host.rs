@@ -9630,11 +9630,7 @@ async fn verify_live_request_for_target(
                 .to_string(),
         )
     })?;
-    let constraint_resource_uri = operation_resources::for_invocation(
-        request.connector_id.as_str(),
-        request.operation.as_str(),
-        &request.input,
-    )?;
+    let constraint_resource_uri = operation_resources::for_request(request)?;
     let constraint_resource_uris = constraint_resource_uri
         .iter()
         .cloned()

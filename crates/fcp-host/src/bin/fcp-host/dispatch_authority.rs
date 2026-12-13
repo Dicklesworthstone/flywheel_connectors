@@ -20,7 +20,7 @@ use super::super::{
     AppState, admitted_operation_tool, authoritative_persisted_capability_rejection_reason,
     capability_token_b64, claims_principal, enforce_connector_allow_lists,
     enforce_live_capability_constraints, enforce_live_deployment_tier,
-    enforce_operation_network_constraint_dispatch, live_constraint_resource_uri,
+    enforce_operation_network_constraint_dispatch, operation_resources,
     request_input_hash, verify_approval_tokens, verify_live_hybrid_owner_capability,
     verify_live_revocation_cascade,
 };
@@ -171,7 +171,9 @@ pub(super) async fn revalidate(
     // Every async lookup completes before the final clock-sensitive checks.
     // None of these checks consumes/inspects quota or creates a new admission.
     let claims = check_current_token(state, request)?;
-    let resource_uri = live_constraint_resource_uri(&request.input);
+    // Use the same operation-specific target as admission, including for
+    // providers whose resource is derived from selectors in the request.
+    let resource_uri = operation_resources::for_request(request)?;
     let resources = resource_uri.iter().cloned().collect::<Vec<_>>();
     let key = state
         .capability_verifying_key
@@ -432,6 +434,26 @@ mod tests {
     }
 
     const POLICY_NOW_MS: u64 = 1_500_000;
+
+    #[test]
+    fn dispatch_scope_follows_the_real_thread_across_pages() {
+        let mut request = policy_input().invoke_request;
+        request.connector_id = ConnectorId::from_static("fcp.github:work:1");
+        request.operation = OperationId::from_static("github.list_issue_comments");
+        request.input = serde_json::json!({
+            "owner": "octo", "repo": "project", "issue_number": 42,
+            "resource_uri": "github://octo/project/issues/5/comments"
+        });
+        for page in [1, 2] {
+            request.input["page"] = serde_json::json!(page);
+            assert_eq!(
+                operation_resources::for_request(&request).unwrap().as_deref(),
+                Some("github://octo/project/issues/42/comments")
+            );
+        }
+        request.input["issue_number"] = serde_json::json!(0);
+        assert!(operation_resources::for_request(&request).is_err());
+    }
 
     fn policy_input() -> PolicySimulationInput {
         let zone = ZoneId::work();
