@@ -1088,12 +1088,25 @@ impl InvocationRecord {
 }
 
 fn invocation_idempotency_conflict(reason: &str, ticket: &InvocationTicket) -> LifecycleError {
+    invocation_state_error(&invocation_conflict_message(reason, ticket))
+}
+
+fn invocation_conflict_message(reason: &str, ticket: &InvocationTicket) -> String {
     let operation_id = serde_json::to_string(&ticket.operation_id)
         .expect("invocation identifier is JSON serializable");
-    invocation_state_error(&format!(
+    format!(
         "{reason}; inspect operation_id={operation_id} attempt_id={} before retrying",
         ticket.attempt_id,
-    ))
+    )
+}
+
+// A retained success is an admission refusal. Reporting a transient
+// persistence outage would encourage clients to retry the same operation.
+fn invocation_admission_error(error: LifecycleError) -> HostError {
+    match error {
+        LifecycleError::InvalidPolicy { reason } => HostError::PreflightFailed(reason),
+        other => HostError::Unavailable(other.to_string()),
+    }
 }
 
 /// Protected admin query for a specific invocation.
@@ -6571,6 +6584,28 @@ impl HostAdminStateStore {
         }
     }
 
+    /// Inspect a verified caller's retained key without claiming a ticket.
+    /// Live admission repeats this check under the mutation lock.
+    ///
+    /// # Errors
+    /// Refuses unresolved, conflicting or already successful effects.
+    pub async fn check_invocation_key(
+        &self,
+        request: &fcp_kernel::InvokeRequest,
+        verified_principal: &str,
+        asserted_principal: Option<&str>,
+    ) -> HostResult<()> {
+        let Some(binding) = InvocationIdempotency::from_request(request, verified_principal)? else {
+            return Ok(());
+        };
+        let alias = InvocationIdempotency::from_relay_request(request, asserted_principal)?;
+        self.state
+            .read()
+            .await
+            .check_invocation_conflicts(&request.id.0, Some(&binding), alias.as_ref())
+            .map_err(invocation_admission_error)
+    }
+
     /// Admit one host-owned invocation before dispatching external work.
     ///
     /// This records admission metadata only. Live executor paths use
@@ -6584,14 +6619,15 @@ impl HostAdminStateStore {
     /// # Errors
     ///
     /// Rejects invalid or expired metadata, unresolved attempts using the same
-    /// identifier or scoped idempotency key, and retained keys with different
-    /// effects. History exhaustion, generation overflow and persistence failure
+    /// identifier or scoped idempotency key, retained keys with different
+    /// effects and keys with an observed success. History exhaustion,
+    /// generation overflow and persistence failure
     /// also refuse admission. The refusal identifies the original exact ticket.
     ///
     /// At capacity the oldest confirmed, finalized attempt is evicted; unknown
-    /// work is never evicted. Fully finalized matching requests retain existing
-    /// re-execution semantics: this bounded fence is not a committed-result
-    /// cache or an all-time/provider idempotency guarantee.
+    /// work is never evicted. An explicit key identifies one intended effect
+    /// while its history is retained. Recover private output separately with
+    /// the exact ticket and owner authority.
     pub async fn admit_invocation(
         &self,
         admission: InvocationAdmission,
@@ -6651,13 +6687,7 @@ impl HostAdminStateStore {
             }
             // Check every applicable scope before reclaiming history. The
             // opaque alias fences the same token across local and relay paths.
-            snapshot.check_mesh_invocation_conflicts(
-                &admission.operation_id,
-                admission.idempotency.as_ref(),
-                true,
-                admission.transport_idempotency.as_ref(),
-            )?;
-            snapshot.check_local_invocation_conflicts(
+            snapshot.check_invocation_conflicts(
                 &admission.operation_id,
                 admission.idempotency.as_ref(),
                 admission.transport_idempotency.as_ref(),
@@ -6705,10 +6735,7 @@ impl HostAdminStateStore {
             Ok(ticket)
         })
         .await
-        .map_err(|error| match error {
-            LifecycleError::InvalidPolicy { reason } => HostError::PreflightFailed(reason),
-            other => HostError::Unavailable(other.to_string()),
-        })
+        .map_err(invocation_admission_error)
     }
 
     /// Persist an observed connector outcome before follow-on awaits.
@@ -8366,7 +8393,7 @@ mod tests {
     }
 
     #[fcp_async_core::runtime::test]
-    async fn invocation_idempotency_rejects_retained_mismatch_without_claiming_result_replay() {
+    async fn invocation_idempotency_refuses_reexecution_after_success_without_releasing_output() {
         let store = HostAdminStateStore::new();
         let request = keyed_invocation_request("original");
         let ticket = store
@@ -8411,20 +8438,30 @@ mod tests {
 
         let mut same = request;
         same.id = fcp_kernel::RequestId::new("completed-reuse");
-        let next = store
+        let refusal = store
             .admit_invocation(keyed_invocation_admission(&same, "owner"))
             .await
-            .expect("completed matching requests retain existing re-execution semantics");
-        assert!(next.attempt_id > ticket.attempt_id);
+            .expect_err("a completed key cannot dispatch the same effect again");
+        assert!(matches!(refusal, HostError::PreflightFailed(_)));
+        let message = refusal.to_string();
+        assert!(message.contains("already succeeded"));
+        assert!(message.contains("operation_id=\"original\""));
+        assert!(message.contains(&format!("attempt_id={}", ticket.attempt_id)));
+        assert!(!message.contains("private-idempotency-key"));
+        assert!(!message.contains("private invocation input"));
         assert!(
             store
                 .invocation_record("completed-reuse", None)
                 .await
-                .unwrap()
-                .terminal
                 .is_none(),
-            "admission does not pretend that a prior result was replayed",
+            "refusal must not allocate another attempt",
         );
+        same.idempotency_key = Some("independent-effect".to_owned());
+        let next = store
+            .admit_invocation(keyed_invocation_admission(&same, "owner"))
+            .await
+            .unwrap();
+        assert_eq!(next.attempt_id, ticket.attempt_id + 1);
     }
 
     #[fcp_async_core::runtime::test]

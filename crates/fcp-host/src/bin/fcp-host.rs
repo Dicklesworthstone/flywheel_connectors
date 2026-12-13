@@ -9802,6 +9802,12 @@ async fn verify_live_request_for_target(
 
     // Membership may have changed while persisted policy or quota was awaited.
     enforce_live_holder_proof(state, request, verified_claims)?;
+    if matches!(rate_limit_mode, RateLimitMode::Inspect) && request.idempotency_key.is_some() {
+        state
+            .lifecycle
+            .check_invocation_key(request, principal, principal_override)
+            .await?;
+    }
     execution_fence.require_current()?;
 
     Ok(VerifiedLiveRequest {

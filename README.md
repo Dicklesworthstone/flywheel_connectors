@@ -821,9 +821,11 @@ OperationReceipt {
 }
 ```
 
-On retry with the same idempotency key, the mesh returns the prior receipt instead of re-executing.
-
-**OperationIntent pre-commit:** for Strict or Risky operations, callers first write an `OperationIntent` object containing the idempotency key, then invoke. Executors check that the intent exists, preventing accidental re-execution during retries. This provides exactly-once semantics for operations with external side effects.
+The live host records keyed attempts before dispatch. When a matching attempt
+has already succeeded, it refuses to repeat the work and identifies the
+original attempt. See [Operation Receipt Idempotency](#operation-receipt-idempotency)
+for recovery and retention limits. The protocol's signed `OperationIntent` and
+receipt exchange describes the target for mesh-wide retries.
 
 ### Revocation
 
@@ -3938,7 +3940,9 @@ Three values:
 | `BestEffort` | Receipt-based dedup if same `idempotency_key` arrives within retention window | Most writes |
 | `Strict` | `OperationIntent` pre-commit required; exactly-once semantics with replay-safe receipts | Financial, billing, irreversible writes |
 
-For `Strict` operations, the caller writes an `OperationIntent` object before invoke. The intent names the `idempotency_key`. Executors check that the intent exists, then proceed. If a retry arrives with the same intent, the executor returns the existing receipt instead of re-invoking.
+These classes describe the connector contract. The live host additionally
+guards explicit invocation keys across all classes, including opaque forwards
+whose connector class is unknown locally.
 
 ### `RetryDirective`: What to Do When a Call Fails
 
@@ -5408,9 +5412,31 @@ The replay window for a one-shot token is bounded by `exp - iat`, which for FCP'
 
 ### Operation Receipt Idempotency
 
-Operation receipts use the idempotency_key field as the cache key. The host stores `(idempotency_key, signed_receipt)` for retention configured per-zone (default 7 days). A retry with the same idempotency key returns the cached receipt without re-executing.
+Treat an explicit `idempotency_key` as one intended effect. The host checks its
+local and forwarded history before reserving another attempt. A retained
+success refuses repeat dispatch even if the request ID changes, the final
+response exceeded its byte allowance, or private result retention is disabled.
+Unresolved attempts and changes to the effect remain blocked. A definitive
+connector rejection or proven non-delivery can permit a matching retry.
 
-Storage cost is `O(retention × write_rate × receipt_size)`. For a workspace doing 1000 ops/hour with 7-day retention and 2 KB receipts, that comes out to roughly 336 MB per zone, which is comfortably in memory or trivial on disk. For workspaces doing millions of ops/hour, retention typically drops to 24 hours and storage moves to a dedicated symbol-store namespace.
+Inspect the reported request ID and attempt number on the same host. For
+example, an owner with access to a retained local result can run the following.
+
+```bash
+fwc --host http://127.0.0.1:8787 invocation req_example --attempt-id 42 \
+    --admin-token-file host-admin.token --recover-output
+```
+
+Omit `--recover-output` to inspect metadata alone. Private results require
+`FCP_HOST_INVOCATION_RESULTS_DIR` and a fully finalized, durable local success.
+The invocation path never releases a stored response automatically.
+
+Scope includes the zone, verified principal, connector, operation and key.
+An opaque relay can only bind the exact token. Local and forwarded attempts
+share a 10,000-record history per host. At capacity, finalized records can
+be evicted. Only durable history survives restart. Changing hosts, changing an
+opaque relay's token or losing the record can defeat deduplication. Reconcile
+external effects before deciding whether to use a fresh key.
 
 ---
 

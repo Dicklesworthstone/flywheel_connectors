@@ -1978,6 +1978,48 @@ mod tests {
     }
 
     #[fcp_async_core::runtime::test]
+    async fn successful_key_blocks_preflight_and_dispatch_without_private_result_retention() {
+        let mut fixture = dispatch_fixture();
+        fixture.request.idempotency_key = Some("single-intended-effect".to_owned());
+        let state = &fixture.state;
+        let invoke = |request| execute(state, request, None, None, None, None, None);
+        let original = &fixture.request;
+        assert!(
+            crate::evaluate_live_preflight(state, original, None)
+                .await
+                .allowed
+        );
+        invoke(original.clone()).await.unwrap();
+        wait_for_dispatch_fixture_job_retirement(&fixture).await;
+        let mut retry = original.clone();
+        retry.id = fcp_kernel::RequestId::random();
+        let preflight = crate::evaluate_live_preflight(state, &retry, None).await;
+        assert!(!preflight.allowed);
+        assert!(preflight.reason.unwrap().contains("already succeeded"));
+        let error = invoke(retry.clone()).await.unwrap_err();
+        assert!(matches!(error, HostError::PreflightFailed(_)));
+        assert!(error.to_string().contains(&original.id.to_string()));
+        assert!(
+            state
+                .lifecycle
+                .invocation_record(&retry.id.0, None)
+                .await
+                .is_none()
+        );
+        assert_eq!(fixture.invoke_count.load(Ordering::SeqCst), 1);
+
+        retry.id = fcp_kernel::RequestId::random();
+        retry.idempotency_key = Some("independent-effect".to_owned());
+        assert!(
+            crate::evaluate_live_preflight(state, &retry, None)
+                .await
+                .allowed
+        );
+        invoke(retry).await.unwrap();
+        assert_eq!(fixture.invoke_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[fcp_async_core::runtime::test]
     async fn invocation_finalization_records_no_budget_and_no_receipt_success() {
         let fixture = dispatch_fixture();
         execute(

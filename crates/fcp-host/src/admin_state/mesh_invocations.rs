@@ -11,9 +11,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    HostAdminStateSnapshot, HostAdminStateStore, InvocationIdempotency, InvocationQueryResponse,
-    InvocationTicket, MAX_RETAINED_INVOCATIONS, invocation_idempotency_conflict,
-    invocation_relay_capability_digest, invocation_state_error, validate_invocation_metadata,
+    HostAdminStateSnapshot, HostAdminStateStore, InvocationIdempotency, InvocationOutcome,
+    InvocationQueryResponse, InvocationTicket, MAX_RETAINED_INVOCATIONS,
+    invocation_idempotency_conflict, invocation_relay_capability_digest, invocation_state_error,
+    validate_invocation_metadata,
 };
 use crate::{HostError, HostResult};
 
@@ -429,13 +430,19 @@ pub(super) fn recover_transport_idempotency(
 }
 
 impl HostAdminStateSnapshot {
-    pub(super) fn check_mesh_invocation_conflicts(
+    // Check both journals under the same admission lock. A completed key is
+    // evidence of an effect even when the caller lost the response or the
+    // private output expired. Never turn it into permission to dispatch again.
+    pub(super) fn check_invocation_conflicts(
         &self,
         operation_id: &str,
         idempotency: Option<&InvocationIdempotency>,
-        verified_scope: bool,
         transport_idempotency: Option<&InvocationIdempotency>,
     ) -> Result<(), fcp_kernel::LifecycleError> {
+        // Inspect every applicable alias before reporting a prior success.
+        // Historical journals can contain a newer, still-uncertain retry or
+        // an incompatible transport binding alongside an earlier success.
+        let mut completed: Option<&InvocationTicket> = None;
         for record in self.mesh_invocations.iter().rev() {
             if record.ticket.operation_id == operation_id && record.is_unresolved() {
                 return Err(invocation_idempotency_conflict(
@@ -443,7 +450,7 @@ impl HostAdminStateSnapshot {
                     &record.ticket,
                 ));
             }
-            let verified_previous = if verified_scope && record.intent.has_verified_scope() {
+            let verified_previous = if record.intent.has_verified_scope() {
                 record.intent.idempotency.as_ref()
             } else {
                 None
@@ -470,17 +477,16 @@ impl HostAdminStateSnapshot {
                         &record.ticket,
                     ));
                 }
+                if record
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|terminal| terminal.outcome == MeshInvocationOutcome::Succeeded)
+                    && completed.is_none_or(|ticket| ticket.attempt_id < record.ticket.attempt_id)
+                {
+                    completed = Some(&record.ticket);
+                }
             }
         }
-        Ok(())
-    }
-
-    pub(super) fn check_local_invocation_conflicts(
-        &self,
-        operation_id: &str,
-        idempotency: Option<&InvocationIdempotency>,
-        transport_idempotency: Option<&InvocationIdempotency>,
-    ) -> Result<(), fcp_kernel::LifecycleError> {
         for record in self.invocations.iter().rev() {
             if record.ticket.operation_id == operation_id && record.is_unresolved() {
                 return Err(invocation_idempotency_conflict(
@@ -513,7 +519,25 @@ impl HostAdminStateSnapshot {
                         &record.ticket,
                     ));
                 }
+                // Use the observed connector outcome. A later delivery or
+                // response-budget refusal cannot undo a successful write.
+                if record
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|terminal| terminal.outcome == InvocationOutcome::Succeeded)
+                    && completed.is_none_or(|ticket| ticket.attempt_id < record.ticket.attempt_id)
+                {
+                    completed = Some(&record.ticket);
+                }
             }
+        }
+        if let Some(ticket) = completed {
+            return Err(fcp_kernel::LifecycleError::InvalidPolicy {
+                reason: super::invocation_conflict_message(
+                    "idempotency key already succeeded; no new work was dispatched",
+                    ticket,
+                ),
+            });
         }
         Ok(())
     }
@@ -666,7 +690,8 @@ impl HostAdminStateStore {
     ///
     /// # Errors
     ///
-    /// Rejects expiry, conflicting unresolved work/effects, history exhaustion,
+    /// Rejects expiry, conflicting unresolved work/effects, repeated successful
+    /// keys, history exhaustion,
     /// generation overflow, malformed metadata, or failed durable persistence.
     pub async fn reserve_mesh_invocation(
         &self,
@@ -679,18 +704,12 @@ impl HostAdminStateStore {
             if intent.deadline_at <= now {
                 return Err(invocation_state_error("mesh invocation reservation deadline expired"));
             }
-            snapshot.check_mesh_invocation_conflicts(
-                &intent.operation_id,
-                intent.idempotency.as_ref(),
-                intent.has_verified_scope(),
-                intent.transport_binding(),
-            )?;
             let verified_binding = if intent.has_verified_scope() {
                 intent.idempotency.as_ref()
             } else {
                 None
             };
-            snapshot.check_local_invocation_conflicts(
+            snapshot.check_invocation_conflicts(
                 &intent.operation_id,
                 verified_binding,
                 intent.transport_binding(),
@@ -734,7 +753,7 @@ impl HostAdminStateStore {
             Ok(ticket)
         })
         .await
-        .map_err(|error| HostError::Unavailable(error.to_string()))
+        .map_err(super::invocation_admission_error)
     }
 
     /// Persist an alternate executor only after proven prior non-delivery.
@@ -997,12 +1016,16 @@ mod tests {
         }
     }
 
-    async fn complete_local(store: &HostAdminStateStore, ticket: &InvocationTicket) {
+    async fn finish_local(
+        store: &HostAdminStateStore,
+        ticket: &InvocationTicket,
+        outcome: InvocationOutcome,
+    ) {
         store
             .finish_invocation(
                 ticket,
                 InvocationTerminal {
-                    outcome: InvocationOutcome::Succeeded,
+                    outcome,
                     receipt_id: None,
                     duration_ms: 1,
                     http_status: 200,
@@ -1052,13 +1075,19 @@ mod tests {
         }
     }
 
-    async fn complete_entry(
+    async fn finish_entry(
         store: &HostAdminStateStore,
         ticket: &InvocationTicket,
         mode: EntryMode,
+        succeeded: bool,
     ) {
         if matches!(mode, EntryMode::Local) {
-            complete_local(store, ticket).await;
+            let outcome = if succeeded {
+                InvocationOutcome::Succeeded
+            } else {
+                InvocationOutcome::ConnectorError
+            };
+            finish_local(store, ticket, outcome).await;
         } else {
             store
                 .observe_mesh_invocation(
@@ -1068,8 +1097,13 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            let outcome = if succeeded {
+                MeshInvocationOutcome::Succeeded
+            } else {
+                MeshInvocationOutcome::ConnectorError
+            };
             store
-                .finish_mesh_invocation(ticket, terminal(MeshInvocationOutcome::Succeeded))
+                .finish_mesh_invocation(ticket, terminal(outcome))
                 .await
                 .unwrap();
         }
@@ -1317,13 +1351,14 @@ mod tests {
     async fn latest_and_exact_queries_use_one_shared_attempt_generation() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("state.json");
-        let source = request("shared-id");
+        let mut source = request("shared-id");
         let store = HostAdminStateStore::with_state_path(path.clone()).unwrap();
         let local = store
             .admit_invocation(local_admission(&source))
             .await
             .unwrap();
-        complete_local(&store, &local).await;
+        finish_local(&store, &local, InvocationOutcome::Succeeded).await;
+        source.idempotency_key = Some("separate-mesh-effect".to_owned());
         let mesh = store
             .reserve_mesh_invocation(intent(&source, Some("owner")))
             .await
@@ -1981,12 +2016,23 @@ mod tests {
     }
 
     #[fcp_async_core::runtime::test]
-    async fn completed_cross_mode_bindings_reject_changed_effects_but_allow_same_effects() {
-        for (original_mode, retry_mode) in CROSS_MODE_PAIRS {
-            let store = HostAdminStateStore::new();
+    async fn completed_keys_fence_local_and_mesh_reexecution_across_restart() {
+        use EntryMode::{Local, OpaqueMesh, VerifiedMesh};
+        for (original_mode, retry_mode) in CROSS_MODE_PAIRS.into_iter().chain([
+            (Local, Local),
+            (Local, VerifiedMesh),
+            (VerifiedMesh, Local),
+            (VerifiedMesh, VerifiedMesh),
+            (OpaqueMesh, OpaqueMesh),
+        ]) {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("state.json");
+            let store = HostAdminStateStore::with_state_path(path.clone()).unwrap();
             let source = request("completed-binding");
             let ticket = admit_entry(&store, &source, original_mode).await.unwrap();
-            complete_entry(&store, &ticket, original_mode).await;
+            finish_entry(&store, &ticket, original_mode, true).await;
+            drop(store);
+            let store = HostAdminStateStore::with_state_path(path).unwrap();
             let mut retry = source.clone();
             retry.id = RequestId::new("changed-effects");
             retry.input = serde_json::json!({"message": "different effect"});
@@ -1994,8 +2040,19 @@ mod tests {
             assert!(refusal.to_string().contains("different"));
             assert!(refusal.to_string().contains(&ticket.operation_id));
             retry.input = source.input;
+            let refusal = admit_entry(&store, &retry, retry_mode).await.unwrap_err();
+            assert!(matches!(refusal, HostError::PreflightFailed(_)));
+            let message = refusal.to_string();
+            assert!(message.contains("already succeeded"));
+            assert!(message.contains(&ticket.operation_id));
+            assert!(message.contains(&format!("attempt_id={}", ticket.attempt_id)));
+            assert!(!message.contains("private-mesh"));
+            assert_eq!(store.state.read().await.next_invocation_attempt_id, 2);
+
+            // A fresh key still admits an intentional second effect.
+            retry.idempotency_key = Some("new-effect".to_owned());
             let next = admit_entry(&store, &retry, retry_mode).await.unwrap();
-            assert!(next.attempt_id > ticket.attempt_id);
+            assert_eq!(next.attempt_id, ticket.attempt_id + 1);
         }
     }
 
@@ -2005,7 +2062,7 @@ mod tests {
         let source = request("completed-principal");
         let original = local_admission(&source);
         let ticket = store.admit_invocation(original.clone()).await.unwrap();
-        complete_local(&store, &ticket).await;
+        finish_local(&store, &ticket, InvocationOutcome::Succeeded).await;
         let mut retry = source.clone();
         retry.id = RequestId::new("same-principal-changed-header");
         let changed_assertion = MeshInvocationIntent::from_request(
@@ -2026,7 +2083,8 @@ mod tests {
         assert!(refusal.to_string().contains(&ticket.operation_id));
 
         // A matching completed primary also cannot hide another mode's
-        // currently unresolved exact-token reservation.
+        // unresolved reservation for a renewed token.
+        retry.capability_token = CapabilityToken::test_token();
         retry.id = RequestId::new("opaque-pending");
         let opaque = store
             .reserve_mesh_invocation(intent(&retry, None))
@@ -2047,7 +2105,9 @@ mod tests {
             let store = HostAdminStateStore::new();
             let source = request("historical-completion");
             let first = admit_entry(&store, &source, original_mode).await.unwrap();
-            complete_entry(&store, &first, original_mode).await;
+            // A definitive connector rejection permits a matching retry.
+            // Its retained transport binding must still agree after restart.
+            finish_entry(&store, &first, original_mode, false).await;
             let mut retry = source;
             retry.id = RequestId::new("current-pending");
             let second = admit_entry(&store, &retry, retry_mode).await.unwrap();
@@ -2072,7 +2132,7 @@ mod tests {
                     .unwrap();
                 record.terminal = None;
                 record.finished_at = None;
-                // A successful reply without finalization becomes unknown.
+                // An observed reply without finalization becomes unknown.
             }
             let refusal = overlap
                 .recover_invocations_after_restart(Utc::now())
