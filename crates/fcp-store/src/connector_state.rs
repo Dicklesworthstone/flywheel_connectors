@@ -366,6 +366,15 @@ pub struct ConnectorStateReplicaBundle {
     pub objects: Vec<StoredObject>,
 }
 
+/// Selected singleton root and its authenticated state tip from one bounded catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectorStateReplicaHead {
+    /// Exact content-addressed root, including its scope and model.
+    pub root_object_id: ObjectId,
+    /// Signed state object and sequence. An empty root has no tip, unlike genesis.
+    pub tip: Option<(ObjectId, u64)>,
+}
+
 /// A verified, exact-root inspection without retained state bodies.
 ///
 /// Counts include the root, authenticated singleton history, and payload closure.
@@ -941,6 +950,31 @@ impl FcpStoreConnectorStateStore {
     where
         F: Fn() -> Result<()> + Send + Sync,
     {
+        Ok(self
+            .read_current_head_checked(limits, None, authorize)
+            .await?
+            .map(|head| head.root_object_id))
+    }
+
+    /// Inspect the signed tip under the same bounds as [`Self::read_current_root_checked`].
+    ///
+    /// If supplied, `previous_tip` must be the selected tip or one of its signed
+    /// predecessors. This lets a caller distinguish a genuine advance from a
+    /// higher sequence on a replacement history, without a second store read.
+    /// A catalog with no matching root still returns `None`.
+    ///
+    /// # Errors
+    /// Rejects invalid, incomplete or over-budget catalogs, authority loss, and
+    /// a selected history that does not contain the supplied state object.
+    pub async fn read_current_head_checked<F>(
+        &self,
+        limits: ConnectorStateReplicaLimits,
+        previous_tip: Option<ObjectId>,
+        authorize: F,
+    ) -> Result<Option<ConnectorStateReplicaHead>>
+    where
+        F: Fn() -> Result<()> + Send + Sync,
+    {
         authorize()?;
         let mut budget = ReplicaBudget::new(limits);
         budget.check_next_object()?;
@@ -977,7 +1011,7 @@ impl FcpStoreConnectorStateStore {
             }
             authorize()?;
         }
-        let selected = self.current_root_from_catalog_checked(&objects, &authorize);
+        let selected = self.current_root_from_catalog_checked(&objects, previous_tip, &authorize);
         authorize()?;
         selected
     }
@@ -985,8 +1019,9 @@ impl FcpStoreConnectorStateStore {
     fn current_root_from_catalog_checked<F>(
         &self,
         objects: &HashMap<ObjectId, StoredObject>,
+        previous_tip: Option<ObjectId>,
         authorize: &F,
-    ) -> Result<Option<ObjectId>>
+    ) -> Result<Option<ConnectorStateReplicaHead>>
     where
         F: Fn() -> Result<()> + Send + Sync,
     {
@@ -1034,7 +1069,7 @@ impl FcpStoreConnectorStateStore {
                 best = Some((object_id, root, head_seq));
             }
         }
-        let Some((root_id, root, _)) = best else {
+        let Some((root_id, root, head_seq)) = best else {
             return Ok(None);
         };
         let lineage = self.validate_catalog_history_checked(&root, objects, authorize)?;
@@ -1054,7 +1089,15 @@ impl FcpStoreConnectorStateStore {
                 head_b: Box::new(head_b),
             });
         }
-        Ok(Some(root_id))
+        if previous_tip.is_some_and(|id| !lineage.contains(&id)) {
+            return Err(ConnectorStateStoreError::InvalidReplica {
+                reason: "selected history does not contain the previously observed tip".to_owned(),
+            });
+        }
+        Ok(Some(ConnectorStateReplicaHead {
+            root_object_id: root_id,
+            tip: root.head.zip(head_seq),
+        }))
     }
 
     fn validate_catalog_history_checked<F>(
@@ -8431,7 +8474,7 @@ mod tests {
             .with_snapshot_every_secs(0);
         let (head0, _) = append_ok(&source, state(0, None, lease_id(1)));
         let cached = run_async(source.read_root()).unwrap().unwrap().0;
-        let (_, advanced) =
+        let (head1, advanced) =
             store_replicated_state_and_root(&source, state(1, Some(head0), lease_id(2)));
         assert_ne!(advanced, cached);
         assert_eq!(source.cached_root().unwrap().0, cached);
@@ -8439,12 +8482,47 @@ mod tests {
             run_async(source.read_current_root_checked(replica_limits(), || Ok(()))).unwrap(),
             Some(advanced)
         );
+        for anchor in [None, Some(head0), Some(head1)] {
+            assert_eq!(
+                run_async(source.read_current_head_checked(replica_limits(), anchor, || Ok(())))
+                    .unwrap(),
+                Some(ConnectorStateReplicaHead {
+                    root_object_id: advanced,
+                    tip: Some((head1, 1)),
+                })
+            );
+        }
+        // Root IDs are not signed state ancestors, even when in the catalog.
+        assert!(matches!(
+            run_async(source.read_current_head_checked(replica_limits(), Some(cached), || Ok(()))),
+            Err(ConnectorStateStoreError::InvalidReplica { .. })
+        ));
         assert_eq!(source.cached_root().unwrap().0, cached);
 
         store_replicated_state_and_root(&source, state(1, Some(head0), lease_id(3)));
         assert!(matches!(
             run_async(source.read_current_root_checked(replica_limits(), || Ok(()))),
             Err(ConnectorStateStoreError::ForkDetected { .. })
+        ));
+    }
+
+    #[test]
+    fn bounded_current_root_distinguishes_signed_genesis_from_payloads() {
+        let payload = replica_payload(b"opaque-checkpoint", Vec::new());
+        let bundle = replica_with_payloads(vec![payload.clone()], vec![payload.object_id]);
+        let (_, source) = replica_source_from_objects(&bundle);
+        let head = run_async(source.read_current_head_checked(replica_limits(), None, || Ok(())))
+            .unwrap()
+            .unwrap();
+        assert_eq!(head.root_object_id, bundle.root_object_id);
+        assert_eq!(head.tip, Some((bundle.objects[1].object_id, 0)));
+        assert!(matches!(
+            run_async(source.read_current_head_checked(
+                replica_limits(),
+                Some(payload.object_id),
+                || Ok(())
+            )),
+            Err(ConnectorStateStoreError::InvalidReplica { .. })
         ));
     }
 
