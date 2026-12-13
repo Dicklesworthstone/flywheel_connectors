@@ -712,10 +712,21 @@ impl MeshCutoverGate {
                 same_filter("last_replicated_age_seconds_lte")?;
                 let count = number("connectors_meeting_predicate")?;
                 let replicas = number("replica_count")?;
+                // A complete negative observation has no advancing head to date.
+                // Missing, mistyped or partial measurements still yield SKIP.
+                if self.status == CutoverGateStatus::Red
+                    && count == 0
+                    && measured["advancement_verified"] == false
+                    && measured.get("last_replicated_seq") == Some(&Value::Null)
+                    && measured.get("last_replicated_age_seconds") == Some(&Value::Null)
+                {
+                    return Ok(false);
+                }
                 let age = number("last_replicated_age_seconds")?;
-                number("last_replicated_seq")?;
+                let seq = number("last_replicated_seq")?;
                 count >= target("connectors_meeting_predicate")?
-                    && replicas >= target("replica_count")?
+                    && replicas >= target("replica_count")?.max(2)
+                    && seq > 0
                     && age <= target("last_replicated_age_seconds_lte")?
             }
             "mesh-audit-chain-quorum" => {
@@ -854,7 +865,7 @@ pub fn mesh_cutover_gates(args: &MeshCutoverGateArgs) -> Vec<MeshCutoverGate> {
             "Mesh-backed lifecycle state replication",
             format!(
                 "ConnectorStateRoot for at least {} connectors is mesh-replicated with replica_count >= {} and last_replicated_seq advancing within {}s.",
-                args.min_connectors, args.replica_count, args.state_staleness_seconds
+                args.min_connectors, args.replica_count.max(2), args.state_staleness_seconds
             ),
             json!({
                 "telemetry_state": "unavailable",
@@ -871,10 +882,9 @@ pub fn mesh_cutover_gates(args: &MeshCutoverGateArgs) -> Vec<MeshCutoverGate> {
                 "last_replicated_age_seconds_lte": args.state_staleness_seconds,
             }),
             vec![
-                "fwc mesh cutover-gates --json".to_owned(),
-                "future: fwc mesh state status --json".to_owned(),
+                "fwc --host <endpoint> mesh cutover-gates --live-replication --zone <zone> --json".to_owned(),
             ],
-            "Publish ConnectorStateRoot replication telemetry; until that route is available this gate remains skipped and cannot count as green.",
+            "Check follow grants, verify that the donor and retained roots match, and repeat the measurement after the state sequence advances.",
         ),
         MeshCutoverGate::skip(
             "mesh-audit-chain-quorum",
@@ -2231,8 +2241,36 @@ mod tests {
         let mut snapshot = green_host_snapshot();
         snapshot[0].target["placement.replica_count"] = json!(1);
         snapshot[0].measured_value["placement.replica_count"] = json!(1);
+        snapshot[1].target["replica_count"] = json!(1);
+        snapshot[1].measured_value["replica_count"] = json!(1);
         let gates = evaluate_direct_cutover_gates(&args, snapshot);
         assert_eq!(gates[0].status, CutoverGateStatus::Red);
+        assert_eq!(gates[1].status, CutoverGateStatus::Red);
+    }
+
+    #[test]
+    fn cutover_replication_requires_progress_and_preserves_conclusive_negatives() {
+        let args = MeshCutoverGateArgs::default();
+        let mut direct = green_host_snapshot();
+        let evaluate = |snapshot| evaluate_direct_cutover_gates(&args, snapshot)[1].status;
+        direct[1].measured_value["last_replicated_seq"] = json!(0);
+        assert_eq!(evaluate(direct.clone()), CutoverGateStatus::Red);
+        direct[1].measured_value["last_replicated_seq"] = json!(1);
+        direct[1].measured_value["last_replicated_age_seconds"] = json!(61);
+        assert_eq!(evaluate(direct.clone()), CutoverGateStatus::Red);
+        direct[1].measured_value = json!({
+            "telemetry_state": "available",
+            "connectors_meeting_predicate": 0,
+            "replica_count": 1,
+            "advancement_verified": false,
+            "last_replicated_seq": null,
+            "last_replicated_age_seconds": null,
+        });
+        assert_eq!(evaluate(direct.clone()), CutoverGateStatus::Skip);
+        direct[1].status = CutoverGateStatus::Red;
+        assert_eq!(evaluate(direct.clone()), CutoverGateStatus::Red);
+        direct[1].measured_value["telemetry_state"] = json!("unavailable");
+        assert_eq!(evaluate(direct), CutoverGateStatus::Skip);
     }
 
     #[test]

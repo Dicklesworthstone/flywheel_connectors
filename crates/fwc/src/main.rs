@@ -1072,6 +1072,10 @@ struct MeshCutoverGatesArgs {
     #[arg(long)]
     live_placement: bool,
 
+    /// Also verify advancing state replicas in --zone using the owner-protected placement route.
+    #[arg(long)]
+    live_replication: bool,
+
     /// Use live placement and read the owner bearer from this file (default FCP_HOST_ADMIN_BEARER_TOKEN).
     #[arg(long, value_name = "PATH")]
     #[serde(skip_serializing)]
@@ -12599,6 +12603,7 @@ fn cutover_gate_live_telemetry(
     placement_client: Option<HostAdminClient>,
     targets: &mesh_cmd::MeshCutoverGateArgs,
     zone: Option<&str>,
+    live_replication: bool,
 ) -> CutoverGateLiveTelemetry {
     let protected = placement_client.is_some();
     let (endpoint_hash, client) = if let Some(client) = placement_client {
@@ -12652,7 +12657,10 @@ fn cutover_gate_live_telemetry(
     // Owner credentials are confined to the protected endpoint. The live
     // placement snapshot is self-contained and does not need discovery.
     let probe = if protected {
-        Ok((None, mesh_cutover_placement::read(&client, targets, zone)))
+        Ok((
+            None,
+            mesh_cutover_placement::read(&client, targets, zone, live_replication),
+        ))
     } else {
         client.catalog(None).map(|(catalog, _)| {
             (Some(catalog.connectors.len()), client.cutover_gates_snapshot())
@@ -12661,7 +12669,14 @@ fn cutover_gate_live_telemetry(
     match probe {
         Ok((catalog_count, snapshot)) => match snapshot {
             Ok(snapshot) => match parse_direct_cutover_gate_snapshot(&snapshot).and_then(|gates| {
-                mesh_cutover_placement::validate_snapshot(&snapshot, &gates, protected, zone, targets)?;
+                mesh_cutover_placement::validate_snapshot(
+                    &snapshot,
+                    &gates,
+                    protected,
+                    zone,
+                    targets,
+                    live_replication,
+                )?;
                 Ok(gates)
             }) {
                 Ok(gates) => CutoverGateLiveTelemetry {
@@ -12805,6 +12820,7 @@ fn mesh_cutover_gates_dispatch(
         placement_client,
         &gate_args,
         args.zone.as_deref(),
+        args.live_replication,
     );
     let CutoverGateLiveTelemetry {
         summary: live_telemetry,
@@ -41459,9 +41475,11 @@ mod tests {
         let observer = json!({ "node_id": "member-a", "public_key_hex": "ab".repeat(32) });
         snapshot["reporting_member"] = observer.clone();
         snapshot["zone"] = json!("z:work");
+        for gate in snapshot["gates"].as_array_mut().unwrap() {
+            gate["measured_value"]["zone"] = json!("z:work");
+        }
         let gate = snapshot["gates"].as_array_mut().unwrap().iter_mut()
             .find(|gate| gate["gate_id"] == "mesh-inventory-placement").unwrap();
-        gate["measured_value"]["zone"] = json!("z:work");
         gate["target"]["connectors_meeting_predicate"] = json!(2);
         gate["target"]["placement.replica_count"] = json!(4);
         gate["target"]["node_count_gte"] = json!(3);
@@ -41486,7 +41504,94 @@ mod tests {
         assert!(inventory["measured_value"]["live_telemetry"].get("reporting_member").is_none());
         assert!(!result.to_string().contains("test-owner-credential"));
         server.assert_request_count(1);
+        let requests = server.recorded_requests();
+        assert!(requests[0].target.contains("zone=z%3Awork"));
+        assert_eq!(requests[0].query_value("live_replication"), None);
+        assert_eq!(requests[0].query_value("state_staleness_seconds"), None);
+    }
+
+    #[test]
+    fn cutover_live_replication_uses_owner_route_and_resolved_zone_freshness() {
+        use fcp_testkit::{HttpFixtureResponse, HttpFixtureRoute, HttpFixtureServer};
+
+        let server = HttpFixtureServer::start().unwrap();
+        let owner = connector_state_test_owner();
+        let mut config = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(
+            &mut config,
+            br#"[mesh.cutover_gates.zone_overrides."z:work"]
+max_state_replication_staleness_secs = 19"#,
+        )
+        .unwrap();
+        let mut snapshot = mock_direct_green_cutover_gate_snapshot();
+        snapshot["zone"] = json!("z:work");
+        snapshot["overall_status"] = json!("skip");
+        let gates = snapshot["gates"].as_array_mut().unwrap();
+        for gate in &mut *gates {
+            gate["status"] = json!("skip");
+        }
+        gates[0]["target"]["node_count_gte"] = json!(3);
+        gates[1]["target"]["node_count_gte"] = json!(3);
+        gates[1]["target"]["last_replicated_age_seconds_lte"] = json!(19);
+        gates[1]["status"] = json!("green");
+        gates[1]["measured_value"]["zone"] = json!("z:work");
+        gates[1]["measured_value"]["advancement_verified"] = json!(true);
+        server.mount(
+            HttpFixtureRoute::get("/rpc/admin/mesh/cutover-gates")
+                .with_query("live_replication", "true")
+                .with_query("state_staleness_seconds", "19")
+                .require_bearer("test-owner-credential")
+                .require_header("x-fcp-zone", "z:owner")
+                .respond_with(HttpFixtureResponse::json(snapshot)),
+        );
+        let (exit, result) = execute_json(&[
+            "fwc",
+            "--json",
+            "--host",
+            &server.base_url(),
+            "mesh",
+            "cutover-gates",
+            "--live-replication",
+            "--zone",
+            "z:work",
+            "--config",
+            config.path().to_str().unwrap(),
+            "--admin-token-file",
+            owner.path().to_str().unwrap(),
+        ]);
+        assert_eq!(exit, CliExitCode::Success.into(), "{result}");
+        assert_eq!(result["gates"][1]["status"], "green", "{result}");
+        assert_eq!(result["gates"][1]["measured_value"]["last_replicated_seq"], 42);
+        assert_eq!(result["overall_status"], "skip");
+        assert!(!result.to_string().contains("test-owner-credential"));
+        server.assert_request_count(1);
         assert!(server.recorded_requests()[0].target.contains("zone=z%3Awork"));
+    }
+
+    #[test]
+    fn cutover_live_replication_requires_zone_and_positive_window_before_host_access() {
+        let (exit, result) = execute_json(&[
+            "fwc",
+            "--json",
+            "mesh",
+            "cutover-gates",
+            "--live-replication",
+        ]);
+        assert_eq!(exit, CliExitCode::Validation.into());
+        assert_eq!(result["error"]["type"], "missing-replication-zone");
+        let (exit, result) = execute_json(&[
+            "fwc",
+            "--json",
+            "mesh",
+            "cutover-gates",
+            "--live-replication",
+            "--zone",
+            "z:work",
+            "--state-staleness-seconds",
+            "0",
+        ]);
+        assert_eq!(exit, CliExitCode::Validation.into());
+        assert_eq!(result["error"]["type"], "invalid-cutover-gate-target");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Owner-protected inventory placement evidence for the mesh cutover evaluator.
+//! Owner-protected inventory and state replication evidence for the mesh cutover evaluator.
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -38,7 +38,21 @@ pub(super) fn prepare(
             "invalid-zone", "--zone must be an exact zone ID such as z:work.", CliExitCode::Validation,
         ));
     }
-    if !args.live_placement && args.admin_token_file.is_none() {
+    if args.live_replication && args.zone.is_none() {
+        return Err(failure(
+            "missing-replication-zone",
+            "Live replication requires an explicit --zone such as z:work.",
+            CliExitCode::Validation,
+        ));
+    }
+    if args.live_replication && targets.state_staleness_seconds == 0 {
+        return Err(failure(
+            "invalid-cutover-gate-target",
+            "Live replication requires a positive state staleness limit in seconds.",
+            CliExitCode::Validation,
+        ));
+    }
+    if !args.live_placement && !args.live_replication && args.admin_token_file.is_none() {
         return Ok(None);
     }
     let host = resolve_host_config(explicit_host)
@@ -60,6 +74,7 @@ pub(super) fn read(
     client: &HostAdminClient,
     targets: &MeshCutoverGateArgs,
     zone: Option<&str>,
+    live_replication: bool,
 ) -> Result<Value> {
     let mut request = client
         .client
@@ -67,6 +82,12 @@ pub(super) fn read(
         .query(&[("min_connectors", targets.min_connectors), ("replica_count", targets.replica_count)]);
     if let Some(zone) = zone {
         request = request.query(&[("zone", zone)]);
+    }
+    // Supplying an owner credential alone must never trigger state peer reads.
+    if live_replication {
+        request = request
+            .query(&[("live_replication", true)])
+            .query(&[("state_staleness_seconds", targets.state_staleness_seconds)]);
     }
     client.read_json(request, "GET", ROUTE)
 }
@@ -93,6 +114,7 @@ pub(super) fn validate_snapshot(
     protected: bool,
     zone: Option<&str>,
     targets: &MeshCutoverGateArgs,
+    live_replication: bool,
 ) -> Result<(), String> {
     let expected = json!(zone);
     // Legacy unscoped public snapshots can omit zone. An explicitly scoped
@@ -101,17 +123,20 @@ pub(super) fn validate_snapshot(
     if (protected || zone.is_some() || bound.is_some()) && bound != Some(&expected) {
         return Err("cutover snapshot does not match the requested zone scope".to_owned());
     }
-    let placement = gates
-        .iter()
-        .find(|gate| gate.gate_id == "mesh-inventory-placement")
-        .ok_or_else(|| "cutover snapshot is missing the placement gate".to_owned())?;
-    if (protected || zone.is_some())
-        && placement.status != CutoverGateStatus::Skip
-        && placement.measured_value.get("zone") != Some(&expected)
-    {
-        return Err("placement measurement does not match the requested zone scope".to_owned());
+    for gate in gates {
+        let measured_zone = gate.measured_value.get("zone");
+        if gate.status != CutoverGateStatus::Skip
+            && (protected || zone.is_some() || measured_zone.is_some())
+            && measured_zone != Some(&expected)
+        {
+            return Err(format!("{} measurement has the wrong zone scope", gate.gate_id));
+        }
     }
     if protected {
+        let placement = gates
+            .iter()
+            .find(|gate| gate.gate_id == "mesh-inventory-placement")
+            .ok_or_else(|| "cutover snapshot is missing the placement gate".to_owned())?;
         // The host may stop once it finds the requested number of connectors.
         // Its partial count is meaningful only for the exact predicate it echoed.
         for (field, value) in [
@@ -123,6 +148,30 @@ pub(super) fn validate_snapshot(
             if placement.target.get(field) != Some(&value) {
                 return Err(format!("protected placement target does not match requested {field}"));
             }
+        }
+    }
+    if live_replication {
+        if !protected || zone.is_none() {
+            return Err("replication requires a protected, zone-scoped snapshot".to_owned());
+        }
+        let state = gates
+            .iter()
+            .find(|gate| gate.gate_id == "mesh-lifecycle-state-replication")
+            .ok_or_else(|| "cutover snapshot is missing the replication gate".to_owned())?;
+        for (field, value) in [
+            ("connectors_meeting_predicate", json!(targets.min_connectors)),
+            ("replica_count", json!(targets.replica_count)),
+            ("last_replicated_age_seconds_lte", json!(targets.state_staleness_seconds)),
+            ("node_count_gte", json!(3)),
+        ] {
+            if state.target.get(field) != Some(&value) {
+                return Err(format!("protected replication target does not match requested {field}"));
+            }
+        }
+        if state.status == CutoverGateStatus::Green
+            && state.measured_value["advancement_verified"] != true
+        {
+            return Err("green replication gate lacks verified advancement".to_owned());
         }
     }
     Ok(())
@@ -156,13 +205,70 @@ mod tests {
         placement.target["node_count_gte"] = json!(3);
         placement.status = CutoverGateStatus::Green;
         placement.measured_value["zone"] = json!("z:work");
-        let check = |snapshot: Value, protected, zone| validate_snapshot(&snapshot, &gates, protected, zone, &targets);
+        let check = |snapshot: Value, protected, zone| {
+            validate_snapshot(&snapshot, &gates, protected, zone, &targets, false)
+        };
         assert!(check(json!({"zone":"z:work"}), true, Some("z:work")).is_ok());
         assert!(check(json!({"zone":"z:other"}), true, Some("z:work")).is_err());
         assert!(check(json!({"zone":"z:other"}), true, Some("z:other")).is_err());
         assert!(check(json!({}), true, None).is_err());
         assert!(check(json!({"zone":null}), true, None).is_err());
         assert!(check(json!({}), false, Some("z:work")).is_err());
+    }
+
+    #[test]
+    fn live_replication_binds_each_zone_and_requires_exact_targets_and_advancement() {
+        let targets = MeshCutoverGateArgs::default();
+        let mut gates = mesh_cutover_gates(&targets);
+        gates[0].target["node_count_gte"] = json!(3);
+        gates[1].target["node_count_gte"] = json!(3);
+        gates[1].status = CutoverGateStatus::Green;
+        gates[1].measured_value = json!({
+            "zone": "z:work",
+            "advancement_verified": true,
+            "telemetry_state": "available",
+            "connectors_meeting_predicate": 3,
+            "replica_count": 2,
+            "last_replicated_seq": 42,
+            "last_replicated_age_seconds": 5,
+            "node_count": 3,
+        });
+        let snapshot = json!({"zone": "z:work"});
+        let check = |rows: &[MeshCutoverGate]| {
+            validate_snapshot(&snapshot, rows, true, Some("z:work"), &targets, true)
+        };
+        assert!(check(&gates).is_ok());
+        let evaluate = |rows| evaluate_direct_cutover_gates(&targets, rows)[1].status;
+        assert_eq!(evaluate(gates.clone()), CutoverGateStatus::Green);
+        let mut too_few = gates.clone();
+        too_few[1].measured_value["node_count"] = json!(2);
+        assert_eq!(evaluate(too_few), CutoverGateStatus::Red);
+        for field in [
+            "connectors_meeting_predicate",
+            "replica_count",
+            "last_replicated_age_seconds_lte",
+            "node_count_gte",
+        ] {
+            let mut invalid = gates.clone();
+            invalid[1].target.as_object_mut().unwrap().remove(field);
+            assert!(check(&invalid).is_err(), "missing {field}");
+            invalid[1].target[field] = json!(99);
+            assert!(check(&invalid).is_err(), "wrong {field}");
+        }
+        for index in 0..gates.len() {
+            let mut invalid = gates.clone();
+            invalid[index].status = CutoverGateStatus::Red;
+            invalid[index].measured_value["zone"] = json!("z:other");
+            assert!(check(&invalid).is_err(), "wrong zone on gate {index}");
+        }
+        gates[1].measured_value = json!({"zone": "z:work"});
+        assert!(check(&gates).is_err());
+        for invalid in [json!(false), json!("true"), Value::Null] {
+            gates[1].measured_value["advancement_verified"] = invalid;
+            assert!(check(&gates).is_err());
+        }
+        gates[1].status = CutoverGateStatus::Skip;
+        assert!(check(&gates).is_ok());
     }
 
     #[test]
@@ -189,11 +295,11 @@ mod tests {
         ] {
             let mut invalid = placement.clone();
             invalid.target.as_object_mut().unwrap().remove(field);
-            assert!(validate_snapshot(&snapshot, std::slice::from_ref(&invalid), true, None, &targets).is_err(), "missing {field}");
+            assert!(validate_snapshot(&snapshot, std::slice::from_ref(&invalid), true, None, &targets, false).is_err(), "missing {field}");
             invalid.target[field] = wrong_value;
-            assert!(validate_snapshot(&snapshot, &[invalid], true, None, &targets).is_err(), "mismatched {field}");
+            assert!(validate_snapshot(&snapshot, &[invalid], true, None, &targets, false).is_err(), "mismatched {field}");
         }
-        assert!(validate_snapshot(&snapshot, std::slice::from_ref(&placement), true, None, &targets).is_ok());
+        assert!(validate_snapshot(&snapshot, std::slice::from_ref(&placement), true, None, &targets, false).is_ok());
         let evaluated = evaluate_direct_cutover_gates(&targets, vec![placement]);
         let placement = evaluated.iter().find(|gate| gate.gate_id == "mesh-inventory-placement").unwrap();
         assert_eq!(placement.status, CutoverGateStatus::Red);

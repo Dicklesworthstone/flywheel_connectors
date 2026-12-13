@@ -86,7 +86,46 @@ Each eligible Linux native executable or WASI component contributes the SHA-256 
 
 The report gives the number of qualifying connectors and the largest matching holder count. Green requires the requested connector count and at least three observed nodes. A complete observation below target is red. An incomplete observation below target is skipped, for example when a peer is unreachable or its advertised connector lacks a retained-image digest. Executable placement is independent of lifecycle-state durability, audit checkpoints, and policy distribution. Each has its own gate.
 
-When `--host` is provided without live placement, the command performs a redaction-safe host-admin
+### Live lifecycle replication
+
+Select a recipient with a retained replica store and matching import and export
+follow grants on the recipient and donors. Query that same recipient before and
+after a normal state advance and synchronization.
+
+```bash
+fwc --json --host https://node-a.example.net mesh cutover-gates \
+  --live-replication --zone z:work --state-staleness-seconds 60 \
+  --admin-token-file /run/secrets/fcp-host-owner
+```
+
+This also measures placement. Only `--live-replication` requests state comparisons.
+The host reads the retained singleton history and asks each authorized donor
+for its current root over signed mesh discovery. It never imports or activates
+state during this check. Exact-root grants cannot authorize discovery.
+
+The first match establishes a baseline. Each subsequent match must descend
+from the previous signed tip. The reported age is an upper bound measured from
+the start of the observation preceding a sequence increase. Repeated reads of
+an unchanged tip do not refresh the advance. Sample more often than the
+freshness limit. After a host restart or membership update, establish a new
+baseline. A missed observation window can require another advance.
+
+Each qualifying group needs a common connector, instance, zone and root on
+the recipient and enough distinct donors. A connector counts once. The gate
+also requires three observed nodes across matching histories. The report gives
+the lowest qualifying sequence and largest age, without exposing root IDs or
+grant identifiers. It measures retained history, independent of activation,
+lease ownership and provider availability.
+
+The host compares up to 32 active import-follow grants in the selected zone
+with a three-second limit per comparison and twelve seconds total. Larger
+sets, unavailable authority, concurrent measurements or an exhausted total
+budget yield `skip`. Incomplete evidence can establish a positive lower bound.
+A negative result requires a complete observation.
+
+### Public host probe
+
+When `--host` is provided without a protected measurement, the command performs a redaction-safe host-admin
 probe and reports it under `live_telemetry`. The probe first confirms the host
 catalog is reachable, then reads `GET /rpc/mesh/cutover-gates` for direct
 per-gate live telemetry. A reachable catalog does not make any gate green by
