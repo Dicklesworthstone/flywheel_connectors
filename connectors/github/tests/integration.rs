@@ -97,6 +97,7 @@ async fn setup_handshake(connector: &mut GitHubConnector, caps: &[&str]) -> Ed25
             }
             "github.merge_pull_request" | "github.trigger_workflow" => "github.admin",
             "github.get_issue"
+            | "github.list_issue_comments"
             | "github.list_issues"
             | "github.search_issues"
             | "github.get_pull_request"
@@ -1404,6 +1405,7 @@ async fn pagination_and_content_schemas_match_manifest_and_introspection() {
         "github.list_workflows",
         "github.get_file_content",
         "github.add_issue_comment",
+        "github.list_issue_comments",
         "github.set_issue_state",
     ] {
         let runtime = introspection["operations"]
@@ -2100,7 +2102,7 @@ async fn lifecycle_introspect_all_operations() {
     for expected in &expected_ops {
         assert!(op_ids.contains(expected), "missing operation: {expected}");
     }
-    assert_eq!(ops.len(), 16);
+    assert_eq!(ops.len(), 17);
 
     for op in ops {
         assert!(
@@ -3348,6 +3350,158 @@ async fn repository_issues_follow_cursor_across_an_all_pr_page() {
     assert_eq!(last["pagination"]["returned"], 1);
     assert!(last["pagination"]["next_page"].is_null());
     assert!(last["pagination"]["next_after"].is_null());
+    server.verify().await;
+}
+
+#[fcp_async_core::test]
+async fn conversation_readback_follows_only_the_cursor_for_the_authorized_thread() {
+    let server = MockServer::start().await;
+    let base = server.uri();
+    let endpoint = "/repos/octocat/project/issues/42/comments";
+    let op = "github.list_issue_comments";
+    let mut connector = GitHubConnector::new();
+    setup_configure(&mut connector, &base).await;
+    let key = setup_handshake(&mut connector, &[op, "github.add_issue_comment"]).await;
+    let scope = ["github://octocat/project/issues/42/comments"];
+    let read = generate_bound_token_with_resources(&key, &connector, op, &scope);
+    let write =
+        generate_bound_token_with_resources(&key, &connector, "github.add_issue_comment", &scope);
+    let mut req = json!({
+        "operation": op, "capability_token": read,
+        "input": {"owner":"octocat","repo":"project","issue_number":42,"per_page":1}
+    });
+    for (field, value) in [
+        ("issue_number", json!(7)),
+        ("issue_number", json!(0)),
+        ("page", json!(0)),
+        ("per_page", json!(101)),
+        ("after", json!("bad\ncursor")),
+    ] {
+        let mut bad = req.clone();
+        bad["input"][field] = value;
+        bad["input"]["resource_uri"] = json!(scope[0]);
+        assert!(connector.handle_invoke(bad).await.is_err());
+    }
+    let mut wrong_token = req.clone();
+    wrong_token["capability_token"] = json!(write);
+    assert!(connector.handle_invoke(wrong_token).await.is_err());
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    let posted = json!({
+        "id": 92, "body": "Seen in **production**.",
+        "issue_url": format!("{base}/repos/octocat/project/issues/42"),
+        "html_url": "https://github.com/octocat/project/issues/42#issuecomment-92",
+        "user": {"login": "octocat", "id": 1},
+        "created_at": "2026-01-15T10:00:00Z", "updated_at": "2026-01-15T10:00:01Z"
+    });
+    Mock::given(method("POST"))
+        .and(path(endpoint))
+        .and(body_json(json!({"body": posted["body"]})))
+        .respond_with(ResponseTemplate::new(201).set_body_json(posted.clone()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let receipt = connector
+        .handle_invoke(json!({
+            "operation":"github.add_issue_comment", "capability_token":write,
+            "input":{"owner":"octocat","repo":"project","issue_number":42,"body":posted["body"]}
+        }))
+        .await
+        .unwrap();
+    let mut old = posted.clone();
+    old["id"] = json!(91);
+    old["user"] = json!(null);
+    old["body"] = json!("Old note");
+    Mock::given(method("GET"))
+        .and(path(endpoint))
+        .and(header("authorization", PROVIDER_AUTHORIZATION))
+        .and(query_param("page", "1"))
+        .and(query_param("per_page", "1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Link", "<https://other.invalid/issues/7/comments?page=2&after=next%2F%2B%3D>; rel=\"next\"")
+                .set_body_json(json!([old])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(endpoint))
+        .and(header("authorization", PROVIDER_AUTHORIZATION))
+        .and(query_param("page", "2"))
+        .and(query_param("per_page", "1"))
+        .and(query_param("after", "next/+="))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([posted])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let first = connector.handle_invoke(req.clone()).await.unwrap();
+    assert_eq!(first["comments"][0]["id"], 91);
+    assert!(first["comments"][0]["user"].is_null());
+    assert_eq!(first["pagination"]["next_page"], 2);
+    assert_eq!(first["pagination"]["next_after"], "next/+=");
+    req["input"]["page"] = first["pagination"]["next_page"].clone();
+    req["input"]["after"] = first["pagination"]["next_after"].clone();
+    let last = connector.handle_invoke(req).await.unwrap();
+    let entry = &last["comments"][0];
+    assert_eq!(entry["id"], receipt["comment"]["id"]);
+    assert_eq!(entry["body"], receipt["comment"]["body"]);
+    assert_eq!(entry["user"]["login"], "octocat");
+    assert_eq!(entry["updated_at"], posted["updated_at"]);
+    assert_eq!(last["pagination"]["returned"], 1);
+    assert!(last["pagination"]["next_page"].is_null());
+    assert!(last["pagination"]["next_after"].is_null());
+    server.verify().await;
+}
+
+#[fcp_async_core::test]
+async fn comment_page_rejects_mismatched_conversation_and_invalid_continuation() {
+    let server = MockServer::start().await;
+    let mut connector = GitHubConnector::new();
+    setup_configure(&mut connector, &server.uri()).await;
+    let op = "github.list_issue_comments";
+    let key = setup_handshake(&mut connector, &[op]).await;
+    let token = generate_valid_bound_token(&key, &connector, op);
+    let wrong_thread = json!({
+        "id": 93, "body": "Other conversation", "user": null,
+        "issue_url": format!("{}/repos/o/r/issues/9", server.uri()),
+        "html_url": "https://github.com/o/r/issues/9#issuecomment-93",
+        "created_at": "2026-01-15T10:00:00Z", "updated_at": "2026-01-15T10:00:01Z"
+    });
+    for (page, response) in [
+        (
+            1,
+            ResponseTemplate::new(200).set_body_json(json!([wrong_thread])),
+        ),
+        (
+            2,
+            ResponseTemplate::new(200)
+                .insert_header(
+                    "Link",
+                    "<https://api.github.com/issues/42/comments?page=2>; rel=\"next\"",
+                )
+                .set_body_json(json!([])),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/issues/42/comments"))
+            .and(query_param("page", page.to_string()))
+            .and(query_param("per_page", "100"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let result = connector
+            .handle_invoke(json!({
+                "operation":op, "capability_token":token,
+                "input":{"owner":"o","repo":"r","issue_number":42,"page":page}
+            }))
+            .await;
+        assert!(matches!(
+            result,
+            Err(fcp_core::FcpError::InvalidRequest { .. })
+        ));
+    }
     server.verify().await;
 }
 

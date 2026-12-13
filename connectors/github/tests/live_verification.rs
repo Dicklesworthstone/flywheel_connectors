@@ -321,7 +321,6 @@ async fn live_introspect_operations() {
         .await
         .expect("introspect should succeed");
 
-    // Should list all 16 operations
     let ops = introspection["operations"]
         .as_array()
         .or_else(|| introspection["provides"].as_array());
@@ -330,6 +329,10 @@ async fn live_introspect_operations() {
         "introspection should contain operations: {introspection}"
     );
     let ops = ops.unwrap();
+    assert!(
+        ops.iter()
+            .any(|op| op["id"] == "github.list_issue_comments")
+    );
     assert!(
         ops.len() >= 10,
         "GitHub connector should have at least 10 operations, got {}",

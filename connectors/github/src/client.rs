@@ -22,9 +22,10 @@ use tracing::{debug, instrument};
 use crate::{
     error::{GitHubError, GitHubResult},
     types::{
-        ApiErrorResponse, CodeSearchItem, CreateIssueRequest, CreatePullRequestRequest, Issue,
-        IssueComment, IssueStateReceipt, MergePullRequestRequest, MergeResult, PageRequest, PullRequest, Repository,
-        RepositoryContent, RepositoryIssue, SearchResults, WorkflowsResponse,
+        ApiErrorResponse, CodeSearchItem, ConversationComment, CreateIssueRequest,
+        CreatePullRequestRequest, Issue, IssueComment, IssueStateReceipt, MergePullRequestRequest,
+        MergeResult, PageRequest, PullRequest, Repository, RepositoryContent, RepositoryIssue,
+        SearchResults, WorkflowsResponse,
     },
 };
 
@@ -40,6 +41,7 @@ fn response_limit(operation: &str) -> usize {
     match operation {
         "github.search_issues"
         | "github.list_issues"
+        | "github.list_issue_comments"
         | "github.search_repos"
         | "github.search_code"
         | "github.get_file_content" => 10 * 1024 * 1024,
@@ -458,6 +460,43 @@ impl GitHubClient {
         Ok(comment)
     }
 
+    /// Read one page of conversation comments for an issue or pull request.
+    ///
+    /// # Errors
+    /// Rejects invalid selectors, unusable continuation metadata, and comments
+    /// that do not belong to the requested conversation.
+    pub async fn list_issue_comments(
+        &self,
+        owner: &str,
+        repo: &str,
+        issue_number: u32,
+        pagination: PageRequest,
+        after: Option<&str>,
+    ) -> GitHubResult<(Vec<ConversationComment>, Option<u32>, Option<String>)> {
+        validate_owner_repo(owner, "owner")?;
+        validate_owner_repo(repo, "repo")?;
+        validate_issue_number(issue_number)?;
+        let PageRequest { page, per_page } = pagination.validate(false)?;
+        let target = format!("/repos/{owner}/{repo}/issues/{issue_number}");
+        let mut endpoint = format!("{target}/comments?page={page}&per_page={per_page}");
+        append_issue_cursor(&mut endpoint, after)?;
+        let (comments, links): (Vec<ConversationComment>, _) = self
+            .get_with_links("github.list_issue_comments", &endpoint)
+            .await?;
+        let expected = format!("{}{target}", self.base_url);
+        if comments.len() > per_page as usize
+            || comments.iter().any(|entry| {
+                entry.comment.id == 0 || !entry.comment.issue_url.eq_ignore_ascii_case(&expected)
+            })
+        {
+            return Err(GitHubError::ValidationError {
+                message: "GitHub returned an invalid comment page for this conversation".into(),
+            });
+        }
+        let (next_page, next_after) = issue_continuation(&links, page, after)?;
+        Ok((comments, next_page, next_after))
+    }
+
     /// Close or reopen the specific Issue node named by the caller.
     ///
     /// # Errors
@@ -528,13 +567,10 @@ impl GitHubClient {
         validate_owner_repo(owner, "owner")?;
         validate_owner_repo(repo, "repo")?;
         let PageRequest { page, per_page } = pagination.validate(false)?;
-        validate_issue_filters(state, after)?;
+        validate_issue_state_filter(state)?;
         let mut endpoint =
             format!("/repos/{owner}/{repo}/issues?state={state}&page={page}&per_page={per_page}");
-        if let Some(cursor) = after {
-            endpoint.push_str("&after=");
-            endpoint.push_str(&urlencoding::encode(cursor));
-        }
+        append_issue_cursor(&mut endpoint, after)?;
 
         let (entries, links): (Vec<RepositoryIssue>, _) =
             self.get_with_links("github.list_issues", &endpoint).await?;
@@ -1498,12 +1534,34 @@ pub(crate) fn validate_comment_input(issue_number: u32, body: &str) -> GitHubRes
     Ok(())
 }
 
-pub(crate) fn validate_issue_filters(state: &str, after: Option<&str>) -> GitHubResult<()> {
+pub(crate) fn validate_issue_number(issue_number: u32) -> GitHubResult<()> {
+    if issue_number == 0 {
+        return Err(GitHubError::ValidationError {
+            message: "issue_number must be positive".into(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_issue_state_filter(state: &str) -> GitHubResult<()> {
     if !matches!(state, "open" | "closed" | "all") {
         return Err(GitHubError::ValidationError {
             message: "issue state must be open, closed or all".into(),
         });
     }
+    Ok(())
+}
+
+fn append_issue_cursor(endpoint: &mut String, after: Option<&str>) -> GitHubResult<()> {
+    validate_issue_cursor(after)?;
+    if let Some(cursor) = after {
+        endpoint.push_str("&after=");
+        endpoint.push_str(&urlencoding::encode(cursor));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_issue_cursor(after: Option<&str>) -> GitHubResult<()> {
     if after.is_some_and(|cursor| {
         cursor.is_empty() || cursor.len() > 4096 || cursor.chars().any(char::is_control)
     }) {
@@ -1561,7 +1619,7 @@ fn issue_continuation(
                     if cursor.is_some() || Some(value.as_ref()) == after {
                         return Err(invalid());
                     }
-                    validate_issue_filters("all", Some(&value)).map_err(|_| invalid())?;
+                    validate_issue_cursor(Some(&value)).map_err(|_| invalid())?;
                     cursor = Some(value.into_owned());
                 }
                 _ => {}

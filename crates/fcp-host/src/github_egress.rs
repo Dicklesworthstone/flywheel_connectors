@@ -155,6 +155,7 @@ impl GitHubHttpResourceBinding {
             "github.get_repo"
                 | "github.create_issue"
                 | "github.add_issue_comment"
+                | "github.list_issue_comments"
                 | "github.get_issue"
                 | "github.list_issues"
                 | "github.create_pull_request"
@@ -179,20 +180,26 @@ impl GitHubHttpResourceBinding {
                 })?;
                 let (page, per_page) = pagination(input, false)?;
                 let mut suffix = format!("/issues?state={state}&page={page}&per_page={per_page}");
-                if let Some(after) = input.get("after") {
-                    let cursor = after.as_str().filter(|s| !s.is_empty() && s.len() <= 4096 && !s.chars().any(char::is_control)).ok_or_else(refused)?;
-                    suffix.push_str("&after=");
-                    suffix.push_str(&encode(cursor));
-                }
+                append_issue_cursor(&mut suffix, input)?;
                 ("GET", suffix, "/issues".to_owned())
             }
-            "github.add_issue_comment" => {
+            "github.add_issue_comment" | "github.list_issue_comments" => {
                 let number = required_u32(input, "issue_number")?;
-                if number == 0 || required_str(input, "body")?.trim().is_empty() {
+                if number == 0 {
                     return Err(refused());
                 }
-                let suffix = format!("/issues/{number}/comments");
-                ("POST", suffix.clone(), suffix)
+                let resource = format!("/issues/{number}/comments");
+                if operation == "github.add_issue_comment" {
+                    if required_str(input, "body")?.trim().is_empty() {
+                        return Err(refused());
+                    }
+                    ("POST", resource.clone(), resource)
+                } else {
+                    let (page, per_page) = pagination(input, false)?;
+                    let mut suffix = format!("{resource}?page={page}&per_page={per_page}");
+                    append_issue_cursor(&mut suffix, input)?;
+                    ("GET", suffix, resource)
+                }
             }
             "github.create_issue" => ("POST", "/issues".to_owned(), "/issues".to_owned()),
             "github.get_issue" => {
@@ -373,6 +380,18 @@ fn pagination(input: &Value, search: bool) -> HostResult<(u32, u32)> {
     Ok((page, per_page))
 }
 
+fn append_issue_cursor(suffix: &mut String, input: &Value) -> HostResult<()> {
+    if let Some(after) = input.get("after") {
+        let cursor = after
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 4096 && !s.chars().any(char::is_control))
+            .ok_or_else(refused)?;
+        suffix.push_str("&after=");
+        suffix.push_str(&encode(cursor));
+    }
+    Ok(())
+}
+
 fn mutation_body(operation: &str, input: &Value) -> HostResult<Option<Value>> {
     let (required, optional): (&[&'static str], &[&'static str]) = match operation {
         "github.add_issue_comment" => (&["body"], &[]),
@@ -532,6 +551,14 @@ mod tests {
     fn github_egress_maps_every_repository_operation_to_its_logical_scope() {
         let cases = [
             ("github.get_repo", json!({}), "GET", "", "", None),
+            (
+                "github.list_issue_comments",
+                json!({"issue_number": 42}),
+                "GET",
+                "/issues/42/comments?page=1&per_page=100",
+                "/issues/42/comments",
+                None,
+            ),
             ("github.list_issues", json!({"state":"all", "page":2, "after":"next/+=="}),
                 "GET", "/issues?state=all&page=2&per_page=100&after=next%2F%2B%3D%3D", "/issues", None),
             (
@@ -647,6 +674,54 @@ mod tests {
             assert!(
                 binding
                     .resource_uris(&request(op, "GET", &replacement, None), None)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn comment_listing_binds_thread_method_and_continuation() {
+        let op = "github.list_issue_comments";
+        let input = json!({
+            "owner":"o", "repo":"r", "issue_number":42, "page":2, "per_page":5,
+            "after":"next/+=", "resource_uri":"github://o/r/issues/9/comments"
+        });
+        let ctx = binding(op, input.clone());
+        let url = format!(
+            "{DEFAULT_API}/repos/o/r/issues/42/comments?page=2&per_page=5&after=next%2F%2B%3D"
+        );
+        let scope = "github://o/r/issues/42/comments";
+        assert_eq!(
+            GitHubHttpResourceBinding::invocation_resource("fcp.github", op, &input)
+                .unwrap()
+                .as_deref(),
+            Some(scope)
+        );
+        assert_eq!(
+            ctx.resource_uris(&request(op, "GET", &url, None), None)
+                .unwrap(),
+            [scope]
+        );
+        for (method, endpoint) in [
+            ("POST", url.clone()),
+            ("GET", url.replace("/42/", "/9/")),
+            ("GET", url.replace("page=2", "page=3")),
+            ("GET", url.replace("next", "substitute")),
+        ] {
+            assert!(
+                ctx.resource_uris(&request(op, method, &endpoint, None), None)
+                    .is_err()
+            );
+        }
+        for (field, value) in [
+            ("issue_number", json!(0)),
+            ("per_page", json!(101)),
+            ("after", json!("")),
+        ] {
+            let mut malformed = input.clone();
+            malformed[field] = value;
+            assert!(
+                GitHubHttpResourceBinding::invocation_resource("fcp.github", op, &malformed)
                     .is_err()
             );
         }

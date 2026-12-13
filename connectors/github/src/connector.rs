@@ -733,7 +733,34 @@ impl GitHubConnector {
                         when_to_use: "Post a Markdown comment to the conversation on a known issue or pull request.".into(),
                         common_mistakes: vec!["Pull request file and line review comments use a different endpoint.".into()],
                         examples: vec![r#"{"owner":"octocat","repo":"hello-world","issue_number":42,"body":"Confirmed in the latest release."}"#.into()],
-                        related: vec![CapabilityId::from_static("github.get_issue"), CapabilityId::from_static("github.list_issues")],
+                        related: vec![CapabilityId::from_static("github.get_issue"), CapabilityId::from_static("github.list_issue_comments")],
+                    },
+                ),
+                op_info(
+                    "github.list_issue_comments",
+                    "List conversation comments on an issue or pull request",
+                    json!({
+                        "type": "object",
+                        "required": ["owner", "repo", "issue_number"],
+                        "properties": {
+                            "owner": {"type": "string"},
+                            "repo": {"type": "string"},
+                            "issue_number": {"type": "integer", "minimum": 1, "maximum": 4_294_967_295_u64},
+                            "page": {"type": "integer", "minimum": 1, "default": 1},
+                            "per_page": {"type": "integer", "minimum": 1, "maximum": 100, "default": 100},
+                            "after": {"type": "string", "minLength": 1, "maxLength": 4096}
+                        }
+                    }),
+                    issue_page_output_schema("comments"),
+                    "github.read",
+                    RiskLevel::Low,
+                    SafetyTier::Safe,
+                    IdempotencyClass::Strict,
+                    AgentHint {
+                        when_to_use: "Read a conversation or verify a posted comment by ID. Pass next_page and any next_after to continue.".into(),
+                        common_mistakes: vec!["Pull request file and line review comments use a different endpoint.".into()],
+                        examples: vec![r#"{"owner":"octocat","repo":"hello-world","issue_number":42}"#.into()],
+                        related: vec![CapabilityId::from_static("github.get_issue"), CapabilityId::from_static("github.add_issue_comment")],
                     },
                 ),
                 op_info(
@@ -777,24 +804,7 @@ impl GitHubConnector {
                             "after": {"type": "string", "minLength": 1, "maxLength": 4096}
                         }
                     }),
-                    json!({
-                        "type": "object",
-                        "required": ["issues", "pagination"],
-                        "properties": {
-                            "issues": {"type": "array"},
-                            "pagination": {
-                                "type": "object",
-                                "required": ["page", "per_page", "returned", "next_page", "next_after"],
-                                "properties": {
-                                    "page": {"type": "integer", "minimum": 1},
-                                    "per_page": {"type": "integer", "minimum": 1, "maximum": 100},
-                                    "returned": {"type": "integer", "minimum": 0},
-                                    "next_page": {"type": ["integer", "null"]},
-                                    "next_after": {"type": ["string", "null"]}
-                                }
-                            }
-                        }
-                    }),
+                    issue_page_output_schema("issues"),
                     "github.read",
                     RiskLevel::Low,
                     SafetyTier::Safe,
@@ -1295,6 +1305,7 @@ impl GitHubConnector {
                 Ok(json!({ "issue": issue }))
             }
             "github.add_issue_comment" => Self::invoke_add_issue_comment(&client, input).await,
+            "github.list_issue_comments" => Self::invoke_list_issue_comments(&client, input).await,
             "github.get_issue" => Self::invoke_get_issue(&client, input).await,
             "github.list_issues" => Self::invoke_list_issues(&client, input).await,
             "github.search_issues" => Self::invoke_search_issues(&client, input).await,
@@ -1360,6 +1371,27 @@ impl GitHubConnector {
             .await
             .map_err(|error| error.to_fcp_error())?;
         Ok(json!({"comment":comment}))
+    }
+
+    async fn invoke_list_issue_comments(
+        client: &GitHubClient,
+        input: serde_json::Value,
+    ) -> FcpResult<serde_json::Value> {
+        let page = page_request(&input, false)?;
+        let (comments, next_page, next_after) = client
+            .list_issue_comments(
+                require_str(&input, "owner")?,
+                require_str(&input, "repo")?,
+                require_u32(&input, "issue_number")?,
+                page,
+                issue_cursor(&input)?,
+            )
+            .await
+            .map_err(|error| error.to_fcp_error())?;
+        Ok(json!({"comments": comments, "pagination": {
+            "page": page.page, "per_page": page.per_page, "returned": comments.len(),
+            "next_page": next_page, "next_after": next_after
+        }}))
     }
 
     async fn invoke_get_issue(
@@ -1852,12 +1884,38 @@ fn issue_filters(input: &serde_json::Value) -> FcpResult<(&str, Option<&str>)> {
     } else {
         "open"
     };
+    crate::client::validate_issue_state_filter(state).map_err(|error| error.to_fcp_error())?;
+    Ok((state, issue_cursor(input)?))
+}
+
+fn issue_cursor(input: &serde_json::Value) -> FcpResult<Option<&str>> {
     let after = input
         .get("after")
         .map(|_| require_str(input, "after"))
         .transpose()?;
-    crate::client::validate_issue_filters(state, after).map_err(|error| error.to_fcp_error())?;
-    Ok((state, after))
+    crate::client::validate_issue_cursor(after).map_err(|error| error.to_fcp_error())?;
+    Ok(after)
+}
+
+fn issue_page_output_schema(items: &str) -> serde_json::Value {
+    json!({
+        "type": "object",
+        "required": [items, "pagination"],
+        "properties": {
+            (items): {"type": "array"},
+            "pagination": {
+                "type": "object",
+                "required": ["page", "per_page", "returned", "next_page", "next_after"],
+                "properties": {
+                    "page": {"type": "integer", "minimum": 1},
+                    "per_page": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "returned": {"type": "integer", "minimum": 0},
+                    "next_page": {"type": ["integer", "null"]},
+                    "next_after": {"type": ["string", "null"]}
+                }
+            }
+        }
+    })
 }
 
 fn optional_content_ref(input: &serde_json::Value) -> FcpResult<Option<&str>> {
@@ -1946,6 +2004,7 @@ fn github_capability_for_operation(operation: &str) -> FcpResult<CapabilityId> {
         "github.process_webhook" => Ok(CapabilityId::from_static("github.process_webhook")),
         "github.get_issue"
         | "github.list_issues"
+        | "github.list_issue_comments"
         | "github.search_issues"
         | "github.get_pull_request"
         | "github.get_repo"
@@ -1979,6 +2038,14 @@ fn validate_github_input(operation: &str, input: &serde_json::Value) -> FcpResul
                 require_str(input, "body")?,
             )
             .map_err(|error| error.to_fcp_error())?;
+        }
+        "github.list_issue_comments" => {
+            require_str(input, "owner")?;
+            require_str(input, "repo")?;
+            crate::client::validate_issue_number(require_u32(input, "issue_number")?)
+                .map_err(|error| error.to_fcp_error())?;
+            issue_cursor(input)?;
+            page_request(input, false)?;
         }
         "github.get_issue" => {
             require_str(input, "owner")?;
@@ -2080,7 +2147,7 @@ fn resource_uris_for_operation(
                 .map_err(|error| error.to_fcp_error())?;
             vec![crate::client::issue_node_resource(node)]
         }
-        "github.add_issue_comment" => {
+        "github.add_issue_comment" | "github.list_issue_comments" => {
             let repo = repo_uri(require_str(input, "owner")?, require_str(input, "repo")?)?;
             let number = require_u32(input, "issue_number")?;
             vec![format!("{repo}/issues/{number}/comments")]
@@ -2711,6 +2778,7 @@ mod tests {
 
         assert!(op_ids.contains(&"github.create_issue"));
         assert!(op_ids.contains(&"github.get_issue"));
+        assert!(op_ids.contains(&"github.list_issue_comments"));
         assert!(op_ids.contains(&"github.search_issues"));
         assert!(op_ids.contains(&"github.create_pull_request"));
         assert!(op_ids.contains(&"github.get_pull_request"));
@@ -2722,7 +2790,7 @@ mod tests {
         assert!(op_ids.contains(&"github.get_file_content"));
         assert!(op_ids.contains(&"github.search_code"));
         assert!(op_ids.contains(&"github.process_webhook"));
-        assert_eq!(ops.len(), 16);
+        assert_eq!(ops.len(), 17);
     }
 
     #[fcp_async_core::runtime::test]
@@ -3370,6 +3438,7 @@ mod tests {
 
         let read_ops = [
             "github.get_issue",
+            "github.list_issue_comments",
             "github.get_pull_request",
             "github.get_repo",
             "github.get_file_content",
@@ -3403,6 +3472,7 @@ mod tests {
     const ALL_GITHUB_OPERATIONS: &[&str] = &[
         "github.create_issue",
         "github.get_issue",
+        "github.list_issue_comments",
         "github.search_issues",
         "github.create_pull_request",
         "github.get_pull_request",
@@ -3621,7 +3691,7 @@ mod tests {
         let connector = GitHubConnector::new();
         let result = connector.handle_introspect().await.unwrap();
         let ops = result["operations"].as_array().unwrap();
-        assert_eq!(ops.len(), 16, "Expected 16 operations");
+        assert_eq!(ops.len(), 17, "Expected 17 operations");
     }
 
     #[fcp_async_core::runtime::test]

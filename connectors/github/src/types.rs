@@ -78,6 +78,17 @@ pub struct IssueComment {
     pub issue_url: String,
 }
 
+/// A conversation entry, including attribution and edit history timestamps.
+/// GitHub can return a null author for a deleted account.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConversationComment {
+    #[serde(flatten)]
+    pub comment: IssueComment,
+    pub user: Option<User>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 /// Repository issue list entry. GitHub can return null or additional fields
 /// (for example, a deleted author) while retaining the issue identity.
 #[derive(Debug, Serialize, Deserialize)]

@@ -27,6 +27,7 @@ The current crate exposes these operations:
 - `github.create_issue`
 - `github.set_issue_state`
 - `github.add_issue_comment`
+- `github.list_issue_comments`
 - `github.get_issue`
 - `github.list_issues`
 - `github.search_issues`
@@ -153,6 +154,7 @@ The current GitHub README slice documents the existing runtime surface:
 |-----------|----------------|------------|------------|-----------|-------------|-----------|
 | `github.set_issue_state` | GraphQL `updateIssue` | `github.write` | `Risky` | `Medium` | `None` | Closes or reopens one GitHub Issue node. |
 | `github.add_issue_comment` | `POST /repos/{owner}/{repo}/issues/{issue_number}/comments` | `github.write` | `Risky` | `Medium` | `None` | Posts a Markdown conversation comment on an issue or pull request. |
+| `github.list_issue_comments` | `GET /repos/{owner}/{repo}/issues/{issue_number}/comments` | `github.read` | `Safe` | `Low` | `Strict` | Reads one page of an issue or pull request conversation. |
 | `github.create_issue` | `POST /repos/{owner}/{repo}/issues` | `github.write` | `Risky` | `Medium` | `None` | Creates a new issue in a repository. |
 | `github.get_issue` | `GET /repos/{owner}/{repo}/issues/{issue_number}` | `github.read` | `Safe` | `Low` | `Strict` | Reads one issue by repository-local issue number. |
 | `github.list_issues` | `GET /repos/{owner}/{repo}/issues` | `github.read` | `Safe` | `Low` | `Strict` | Lists issues in one repository and excludes pull requests. |
@@ -175,6 +177,8 @@ Issue and pull request creation require a provider receipt with a positive ID an
 To close or reopen an issue, pass its `node_id` from `github.create_issue`, `github.get_issue`, or `github.list_issues` as `issue_node_id` to `github.set_issue_state`, together with `state` set to `closed` or `open`. Grant `github:issue-node:{percent-encoded-node-id}`. The token follows that issue across a repository transfer, so issue-node authority is separate from repository-path grants. The host permits only the fixed GraphQL issue state mutation and the signed invocation's node and state. Success returns `issue.node_id`, `issue.number`, and `issue.state`. If the mutation outcome is unknown, check the issue before issuing another change.
 
 To post a conversation comment, invoke `github.add_issue_comment` with `owner`, `repo`, `issue_number`, and `body`. GitHub uses the same endpoint for an issue and a pull request conversation. The write requires `github://{owner}/{repo}/issues/{issue_number}/comments`. A successful receipt matches the requested conversation and Markdown body. Its `comment.id` and `comment.html_url` identify the posted comment. If the outcome is unknown, inspect that conversation before posting again.
+
+To read that conversation, invoke `github.list_issue_comments` with `owner`, `repo`, and `issue_number`. Grant `github.read` on the same thread resource. Each entry in `comments` includes its ID, Markdown body, URLs, author (possibly null), and creation and update timestamps. Match the returned ID against the write receipt. The operation excludes inline pull request review comments. Keep `per_page` fixed (1–100, default 100) and pass `pagination.next_page` as `page` and any non-null `pagination.next_after` as `after` until `next_page` is null.
 
 For a repository issue inventory, call `github.list_issues` with `owner`, `repo`, and an optional `state` of `open` (default), `closed`, or `all`. The signed scope is `github://{owner}/{repo}/issues`. This endpoint supports inventories beyond GitHub Search’s 1,000-result window. Each call reads one provider page and filters out pull requests. For the next call, keep the repository, state, and page size, pass `pagination.next_page` as `page`, and pass any non-null `pagination.next_after` as `after`. A page containing only pull requests can return an empty `issues` array with a continuation. Stop when `next_page` is null.
 

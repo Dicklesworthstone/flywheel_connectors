@@ -5,7 +5,7 @@ min_mesh_version = "2.0.0"
 min_protocol = "fcp2-sym/2.0"
 protocol_features = []
 max_datagram_bytes = 65000
-interface_hash = "blake3-256:fcp.interface.v2:9967506ce8177eeaf03a400a8e3b19be6388c7caea700e4277176ffcf7408013"
+interface_hash = "blake3-256:fcp.interface.v2:1a7c167d022e3732e063d653d7f92fdedf08c2a9a887295440c66f9071d97254"
 
 [connector]
 id = "fcp.github"
@@ -198,7 +198,74 @@ max_response_bytes = 1048576
 when_to_use = "Post a Markdown comment to the conversation on a known issue or pull request."
 common_mistakes = ["Pull request file and line review comments use a different endpoint."]
 examples = ['{"owner": "octocat", "repo": "hello-world", "issue_number": 42, "body": "Confirmed in the latest release."}']
-related = ["github.get_issue", "github.list_issues"]
+related = ["github.get_issue", "github.list_issue_comments"]
+
+# ────────────────────────────────────────────────────────────────
+
+[provides.operations."github.list_issue_comments"]
+description = "List conversation comments on an issue or pull request"
+capability = "github.read"
+risk_level = "low"
+safety_tier = "safe"
+requires_approval = "none"
+idempotency = "strict"
+revocation_freshness = "safe"
+
+[provides.operations."github.list_issue_comments".input_schema]
+required = ["owner", "repo", "issue_number"]
+type = "object"
+[provides.operations."github.list_issue_comments".input_schema.properties.owner]
+type = "string"
+[provides.operations."github.list_issue_comments".input_schema.properties.repo]
+type = "string"
+[provides.operations."github.list_issue_comments".input_schema.properties.issue_number]
+type = "integer"
+minimum = 1
+maximum = 4294967295
+[provides.operations."github.list_issue_comments".input_schema.properties.page]
+type = "integer"
+minimum = 1
+default = 1
+[provides.operations."github.list_issue_comments".input_schema.properties.per_page]
+type = "integer"
+minimum = 1
+maximum = 100
+default = 100
+[provides.operations."github.list_issue_comments".input_schema.properties.after]
+type = "string"
+minLength = 1
+maxLength = 4096
+
+[provides.operations."github.list_issue_comments".output_schema]
+type = "object"
+required = ["comments", "pagination"]
+[provides.operations."github.list_issue_comments".output_schema.properties.comments]
+type = "array"
+[provides.operations."github.list_issue_comments".output_schema.properties.pagination]
+type = "object"
+required = ["page", "per_page", "returned", "next_page", "next_after"]
+properties = { page = { type = "integer", minimum = 1 }, per_page = { type = "integer", minimum = 1, maximum = 100 }, returned = { type = "integer", minimum = 0 }, next_page = { type = ["integer", "null"] }, next_after = { type = ["string", "null"] } }
+
+[provides.operations."github.list_issue_comments".network_constraints]
+host_allow = ["api.github.com"]
+port_allow = [443]
+deny_localhost = true
+deny_private_ranges = true
+deny_tailnet_ranges = true
+require_sni = true
+deny_ip_literals = true
+require_host_canonicalization = true
+dns_max_ips = 16
+max_redirects = 0
+connect_timeout_ms = 10000
+total_timeout_ms = 30000
+max_response_bytes = 10485760
+
+[provides.operations."github.list_issue_comments".ai_hints]
+when_to_use = "Read a conversation or verify a posted comment by ID. Pass next_page and any next_after to continue."
+common_mistakes = ["Pull request file and line review comments use a different endpoint."]
+examples = ['{"owner":"octocat","repo":"hello-world","issue_number":42}']
+related = ["github.get_issue", "github.add_issue_comment"]
 
 # ────────────────────────────────────────────────────────────────
 
@@ -961,6 +1028,9 @@ scope = "instance"
 
 [rate_limits.operation_pools]
 "github.create_issue" = ["github.write"]
+"github.add_issue_comment" = ["github.write"]
+"github.list_issue_comments" = ["github.read"]
+"github.list_issues" = ["github.read"]
 "github.get_issue" = ["github.read"]
 "github.search_issues" = ["github.search"]
 "github.create_pull_request" = ["github.write"]
