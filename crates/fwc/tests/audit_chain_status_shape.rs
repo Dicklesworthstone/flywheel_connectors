@@ -1162,6 +1162,46 @@ fn chain_status_require_any_live_fails_with_truth_source_unavailable() {
 }
 
 #[test]
+fn audit_verify_returns_a_failing_exit_code_and_machine_readable_signer_evidence() {
+    let directory = tempfile::tempdir().unwrap();
+    let events_path = directory.path().join("events.json");
+    let head_path = directory.path().join("head.json");
+    let (mut head, mut entry, keys) = signed_artifact_fixture();
+    entry.seq = 0;
+    entry.id = entry.computed_id().unwrap();
+    entry.sign(&keys[0]).unwrap();
+    head.head_entry.clone_from(&entry.id);
+    head.head_seq = entry.seq;
+    sign_artifact_head(&mut head, &keys);
+    write_json(&events_path, &json!([entry]));
+    let verify = |head: &ChainHead| {
+        write_json(&head_path, &json!(head));
+        run_fwc(&[
+            "audit",
+            "verify",
+            "--events",
+            events_path.to_str().unwrap(),
+            "--head",
+            head_path.to_str().unwrap(),
+            "--issuer-key",
+            &artifact_signer_binding(&keys[0]),
+            "--issuer-key",
+            &artifact_signer_binding(&keys[1]),
+            "--json",
+        ])
+    };
+    let ok = verify(&head);
+    assert!(ok.status.success());
+    assert_eq!(stdout_json(&ok)["status"], "ok");
+    head.signatures[1].signature[0] ^= 1;
+    let rejected = verify(&head);
+    assert_eq!(rejected.status.code(), Some(1));
+    let report = stdout_json(&rejected);
+    assert_eq!(report["status"], "fail");
+    assert_eq!(report["issues"][0]["code"], "audit.signature_invalid");
+}
+
+#[test]
 fn audit_verify_json_reports_offline_truth_source() {
     let tempdir = tempfile::tempdir().expect("tempdir creates");
     let events_path = tempdir.path().join("events.jsonl");

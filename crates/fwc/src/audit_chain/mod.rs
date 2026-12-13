@@ -213,7 +213,8 @@ pub struct VerifyArgs {
 
     /// Issuer key binding in the form `<kid>=<ed25519-public-key-hex>`.
     ///
-    /// Repeat this flag to verify signer-aware `fcp-audit` chains.
+    /// Repeat for trusted signers. Requires authenticated entries and,
+    /// when supplied, an authenticated head in the `fcp-audit` format.
     #[arg(long = "issuer-key", value_name = "KID=PUBKEY_HEX", action = ArgAction::Append)]
     pub issuer_keys: Vec<String>,
 
@@ -577,7 +578,15 @@ fn run_verify(args: &VerifyArgs) -> Result<()> {
         });
 
     match resolution {
-        Ok(resolved) => output_verify_report(&resolved.value, args.json),
+        Ok(resolved) => {
+            output_verify_report(&resolved.value, args.json)?;
+            // Keep the complete report on stdout, including in JSON mode.
+            // A failed integrity check must also stop a calling script.
+            if matches!(resolved.value.status, AuditVerifyStatus::Fail) {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         Err(resolution_error) => {
             if let Some(error) = offline_error {
                 return Err(error);
@@ -1157,7 +1166,7 @@ fn build_artifact_chain_status_report(
     } else if tip_entry.is_none() {
         verified_quorum = false;
         warnings.push(
-            "events artifact did not contain a valid exact signed head entry; freshness is unbounded"
+            "events artifact did not contain a unique valid signed head entry; freshness is unbounded"
                 .to_string(),
         );
     }
@@ -1262,9 +1271,13 @@ fn chain_status_tip_entry<'a>(
     head: &fcp_audit::ChainHead,
     events: &'a [fcp_audit::AuditEntry],
 ) -> Option<&'a fcp_audit::AuditEntry> {
-    events.iter().find(|entry| {
-        entry.id == head.head_entry && entry.zone_id == head.zone_id && entry.seq == head.head_seq
-    })
+    // Looking up just the signed ID would silently select one branch of a
+    // fork. Reject ambiguous tip records even if they reuse the signed ID.
+    let mut candidates = events
+        .iter()
+        .filter(|entry| entry.zone_id == head.zone_id && entry.seq == head.head_seq);
+    let tip = candidates.next()?;
+    (tip.id == head.head_entry && candidates.next().is_none()).then_some(tip)
 }
 
 const fn classify_chain_status_freshness(
@@ -1974,28 +1987,37 @@ fn build_verify_report_from_inputs(
     zone_filter: Option<&str>,
     issuer_keys: &[String],
 ) -> Result<AuditVerifyReport> {
+    let zone = zone_filter
+        .map(str::parse::<ZoneId>)
+        .transpose()
+        .context("invalid zone id")?;
+    let registry = parse_issuer_key_bindings(issuer_keys)?;
     if let Ok(mut entries) = parse_signed_entries(events_input) {
-        if entries.is_empty() {
-            return Ok(empty_verify_report(zone_filter));
-        }
-
         entries.sort_by(|a, b| a.seq.cmp(&b.seq).then_with(|| a.id.cmp(&b.id)));
+        let Some(first) = entries.first() else {
+            return Ok(empty_verify_report(
+                zone_filter,
+                head_input.is_some() || !registry.is_empty(),
+            ));
+        };
+
         let head = head_input.map(parse_signed_head).transpose()?;
-        return verify_signed_chain(&entries, head.as_ref(), zone_filter, issuer_keys);
-    }
-
-    let zone_filter = match zone_filter {
-        Some(zone) => Some(zone.parse::<ZoneId>().context("invalid zone id")?),
-        None => None,
-    };
-
-    let mut records = parse_event_records(events_input)?;
-    if records.is_empty() {
-        return Ok(empty_verify_report(
-            zone_filter.as_ref().map(ZoneId::as_str),
+        let expected_zone = match zone {
+            Some(zone) => zone,
+            None => first
+                .zone_id
+                .parse::<ZoneId>()
+                .context("invalid chain zone")?,
+        };
+        return Ok(verify_signed_chain(
+            &entries,
+            head.as_ref(),
+            expected_zone.as_str(),
+            &registry,
         ));
     }
 
+    let mut records = parse_event_records(events_input)?;
     records.sort_by(|a, b| {
         a.event
             .seq
@@ -2004,12 +2026,28 @@ fn build_verify_report_from_inputs(
     });
 
     let head = head_input.map(parse_audit_head).transpose()?;
-    Ok(verify_chain(&records, head.as_ref(), zone_filter.as_ref()))
+    let mut report = verify_chain(&records, head.as_ref(), zone.as_ref());
+    if !registry.is_empty() {
+        // Object-format events carry node signatures, not fcp-audit issuer
+        // signatures. Never silently downgrade an explicit authenticity check.
+        report.status = AuditVerifyStatus::Fail;
+        report.issues.push(AuditVerifyIssue {
+            code: "audit.unsupported_signer_format".to_owned(),
+            message: "--issuer-key requires signer-aware fcp-audit entries".to_owned(),
+            seq: None,
+            object_id: None,
+        });
+    }
+    Ok(report)
 }
 
-fn empty_verify_report(zone_filter: Option<&str>) -> AuditVerifyReport {
+fn empty_verify_report(zone_filter: Option<&str>, required: bool) -> AuditVerifyReport {
     AuditVerifyReport {
-        status: AuditVerifyStatus::Warn,
+        status: if required {
+            AuditVerifyStatus::Fail
+        } else {
+            AuditVerifyStatus::Warn
+        },
         zone_id: zone_filter.map(ToOwned::to_owned),
         chain_len: 0,
         head_seq: None,
@@ -2063,12 +2101,12 @@ fn parse_signed_head(input: &str) -> Result<fcp_audit::ChainHead> {
 fn verify_signed_chain(
     entries: &[fcp_audit::AuditEntry],
     head: Option<&fcp_audit::ChainHead>,
-    zone_filter: Option<&str>,
-    issuer_keys: &[String],
-) -> Result<AuditVerifyReport> {
+    expected_zone: &str,
+    registry: &HashMap<String, Ed25519VerifyingKey>,
+) -> AuditVerifyReport {
     let now_unix_secs = u64::try_from(Utc::now().timestamp()).unwrap_or_default();
-    let registry = parse_issuer_key_bindings(issuer_keys)?;
     let signer_required = !registry.is_empty()
+        || head.is_some_and(|head| !head.signatures.is_empty() || head.signature_count != 0)
         || entries
             .iter()
             .any(|entry| entry.issuer_kid.is_some() || entry.signature.is_some());
@@ -2076,21 +2114,32 @@ fn verify_signed_chain(
     let mut report = map_signed_verify_report(&fcp_audit::verify_chain_with_clock(
         entries,
         head,
-        zone_filter,
+        Some(expected_zone),
         now_unix_secs,
     ));
 
+    // The library also supports diagnostic scans across zones. This command
+    // verifies one chain, so a zone crossing is fatal even without --zone.
+    if report.issues.iter().any(|issue| {
+        matches!(
+            issue.code.as_str(),
+            "audit.zone_mismatch" | "audit.head_zone_mismatch"
+        )
+    }) {
+        report.status = AuditVerifyStatus::Fail;
+    }
     if signer_required {
-        let result = fcp_audit::verify_chain_with_signers(entries, head, zone_filter, |kid| {
-            registry.get(&kid.to_hex()).cloned()
-        });
+        let result =
+            fcp_audit::verify_chain_with_signers(entries, head, Some(expected_zone), |kid| {
+                registry.get(&kid.to_hex()).cloned()
+            });
         if let Err(error) = result {
             report.status = AuditVerifyStatus::Fail;
             report.issues.push(signer_error_to_issue(&error, entries));
         }
     }
 
-    Ok(report)
+    report
 }
 
 fn map_signed_verify_report(report: &fcp_audit::VerifyReport) -> AuditVerifyReport {
@@ -2197,15 +2246,17 @@ fn verify_chain(
 ) -> AuditVerifyReport {
     let mut issues = Vec::new();
     let mut seen_seq = std::collections::HashMap::new();
+    let zone = zone.or_else(|| records.first().map(|record| record.event.zone_id()));
 
     for record in records {
         if let Some(zone) = zone {
-            if record.event.zone_id() != zone {
+            if record.event.zone_id() != zone || &record.event.header.zone_id != zone {
                 issues.push(AuditVerifyIssue {
                     code: "audit.zone_mismatch".to_string(),
                     message: format!(
-                        "event zone {} does not match requested zone {}",
+                        "event zone {} and header zone {} must both match {}",
                         record.event.zone_id(),
+                        record.event.header.zone_id,
                         zone
                     ),
                     seq: Some(record.event.seq),
@@ -2348,10 +2399,15 @@ fn verify_chain(
         }
 
         if let Some(zone) = zone {
-            if head.zone_id() != zone {
+            if head.zone_id() != zone || &head.header.zone_id != zone {
                 issues.push(AuditVerifyIssue {
                     code: "audit.head_zone_mismatch".to_string(),
-                    message: format!("audit head zone {} does not match {}", head.zone_id(), zone),
+                    message: format!(
+                        "audit head zone {} and header zone {} must both match {}",
+                        head.zone_id(),
+                        head.header.zone_id,
+                        zone
+                    ),
                     seq: Some(head.head_seq),
                     object_id: Some(head.head_event.to_string()),
                 });
@@ -2363,6 +2419,8 @@ fn verify_chain(
         matches!(
             issue.code.as_str(),
             "audit.fork_detected"
+                | "audit.zone_mismatch"
+                | "audit.head_zone_mismatch"
                 | "audit.prev_mismatch"
                 | "audit.seq_gap"
                 | "audit.genesis_invalid"
@@ -3195,6 +3253,181 @@ mod tests {
         assert!(matches!(report.status, AuditVerifyStatus::Ok));
         assert_eq!(report.chain_len, 0);
         assert!(report.issues.is_empty());
+    }
+
+    fn signed_test_head(entry: &SignedAuditEntry, key: &Ed25519SigningKey) -> fcp_audit::ChainHead {
+        let mut head = fcp_audit::ChainHead {
+            zone_id: entry.zone_id.clone(),
+            head_entry: entry.id.clone(),
+            head_seq: entry.seq,
+            coverage: 1.0,
+            epoch_id: "epoch-1".to_owned(),
+            signature_count: 1,
+            signatures: Vec::new(),
+        };
+        let signature = key.sign(&head.signing_bytes()).to_bytes().to_vec();
+        head.signatures.push(fcp_audit::HeadSignature {
+            issuer_kid: key.key_id().to_hex(),
+            signature,
+        });
+        head
+    }
+
+    #[test]
+    fn audit_verify_never_downgrades_a_signed_head_to_an_integrity_only_check() {
+        let key = Ed25519SigningKey::from_bytes(&[7; 32]).unwrap();
+        let keys = [issuer_key_binding(&key)];
+        let mut entry = signed_test_entry(0, None);
+        let mut head = signed_test_head(&entry, &key);
+        let verify = |entry: &SignedAuditEntry, head: &fcp_audit::ChainHead, keys: &[String]| {
+            build_verify_report_from_inputs(
+                &serde_json::to_string(entry).unwrap(),
+                Some(&serde_json::to_string(head).unwrap()),
+                None,
+                keys,
+            )
+            .unwrap()
+        };
+        assert!(matches!(
+            verify(&entry, &head, &[]).status,
+            AuditVerifyStatus::Fail
+        ));
+        assert!(matches!(
+            verify(&entry, &head, &keys).status,
+            AuditVerifyStatus::Fail
+        ));
+        entry.sign(&key).unwrap();
+        assert!(matches!(
+            verify(&entry, &head, &keys).status,
+            AuditVerifyStatus::Ok
+        ));
+        head.signatures[0].signature[0] ^= 1;
+        let rejected = verify(&entry, &head, &keys);
+        assert!(matches!(rejected.status, AuditVerifyStatus::Fail));
+        assert!(
+            rejected
+                .issues
+                .iter()
+                .any(|i| i.code == "audit.signature_invalid")
+        );
+    }
+
+    #[test]
+    fn audit_verify_empty_input_fails_when_a_head_or_signer_was_requested() {
+        let key = Ed25519SigningKey::from_bytes(&[8; 32]).unwrap();
+        let head =
+            serde_json::to_string(&signed_test_head(&signed_test_entry(0, None), &key)).unwrap();
+        for (head, keys) in [
+            (Some(head.as_str()), Vec::new()),
+            (None, vec![issuer_key_binding(&key)]),
+        ] {
+            let report = build_verify_report_from_inputs("[]", head, None, &keys).unwrap();
+            assert!(matches!(report.status, AuditVerifyStatus::Fail));
+            assert_eq!(report.issues[0].code, "audit.chain.empty");
+        }
+        let empty = build_verify_report_from_inputs("", None, None, &[]).unwrap();
+        assert!(matches!(empty.status, AuditVerifyStatus::Warn));
+    }
+
+    #[test]
+    fn audit_verify_rejects_cross_zone_entries_and_heads_even_without_a_filter() {
+        let genesis = signed_test_entry(0, None);
+        let mut next = signed_test_entry(1, Some(&genesis.id));
+        next.zone_id = "z:private".to_owned();
+        next.id = next.computed_id().unwrap();
+        let mixed = serde_json::to_string(&[&genesis, &next]).unwrap();
+        for zone in [None, Some("z:work"), Some("z:private")] {
+            let report = build_verify_report_from_inputs(&mixed, None, zone, &[]).unwrap();
+            assert!(matches!(report.status, AuditVerifyStatus::Fail));
+            assert_eq!(report.issues[0].code, "audit.zone_mismatch");
+        }
+        let mut head =
+            signed_test_head(&genesis, &Ed25519SigningKey::from_bytes(&[9; 32]).unwrap());
+        head.zone_id = "z:private".to_owned();
+        head.signature_count = 0;
+        head.signatures.clear();
+        let report = build_verify_report_from_inputs(
+            &serde_json::to_string(&genesis).unwrap(),
+            Some(&serde_json::to_string(&head).unwrap()),
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(matches!(report.status, AuditVerifyStatus::Fail));
+        assert_eq!(report.issues[0].code, "audit.head_zone_mismatch");
+    }
+
+    #[test]
+    fn audit_verify_object_events_cannot_bypass_zone_or_signer_requirements() {
+        use fcp_prelude::{
+            CorrelationId, NodeId, NodeSignature, ObjectHeader, PrincipalId, Provenance,
+        };
+
+        let mut event = AuditEvent {
+            header: ObjectHeader {
+                schema: fcp_cbor::SchemaId::new(
+                    "fcp.core",
+                    "AuditEvent",
+                    semver::Version::new(1, 0, 0),
+                ),
+                zone_id: ZoneId::work(),
+                created_at: 1_700_000_000,
+                provenance: Provenance::new(ZoneId::work()),
+                refs: vec![],
+                foreign_refs: vec![],
+                ttl_secs: None,
+                placement: None,
+                encryption_kind: Default::default(),
+            },
+            correlation_id: CorrelationId(uuid::Uuid::nil()),
+            trace_context: None,
+            event_type: "capability.invoke".to_owned(),
+            actor: PrincipalId::new("user:alice").unwrap(),
+            zone_id: ZoneId::work(),
+            connector_id: None,
+            operation: None,
+            capability_token_jti: None,
+            request_object_id: None,
+            result_object_id: None,
+            prev: None,
+            seq: 0,
+            occurred_at: 1_700_000_000,
+            signature: NodeSignature::new(NodeId::new("node-1"), [0; 64], 1_700_000_000),
+        };
+        let encode = |event: &AuditEvent| {
+            serde_json::to_string(&AuditEventRecord {
+                object_id: computed_event_object_id(event).unwrap(),
+                event: event.clone(),
+            })
+            .unwrap()
+        };
+        let valid = encode(&event);
+        let key = Ed25519SigningKey::from_bytes(&[7; 32]).unwrap();
+        let keys = [issuer_key_binding(&key)];
+        let report = build_verify_report_from_inputs(&valid, None, None, &keys).unwrap();
+        assert!(matches!(report.status, AuditVerifyStatus::Fail));
+        assert_eq!(report.issues[0].code, "audit.unsupported_signer_format");
+        let report = build_verify_report_from_inputs(&valid, None, Some("z:private"), &[]).unwrap();
+        assert!(matches!(report.status, AuditVerifyStatus::Fail));
+        event.header.zone_id = ZoneId::private();
+        let report = build_verify_report_from_inputs(&encode(&event), None, None, &[]).unwrap();
+        assert!(matches!(report.status, AuditVerifyStatus::Fail));
+        assert_eq!(report.issues[0].code, "audit.zone_mismatch");
+    }
+
+    #[test]
+    fn audit_status_rejects_competing_tips_in_either_order() {
+        let tip = signed_test_entry(0, None);
+        let key = Ed25519SigningKey::from_bytes(&[10; 32]).unwrap();
+        let head = signed_test_head(&tip, &key);
+        let mut fork = tip.clone();
+        fork.actor = "user:bob".to_owned();
+        fork.id = fork.computed_id().unwrap();
+        assert!(chain_status_tip_entry(&head, std::slice::from_ref(&tip)).is_some());
+        assert!(chain_status_tip_entry(&head, &[tip.clone(), fork.clone()]).is_none());
+        assert!(chain_status_tip_entry(&head, &[fork.clone(), tip.clone()]).is_none());
+        fork.id.clone_from(&tip.id);
+        assert!(chain_status_tip_entry(&head, &[tip, fork]).is_none());
     }
 
     #[test]
