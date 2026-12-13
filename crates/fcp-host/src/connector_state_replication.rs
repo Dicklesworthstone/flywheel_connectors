@@ -24,7 +24,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{HostError, HostResult};
 
+mod observation;
 pub mod runtime;
+
+pub use observation::ConnectorStateReplicationObservation;
 
 /// Maximum number of objects in one transfer, including the root.
 pub const MAX_CONNECTOR_STATE_TRANSFER_OBJECTS: usize = 4096;
@@ -228,6 +231,30 @@ pub struct ConnectorStateDiscoveryResponse {
     pub request: ConnectorStateDiscoveryRequest,
     /// Root selected from a bounded, fully validated source observation.
     pub root_object_id: ObjectId,
+}
+
+impl ConnectorStateDiscoveryResponse {
+    // Both synchronization and read-only comparisons must bind the signed
+    // transport's inner body to this exact discovery request.
+    fn verified_root(wire: &str, request: &ConnectorStateDiscoveryRequest) -> HostResult<ObjectId> {
+        if wire.len() > MAX_CONNECTOR_STATE_EXPORT_REQUEST_BYTES
+            || wire.len() > request.limits.max_wire_bytes
+        {
+            return Err(invalid(
+                "connector-state discovery response exceeds its wire limit",
+            ));
+        }
+        let observed: Self = serde_json::from_str(wire)
+            .map_err(|_| invalid("connector-state discovery response is malformed"))?;
+        if observed.schema_version != CONNECTOR_STATE_DISCOVERY_SCHEMA_VERSION
+            || observed.request != *request
+        {
+            return Err(invalid(
+                "connector-state discovery response does not match its request",
+            ));
+        }
+        Ok(observed.root_object_id)
+    }
 }
 
 /// Protected operator request to discover and retain one root from one donor.
@@ -534,6 +561,7 @@ pub struct ConnectorStateReplicationService {
     >,
     grants: HashMap<String, RegisteredTransferGrant>,
     follow_grants: HashMap<String, RegisteredFollowGrant>,
+    observations: observation::ObservationHistory,
     pub(super) runtime: runtime::TransferRuntime,
     pub(super) page_concurrency: crate::connector_state_pages::PageConcurrency,
 }
@@ -1056,25 +1084,10 @@ impl ConnectorStateReplicationService {
             let wire =
                 read_while_authorized(discover(request.request.to_json()?), &authority).await?;
             authority()?;
-            if wire.len() > MAX_CONNECTOR_STATE_EXPORT_REQUEST_BYTES
-                || wire.len() > request.request.limits.max_wire_bytes
-            {
-                return Err(invalid(
-                    "connector-state discovery response exceeds its wire limit",
-                ));
-            }
-            let observed: ConnectorStateDiscoveryResponse = serde_json::from_str(&wire)
-                .map_err(|_| invalid("connector-state discovery response is malformed"))?;
-            if observed.schema_version != CONNECTOR_STATE_DISCOVERY_SCHEMA_VERSION
-                || observed.request != request.request
-            {
-                return Err(invalid(
-                    "connector-state discovery response does not match its request",
-                ));
-            }
+            let root = ConnectorStateDiscoveryResponse::verified_root(&wire, &request.request)?;
             let frozen = ConnectorStatePullRequest {
                 peer_node: request.peer_node.clone(),
-                request: request.request.at_root(observed.root_object_id),
+                request: request.request.at_root(root),
             };
             self.validate_pull(&frozen)?;
             let download = self.download_paged_admitted(&frozen, fetch_page, &authority, &permit);
