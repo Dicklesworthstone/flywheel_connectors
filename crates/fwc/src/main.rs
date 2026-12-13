@@ -33274,6 +33274,12 @@ fn pipeline_parameter_filter(expr: &str, context: &Value) -> Option<String> {
 }
 
 fn pipeline_eval_expression(context: &Value, expr: &str) -> Result<Value> {
+    if let Some(reference) = pipe::PipelineStepReference::parse(expr) {
+        return reference
+            .lookup(context)
+            .cloned()
+            .context("a required pipeline step field or array element is unavailable");
+    }
     let filter = pipeline_parameter_filter(expr, context)
         .unwrap_or_else(|| pipeline_filter_expression(expr));
     render::apply_extract_filter(context, &filter)
@@ -33447,8 +33453,16 @@ fn pipeline_condition_filter(template: &str, context: &Value) -> Result<String> 
         } else {
             rendered.push('(');
         }
-        let filter = pipeline_parameter_filter(expr, context)
-            .unwrap_or_else(|| pipeline_filter_expression(expr));
+        // Keep lookups lazy inside jq conditionals and comments. A direct
+        // lookup that is actually evaluated must distinguish missing from null.
+        let filter = if pipe::PipelineStepReference::parse(expr)
+            .is_some_and(|reference| reference.lookup(context).is_none())
+        {
+            r#"error("required workflow result unavailable")"#.to_owned()
+        } else {
+            pipeline_parameter_filter(expr, context)
+                .unwrap_or_else(|| pipeline_filter_expression(expr))
+        };
         rendered.push_str(&root_variable);
         rendered.push_str(" | (");
         rendered.push_str(&filter);
@@ -33461,8 +33475,18 @@ fn pipeline_condition_filter(template: &str, context: &Value) -> Result<String> 
 }
 
 fn pipeline_evaluate_condition(template: &str, context: &Value) -> Result<bool> {
-    let value =
-        render::apply_extract_filter(context, &pipeline_condition_filter(template, context)?)?;
+    let condition = template.trim();
+    let value = if condition.starts_with('.')
+        && !condition.contains('-')
+        && let Some(reference) = pipe::PipelineStepReference::parse(condition)
+    {
+        reference
+            .lookup(context)
+            .cloned()
+            .context("required workflow condition result unavailable")?
+    } else {
+        render::apply_extract_filter(context, &pipeline_condition_filter(template, context)?)?
+    };
     match value {
         Value::Bool(flag) => Ok(flag),
         Value::Null => Ok(false),
@@ -33473,32 +33497,8 @@ fn pipeline_evaluate_condition(template: &str, context: &Value) -> Result<bool> 
 /// A simple path rooted at a materialized step cannot consult an absent
 /// sibling. Operators, interpolation and dynamic indexing need full context.
 fn pipeline_known_output_path(expression: &str, context: &Value) -> bool {
-    let path = expression.trim();
-    let Some(rest) = path
-        .strip_prefix('.')
-        .unwrap_or(path)
-        .strip_prefix("steps.")
-    else {
-        return false;
-    };
-    let mut parts = rest.split('.');
-    let Some(id) = parts.next() else {
-        return false;
-    };
-    !id.is_empty()
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-        && parts.next() == Some("output")
-        && parts.all(|field| {
-            !field.is_empty()
-                && field
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-        })
-        && context["steps"]
-            .get(id)
-            .is_some_and(|record| record.get("output").is_some())
+    pipe::PipelineStepReference::parse(expression)
+        .is_some_and(|reference| reference.is_output() && reference.lookup(context).is_some())
 }
 
 /// Missing keys and defaults can make absent results look like legitimate
@@ -60238,6 +60238,10 @@ input = {{ message = "{{{{steps.first.output.message}}}}" }}
 name = "literal-values"
 
 [[steps]]
+id = "previous"
+operation = "github.search_issues"
+
+[[steps]]
 id = "consume"
 operation = "github.search_issues"
 input = { exact = "{{params.text}}", embedded = "before {{params.text}} after", nested = "{{params.object}}", list = "{{params.array}}", count = "{{params.count}}", spaced = " {{params.count}} ", source = "{{steps.previous.output}}", fallback = "{{params.absent // .params.text}}", error = "{{steps.previous.error.message}}" }
@@ -60274,7 +60278,7 @@ default = true
             &StdBTreeMap::from([("previous".to_owned(), source.clone())]),
             &StdBTreeMap::from([("previous".to_owned(), error)]),
         );
-        let step = &plan.steps[0];
+        let step = &plan.steps[1];
         let input = super::pipeline_render_value(&step.input_template, &context).unwrap();
         assert_eq!(input["exact"], params["text"].value);
         assert_eq!(
@@ -60437,6 +60441,94 @@ default = "literal"
             super::pipeline_eval_expression(&context, r#"params["a.b"]"#).unwrap(),
             "dotted-key"
         );
+    }
+
+    #[test]
+    fn pipeline_output_dependencies_reject_missing_fields_but_keep_null_and_explicit_defaults() {
+        let context = json!({"steps": {"fetch": {"output": {"rows": [{"title": null}]}}}});
+        let input = json!({
+            "actual_null": "{{steps.fetch.output.rows[0].title}}",
+            "fallback": r#"{{ .steps["fetch"].output.rows[1].title // "fallback" }}"#,
+        });
+        assert_eq!(
+            super::pipeline_render_value(&input, &context).unwrap(),
+            json!({"actual_null": null, "fallback": "fallback"})
+        );
+        for template in [
+            "{{steps.fetch.output.rows[0].missing}}",
+            "title: {{steps.fetch.output.rows[1].title}}",
+            r#"{{ .steps["fetch"].output["missing"] }}"#,
+            "{{steps.fetch.error.message}}",
+            "{{steps.skipped.output}}",
+        ] {
+            let nested = json!({"items":[{"message": template}]});
+            assert!(super::pipeline_render_value(&nested, &context).is_err());
+        }
+        assert!(
+            super::pipeline_evaluate_condition(".steps.fetch.output.absent", &context).is_err()
+        );
+        assert!(
+            super::pipeline_evaluate_condition("{{steps.fetch.output.absent}} == null", &context)
+                .is_err()
+        );
+        for condition in [
+            "{{steps.fetch.output.rows[0].title}} == null",
+            "true or {{steps.fetch.output.absent}}",
+            "{{steps.fetch.output.absent // true}}",
+        ] {
+            assert!(super::pipeline_evaluate_condition(condition, &context).unwrap());
+        }
+    }
+
+    #[test]
+    fn recipe_calendar_agenda_counts_events_on_the_returned_page() {
+        let recipe = super::pipe::load_builtin_recipe("gcal-agenda-to-slack").unwrap();
+        let params = super::pipe::bind_pipeline_params(&recipe.definition, &[]).unwrap();
+        let plan = super::pipe::build_pipeline_plan(&recipe.definition, &params).unwrap();
+        let context = super::pipeline_execution_context(
+            &params,
+            &StdBTreeMap::from([(
+                "fetch".to_owned(),
+                json!({"events":[{"id":"one"},{"id":"two"}], "next_page_token":"next"}),
+            )]),
+            &StdBTreeMap::new(),
+        );
+        let input = super::pipeline_render_value(&plan.steps[1].input_template, &context).unwrap();
+        assert!(
+            input["text"]
+                .as_str()
+                .unwrap()
+                .contains("2 event(s) on this page")
+        );
+    }
+
+    #[test]
+    fn recipe_slack_search_relays_use_actual_matches_and_skip_empty_pages() {
+        for slug in [
+            "slack-cross-post-gmail-draft",
+            "slack-incident-to-github-issue",
+        ] {
+            let recipe = super::pipe::load_builtin_recipe(slug).unwrap();
+            let params = super::pipe::bind_pipeline_params(&recipe.definition, &[]).unwrap();
+            let plan = super::pipe::build_pipeline_plan(&recipe.definition, &params).unwrap();
+            let relay = &plan.steps[1];
+            let condition = relay.condition_template.as_deref().unwrap();
+            let mut context = super::pipeline_execution_context(
+                &params,
+                &StdBTreeMap::from([(
+                    "fetch".to_owned(),
+                    json!({"messages":{"matches":[], "total":1}, "total":1}),
+                )]),
+                &StdBTreeMap::new(),
+            );
+            assert!(!super::pipeline_evaluate_condition(condition, &context).unwrap());
+            let text = "message {{params.query}} stays literal";
+            context["steps"]["fetch"]["output"]["messages"]["matches"] =
+                json!([{"text": text, "ts":"12.3"}, {"text":"later"}]);
+            assert!(super::pipeline_evaluate_condition(condition, &context).unwrap());
+            let input = super::pipeline_render_value(&relay.input_template, &context).unwrap();
+            assert!(input["body"].as_str().unwrap().ends_with(text));
+        }
     }
 
     #[test]
@@ -60890,9 +60982,110 @@ input = {{ query = "independent" }}
         }
     }
 
+    #[test]
+    fn execute_pipeline_output_dependencies_stop_missing_and_unsuccessful_inputs() {
+        let token = test_capability_token_arg();
+        for mode in ["run", "dry-run"] {
+            for scenario in ["skipped", "denied", "missing-field", "present"] {
+                let dir = TempDir::new().unwrap();
+                let _history = super::install_test_history_path(dir.path().join("history.jsonl"));
+                let path = dir.path().join("dataflow.toml");
+                let enabled = scenario != "skipped";
+                fs::write(
+                    &path,
+                    format!(
+                        r#"
+[pipeline]
+name = "dataflow"
+[[steps]]
+id = "send"
+operation = "slack.post_message"
+input = {{ text = 'issue {{{{steps.fetch.output.items[0].title}}}}' }}
+[[steps]]
+id = "fetch"
+operation = "github.search_issues"
+condition = "{enabled}"
+on_error = "skip"
+input = {{ query = "fetch" }}
+"#
+                    ),
+                )
+                .unwrap();
+                let mut routes = pipe_mock_catalog(false);
+                if enabled {
+                    routes.push((
+                        "POST /rpc/preflight".to_owned(),
+                        mock_preflight_response_json(scenario != "denied"),
+                    ));
+                }
+                if matches!(scenario, "missing-field" | "present") {
+                    let items = if scenario == "present" {
+                        json!([{"title":"actual"}])
+                    } else {
+                        json!([])
+                    };
+                    routes.push((
+                        "POST /rpc/invoke".to_owned(),
+                        mock_invoke_response_json(json!({"items":items})),
+                    ));
+                }
+                if scenario == "present" {
+                    routes.extend([
+                        (
+                            "POST /rpc/preflight".to_owned(),
+                            mock_preflight_response_json(true),
+                        ),
+                        (
+                            "POST /rpc/invoke".to_owned(),
+                            mock_invoke_response_json(json!({"done":true})),
+                        ),
+                    ]);
+                }
+                let expected = routes.len();
+                let (host, server, log) = spawn_mock_host_sequence_with_body_log(routes);
+                let (exit, payload) = execute_json(&[
+                    "fwc",
+                    "--json",
+                    "--host",
+                    &host,
+                    "pipeline",
+                    mode,
+                    &path.display().to_string(),
+                    "--capability-token",
+                    &token,
+                    "--step-capability-token",
+                    &format!("send={token}"),
+                ]);
+                server.join().unwrap();
+                assert_eq!(log.lock().unwrap().len(), expected);
+                assert_eq!(payload["plan"]["steps"][1]["depends_on"], json!(["fetch"]));
+                let send = &payload["execution"]["steps"][1];
+                match scenario {
+                    "skipped" => {
+                        assert_eq!(exit, CliExitCode::Success.into(), "{payload}");
+                        assert_eq!(send["reason"], "dependency-skipped");
+                    }
+                    "denied" => {
+                        assert_eq!(exit, CliExitCode::PolicyDenied.into(), "{payload}");
+                        assert_eq!(send["reason"], "dependency-failed");
+                    }
+                    "missing-field" => {
+                        assert_eq!(exit, CliExitCode::Validation.into(), "{payload}");
+                        assert_eq!(send["reason"], "input-rendering-failed");
+                    }
+                    _ => {
+                        assert_eq!(exit, CliExitCode::Success.into(), "{payload}");
+                        assert_eq!(send["input"]["text"], "issue actual");
+                    }
+                }
+            }
+        }
+    }
+
     fn workflow_skipped_dependency_fixture(
         directory: &Path,
         inactive_failure_branch: bool,
+        implicit_child: bool,
     ) -> (PathBuf, super::pipe::PipelinePlan) {
         let path = directory.join("skipped-branch.toml");
         let source_control = if inactive_failure_branch {
@@ -60904,6 +61097,11 @@ input = {{ query = "independent" }}
             ""
         } else {
             "depends_on = ['source']"
+        };
+        let child_input = if implicit_child {
+            "input = { query = 'must not invoke {{steps.branch.output.title}}' }"
+        } else {
+            "depends_on = ['branch']\ninput = { query = 'must not invoke child' }"
         };
         let source = format!(
             r#"
@@ -60925,9 +61123,8 @@ input = {{ query = "must not invoke branch" }}
 [[steps]]
 id = "child"
 operation = "github.search_issues"
-depends_on = ["branch"]
 condition = "true"
-input = {{ query = "must not invoke child" }}
+{child_input}
 
 [[steps]]
 id = "grandchild"
@@ -60956,8 +61153,11 @@ input = {{ query = "independent" }}
                 let tempdir = TempDir::new().unwrap();
                 let _history =
                     super::install_test_history_path(tempdir.path().join("history.jsonl"));
-                let (path, _) =
-                    workflow_skipped_dependency_fixture(tempdir.path(), inactive_failure_branch);
+                let (path, _) = workflow_skipped_dependency_fixture(
+                    tempdir.path(),
+                    inactive_failure_branch,
+                    false,
+                );
                 let checkpoint_path = tempdir.path().join("conditional.checkpoint.json");
                 let mut routes = pipe_mock_catalog(false);
                 routes.truncate(2);
@@ -61066,7 +61266,7 @@ input = {{ query = "independent" }}
     fn execute_pipeline_resume_preserves_transitive_skips_and_runs_independent_work() {
         let tempdir = TempDir::new().unwrap();
         let _history = super::install_test_history_path(tempdir.path().join("history.jsonl"));
-        let (path, plan) = workflow_skipped_dependency_fixture(tempdir.path(), false);
+        let (path, plan) = workflow_skipped_dependency_fixture(tempdir.path(), false, true);
         let checkpoint_path = tempdir.path().join("conditional-resume.json");
         let mut routes = pipe_mock_catalog(false);
         routes.truncate(2);

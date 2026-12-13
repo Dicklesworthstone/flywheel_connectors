@@ -5,6 +5,7 @@
 //! path expressions, literal values, and template strings.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
@@ -622,6 +623,137 @@ pub struct PipelineDefinition {
     pub params: BTreeMap<String, PipelineParamSpec>,
 }
 
+/// A literal workflow result path. General jq, including optional lookups,
+/// dynamic indexes and `//` defaults, retains its own evaluation semantics.
+#[derive(Debug)]
+pub struct PipelineStepReference {
+    source: String,
+    field: String,
+    tail: Vec<Value>,
+}
+
+impl PipelineStepReference {
+    /// Recognize the same direct lookups during planning and execution.
+    #[must_use]
+    pub fn parse(expression: &str) -> Option<Self> {
+        let path = expression.trim();
+        let mut rest = path
+            .strip_prefix('.')
+            .unwrap_or(path)
+            .strip_prefix("steps")?;
+        let mut parts = Vec::new();
+        while !rest.is_empty() {
+            if let Some(key) = rest.strip_prefix('.') {
+                let end = key
+                    .find(|ch: char| {
+                        !(ch.is_ascii_alphanumeric()
+                            || ch == '_'
+                            || (parts.is_empty() && ch == '-'))
+                    })
+                    .unwrap_or(key.len());
+                if end == 0 {
+                    return None;
+                }
+                parts.push(Value::String(key[..end].to_owned()));
+                rest = &key[end..];
+            } else {
+                let key = rest.strip_prefix('[')?.trim_start();
+                if key.starts_with('"') {
+                    let mut keys = serde_json::Deserializer::from_str(key).into_iter::<String>();
+                    parts.push(Value::String(keys.next()?.ok()?));
+                    rest = key[keys.byte_offset()..].trim_start().strip_prefix(']')?;
+                } else {
+                    let (index, suffix) = key.split_once(']')?;
+                    let index = index.trim_end();
+                    if !index.bytes().all(|byte| byte.is_ascii_digit()) {
+                        return None;
+                    }
+                    parts.push(Value::from(index.parse::<usize>().ok()?));
+                    rest = suffix;
+                }
+            }
+        }
+        let mut parts = parts.into_iter();
+        let (Value::String(source), Value::String(field)) = (parts.next()?, parts.next()?) else {
+            return None;
+        };
+        matches!(field.as_str(), "output" | "error").then(|| Self {
+            source,
+            field,
+            tail: parts.collect(),
+        })
+    }
+
+    /// Failure evidence never creates a successful-output dependency.
+    #[must_use]
+    pub fn is_output(&self) -> bool {
+        self.field == "output"
+    }
+
+    /// A present JSON null is a real result. An absent field or array member
+    /// must not be turned into a literal "null" in a downstream request.
+    #[must_use]
+    pub fn lookup<'a>(&self, context: &'a Value) -> Option<&'a Value> {
+        let root = context.get("steps")?.get(&self.source)?.get(&self.field)?;
+        self.tail.iter().try_fold(root, |value, part| match part {
+            Value::String(key) => value.get(key),
+            index => value
+                .as_array()?
+                .get(usize::try_from(index.as_u64()?).ok()?),
+        })
+    }
+}
+
+/// Only unconditional, authored output reads imply success dependencies.
+/// Inspect the TOML before interpolation, so parameter values cannot insert
+/// edges. Never infer a trigger or reinterpret an arbitrary jq program.
+fn pipeline_with_dependencies(definition: &PipelineDefinition) -> Cow<'_, PipelineDefinition> {
+    fn visit_input(input: &toml::Value, visit: &mut impl FnMut(&str)) {
+        match input {
+            toml::Value::String(template) => {
+                let _ = visit_mapping_placeholders(template, |_, expression| {
+                    visit(expression);
+                    Some(())
+                });
+            }
+            toml::Value::Array(items) => {
+                for item in items {
+                    visit_input(item, visit);
+                }
+            }
+            toml::Value::Table(fields) => {
+                for item in fields.values() {
+                    visit_input(item, visit);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut resolved = Cow::Borrowed(definition);
+    for (index, step) in definition.steps.iter().enumerate() {
+        let mut add_reference = |expression: &str| {
+            if let Some(reference) = PipelineStepReference::parse(expression)
+                && reference.is_output()
+                && !resolved.steps[index].depends_on.contains(&reference.source)
+            {
+                resolved.to_mut().steps[index]
+                    .depends_on
+                    .push(reference.source);
+            }
+        };
+        visit_input(&step.input, &mut add_reference);
+        if let Some(condition) = step.condition.as_deref().map(str::trim) {
+            if let Some(expression) = exact_template_placeholder(condition) {
+                add_reference(expression);
+            } else if condition.starts_with('.') && !condition.contains('-') {
+                add_reference(condition);
+            }
+        }
+    }
+    resolved
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PipelineValidation {
     pub valid: bool,
@@ -1037,7 +1169,8 @@ input = { query = "{{params.query}}" }
 id = "relay"
 operation = "gmail.create_draft"
 depends_on = ["fetch"]
-input = { to = "{{params.to}}", subject = "{{params.subject}}", body = "Slack relay for `{{params.query}}`: {{steps.fetch.output.messages[0].text}}" }
+condition = "{{steps.fetch.output.messages.matches | length}} > 0"
+input = { to = "{{params.to}}", subject = "{{params.subject}}", body = "Slack relay for `{{params.query}}`: {{steps.fetch.output.messages.matches[0].text}}" }
 
 [params.query]
 type = "string"
@@ -1067,7 +1200,8 @@ input = { query = "{{params.query}}" }
 id = "open_issue"
 operation = "github.create_issue"
 depends_on = ["fetch"]
-input = { owner = "{{params.owner}}", repo = "{{params.repo}}", title = "{{params.title}}", body = "Slack incident relay for `{{params.query}}`: {{steps.fetch.output.messages[0].text}}" }
+condition = "{{steps.fetch.output.messages.matches | length}} > 0"
+input = { owner = "{{params.owner}}", repo = "{{params.repo}}", title = "{{params.title}}", body = "Slack incident relay for `{{params.query}}`: {{steps.fetch.output.messages.matches[0].text}}" }
 
 [params.query]
 type = "string"
@@ -1285,7 +1419,7 @@ input = { calendar_id = "{{params.calendar_id}}", time_min = "{{params.time_min}
 id = "notify"
 operation = "slack.post_message"
 depends_on = ["fetch"]
-input = { channel = "{{params.channel}}", text = "Agenda summary for {{params.calendar_id}}: {{steps.fetch.output.items | length}} event(s) between {{params.time_min}} and {{params.time_max}}." }
+input = { channel = "{{params.channel}}", text = "Agenda for {{params.calendar_id}} between {{params.time_min}} and {{params.time_max}} includes {{steps.fetch.output.events | length}} event(s) on this page." }
 
 [params.calendar_id]
 type = "string"
@@ -1573,6 +1707,10 @@ pub fn parse_pipeline_definition(content: &str) -> Result<PipelineDefinition, St
 
 #[must_use]
 pub fn validate_pipeline_definition(definition: &PipelineDefinition) -> PipelineValidation {
+    validate_pipeline_graph(&pipeline_with_dependencies(definition))
+}
+
+fn validate_pipeline_graph(definition: &PipelineDefinition) -> PipelineValidation {
     let mut errors = Vec::new();
 
     if definition.pipeline.name.trim().is_empty() {
@@ -1778,12 +1916,13 @@ pub fn build_pipeline_plan(
     definition: &PipelineDefinition,
     params: &BTreeMap<String, PipelineParamBinding>,
 ) -> Result<PipelinePlan, String> {
-    let validation = validate_pipeline_definition(definition);
+    let definition = pipeline_with_dependencies(definition);
+    let validation = validate_pipeline_graph(&definition);
     if !validation.valid {
         return Err(validation.errors.join("; "));
     }
     let execution_order = validation.execution_order;
-    let triggers = resolve_pipeline_triggers(definition).map_err(|errors| errors.join("; "))?;
+    let triggers = resolve_pipeline_triggers(&definition).map_err(|errors| errors.join("; "))?;
     let steps_by_id = definition
         .steps
         .iter()
@@ -3201,6 +3340,69 @@ mod tests {
     // ── Pipeline definitions ───────────────────────────────────────
 
     #[test]
+    fn pipeline_output_dependencies_order_nested_references_before_consumers() {
+        let definition = parse_pipeline_definition(
+            r#"
+[pipeline]
+name = "dataflow"
+[[steps]]
+id = "consume"
+operation = "slack.post_message"
+condition = "{{steps.gate.output.enabled}}"
+input = { nested = [{ text = 'issue {{ .steps["read-1"].output.rows[0]["issue.id"] }} / {{steps.read-1.output.id}}' }], fallback = '{{steps.absent.output // "none"}}', literal = "{{params.text}}" }
+[[steps]]
+id = "read-1"
+operation = "github.search_issues"
+[[steps]]
+id = "gate"
+operation = "github.get_repo"
+[params.text]
+type = "string"
+default = "{{steps.missing.output}}"
+"#,
+        )
+        .unwrap();
+        let params = bind_pipeline_params(&definition, &[]).unwrap();
+        let plan = build_pipeline_plan(&definition, &params).unwrap();
+        assert_eq!(plan.execution_order, ["read-1", "gate", "consume"]);
+        assert_eq!(plan.steps[2].depends_on, ["read-1", "gate"]);
+        assert!(definition.steps[0].depends_on.is_empty());
+        assert_eq!(plan.steps[2].input["literal"], "{{steps.missing.output}}");
+        let reference =
+            PipelineStepReference::parse(r#".steps["read-1"].output.rows[0]["issue.id"]"#).unwrap();
+        let context = json!({"steps":{"read-1":{"output":{"rows":[{"issue.id":null}]}}}});
+        assert_eq!(reference.lookup(&context), Some(&Value::Null));
+        assert!(reference.lookup(&json!({"steps":{}})).is_none());
+    }
+
+    #[test]
+    fn pipeline_output_dependencies_reject_unknown_self_cycle_and_conflicting_fallback() {
+        for (reference, source_control, expected) in [
+            ("missing", "", "unknown step"),
+            ("consume", "", "cannot depend on itself"),
+            ("source", "depends_on = ['consume']", "cycle"),
+            (
+                "source",
+                "on_error = 'fallback(consume)'",
+                "successful source",
+            ),
+        ] {
+            let definition = parse_pipeline_definition(&format!(
+                "[pipeline]\nname = 'invalid-dataflow'\n\
+                 [[steps]]\nid = 'source'\noperation = 'github.search_issues'\n{source_control}\n\
+                 [[steps]]\nid = 'consume'\noperation = 'slack.post_message'\n\
+                 input = {{ text = 'value = {{{{steps.{reference}.output.id}}}}' }}"
+            ))
+            .unwrap();
+            let validation = validate_pipeline_definition(&definition);
+            assert!(!validation.valid);
+            assert!(validation.execution_order.is_empty());
+            assert!(validation.errors.join(" ").contains(expected));
+            assert!(build_pipeline_plan(&definition, &BTreeMap::new()).is_err());
+        }
+    }
+
+    #[test]
     fn parse_pipeline_definition_and_validate_execution_order() {
         let definition = parse_pipeline_definition(
             r##"
@@ -4264,7 +4466,11 @@ condition = "{{params.enabled}}"
 
 [params.query]
 type = "string"
-default = "{{steps.previous.output.secret}}"
+default = "{{params.other | tostring}}"
+
+[params.other]
+type = "string"
+default = "private-value"
 
 [params.enabled]
 type = "string"
