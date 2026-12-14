@@ -218,7 +218,7 @@ async fn preflight_handler(
                         let admission = super::evaluate_live_admission(
                             &state,
                             &request,
-                            asserted_principal.as_deref(),
+                            asserted_principal.as_deref().into(),
                             Some(target),
                             super::RateLimitMode::Inspect,
                         )

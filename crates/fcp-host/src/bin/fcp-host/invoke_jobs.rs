@@ -513,7 +513,7 @@ pub(super) fn execute_with_intake<'a>(
             super::evaluate_live_admission(
                 state,
                 &request,
-                asserted_principal.as_deref(),
+                asserted_principal.as_deref().into(),
                 None,
                 super::RateLimitMode::Consume,
             ),
@@ -1747,7 +1747,7 @@ mod tests {
             crate::verify_live_request_for_target(
                 &fixture.state,
                 &fixture.request,
-                None,
+                crate::AdmissionPrincipal::default(),
                 Some(&peer),
                 crate::RateLimitMode::Inspect,
             )
@@ -1975,6 +1975,57 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn rpc_preflight_inspects_the_exact_key_without_manufacturing_an_assertion() {
+        let mut fixture = dispatch_fixture();
+        fixture.request.idempotency_key = Some("preview-private-key".into());
+        let state = &fixture.state;
+        let request = &fixture.request;
+        let mut wire = serde_json::json!({
+            "request_id": request.id,
+            "connector_id": request.connector_id,
+            "operation": request.operation,
+            "params": request.input,
+            "principal": "user:test",
+            "zone_id": request.zone_id,
+            "capability_token": request.capability_token,
+        });
+        let old: fcp_host::HostPreflightEnvelope =
+            serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&old).unwrap(), wire);
+        wire["idempotency_key"] = serde_json::json!(request.idempotency_key);
+        let mut preview: fcp_host::HostPreflightEnvelope =
+            serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&preview).unwrap(), wire);
+        for _ in 0..2 {
+            assert!(crate::local_preflight(state, &preview, None).await.allowed);
+        }
+        assert!(state.lifecycle.invocation_record(&request.id.0, None).await.is_none());
+        assert_eq!(fixture.invoke_count.load(Ordering::SeqCst), 0);
+        execute(state, request.clone(), None, None, None, None, None)
+            .await
+            .unwrap();
+        wait_for_dispatch_fixture_job_retirement(&fixture).await;
+
+        // The body principal verifies the expected subject. The original
+        // invocation sent no header, so its exact transport alias must match.
+        preview.request.request_id = fcp_kernel::RequestId::random();
+        let refused = crate::local_preflight(state, &preview, None).await;
+        assert!(!refused.allowed);
+        let reason = refused.reason.unwrap();
+        assert!(reason.contains("already succeeded"), "{reason}");
+        assert!(!reason.contains("preview-private-key"));
+        preview.request.params = Some(serde_json::json!({"value":"different"}));
+        let conflict = crate::local_preflight(state, &preview, None).await;
+        assert!(!conflict.allowed);
+        assert!(conflict.reason.unwrap().contains("different"));
+        preview.idempotency_key = Some("new-effect".into());
+        assert!(crate::local_preflight(state, &preview, None).await.allowed);
+        preview.request.principal = Some("user:other".into());
+        assert!(!crate::local_preflight(state, &preview, None).await.allowed);
+        assert_eq!(fixture.invoke_count.load(Ordering::SeqCst), 1);
     }
 
     #[fcp_async_core::runtime::test]

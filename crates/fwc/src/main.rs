@@ -349,7 +349,7 @@ use fcp_host::{
     DoctorReport as HostDoctorReport, DoctorRequest as HostDoctorRequest,
     EventQueryRequest as HostEventQueryRequest, EventQueryResponse as HostEventQueryResponse,
     HostEvent as HostAdminEvent, HostEventKind, HostGuardedInvokeRequest, HostHealthResponse,
-    HostPreflightRequest, HostSimulateRequest, HostSimulateResponse,
+    HostPreflightEnvelope, HostPreflightRequest, HostSimulateRequest, HostSimulateResponse,
     IntrospectionResponse as HostIntrospectionResponse, LifecycleTransitionRequest,
     LifecycleTransitionResponse, ManagedConnectorConfig,
     PreflightResponse as HostPreflightResponse, RuntimeNetworkEnforcement, SimulatePhase,
@@ -3043,6 +3043,10 @@ struct PreflightArgs {
     #[arg(long)]
     principal: Option<String>,
 
+    /// Preview the same key and request identity as a subsequent direct invoke.
+    #[arg(long)]
+    idempotency_key: Option<String>,
+
     /// Expected singleton-writer lease sequence from live lease status.
     #[arg(long)]
     lease_seq: Option<u64>,
@@ -3063,7 +3067,7 @@ impl PreflightArgs {
             set: self.set.clone(),
             zone: self.zone.clone(),
             principal: self.principal.clone(),
-            idempotency_key: None,
+            idempotency_key: self.idempotency_key.clone(),
             lease_seq: self.lease_seq,
             deadline_ms: None,
             auth: self.auth.clone(),
@@ -7068,13 +7072,13 @@ impl HostAdminClient {
         )
     }
 
-    fn preflight(&self, request: &HostPreflightRequest) -> Result<HostPreflightResponse> {
+    fn preflight(&self, request: &HostPreflightEnvelope) -> Result<HostPreflightResponse> {
         self.post_read_json("/rpc/preflight", request)
     }
 
     fn workflow_preflight(
         &self,
-        request: &HostPreflightRequest,
+        request: &HostPreflightEnvelope,
         budget: pipe::budget::ExecutionBudget,
     ) -> Result<HostPreflightResponse> {
         let timeout = budget.preflight_timeout(self.read_timeout, std::time::Instant::now())?;
@@ -27095,12 +27099,49 @@ fn approval_artifact_dir() -> Result<PathBuf> {
 
 // ── Preflight dispatch ──────────────────────────────────────────────
 
+/// Ordinary live operations preview the same identity, inputs and authority
+/// they are going to dispatch. Guarded operations have a separate full RPC.
+fn invocation_preflight(
+    invoke: &InvokeRequest,
+    principal: Option<String>,
+) -> HostPreflightEnvelope {
+    HostPreflightEnvelope {
+        request: HostPreflightRequest {
+            holder_proof: invoke.holder_proof.clone(),
+            request_id: invoke.id.clone(),
+            connector_id: invoke.connector_id.clone(),
+            operation: invoke.operation.to_string(),
+            params: Some(invoke.input.clone()),
+            principal,
+            zone_id: Some(invoke.zone_id.clone()),
+            lease_seq: invoke.lease_seq,
+            capability_token: Some(invoke.capability_token.clone()),
+            approval_tokens: invoke.approval_tokens.clone(),
+        },
+        idempotency_key: invoke.idempotency_key.clone(),
+    }
+}
+
 fn preflight_dispatch(
     args: &PreflightArgs,
     explicit_host: Option<&str>,
 ) -> Result<DispatchOutcome> {
     if let Some(host) = resolve_host_config(explicit_host)? {
         return preflight_dispatch_host(args, &host);
+    }
+    if args.idempotency_key.is_some() {
+        return Ok(DispatchOutcome {
+            payload: json!({
+                "command": "preflight",
+                "status": "error",
+                "invoke_attempted": false,
+                "error": {
+                    "type": "missing-host-endpoint",
+                    "message": "A keyed preflight requires the original host to inspect its invocation history.",
+                },
+            }),
+            exit_code: CliExitCode::Transport,
+        });
     }
     preflight_dispatch_without_host(args)
 }
@@ -27209,7 +27250,18 @@ fn preflight_dispatch_host(
         .clone()
         .or_else(|| auth.principal_hint.clone());
 
-    let request_id = RequestId::random();
+    let request_id = if args.idempotency_key.is_some() {
+        derive_live_request_id(
+            connector.summary.id.as_str(),
+            &operation.name,
+            &zone,
+            &prepared_payload,
+            args.idempotency_key.as_deref(),
+            None,
+        )?
+    } else {
+        RequestId::random()
+    };
     let holder_proof = auth.holder_proof_for(&request_id, &operation.name)?;
     let preflight_request = HostPreflightRequest {
         holder_proof,
@@ -27223,7 +27275,10 @@ fn preflight_dispatch_host(
         capability_token: Some(auth.capability_token.clone()),
         approval_tokens: auth.approval_tokens.clone(),
     };
-    let preflight = client.preflight(&preflight_request)?;
+    let preflight = client.preflight(&HostPreflightEnvelope {
+        request: preflight_request,
+        idempotency_key: args.idempotency_key.clone(),
+    })?;
 
     let artifact = ApprovalArtifact::new(
         connector.summary.id.as_str(),
@@ -27303,7 +27358,9 @@ fn preflight_dispatch_host(
                 "errors": validation_errors,
             },
         },
-        "next_actions": if preflight.allowed {
+        "next_actions": if preflight.allowed && args.idempotency_key.is_some() {
+            vec!["For an intentional invocation, reuse the same --idempotency-key, input, zone and credentials. Preflight does not reserve the key.".to_owned()]
+        } else if preflight.allowed {
             vec![
                 format!(
                     "fwc invoke {} {} --host {} --zone {} --input '{}'",
@@ -27984,18 +28041,6 @@ fn invoke_dispatch_host_controlled(
         request: invoke_request.clone(),
         max_safety_tier: guard.max_safety_tier,
     });
-    let preflight_request = HostPreflightRequest {
-        holder_proof: holder_proof.clone(),
-        request_id: request_id.clone(),
-        connector_id: connector_id.clone(),
-        operation: operation.name.clone(),
-        params: Some(prepared_payload.clone()),
-        principal: effective_principal.clone(),
-        zone_id: Some(zone_id.clone()),
-        lease_seq: args.lease_seq,
-        capability_token: Some(auth.capability_token.clone()),
-        approval_tokens: auth.approval_tokens.clone(),
-    };
     let preflight = if let Some(request) = &guarded_request {
         guard
             .as_deref()
@@ -28005,6 +28050,7 @@ fn invoke_dispatch_host_controlled(
         if let Some(control) = control {
             control.checkpoint()?;
         }
+        let preflight_request = invocation_preflight(&invoke_request, effective_principal.clone());
         execution_budget.map_or_else(
             || client.preflight(&preflight_request),
             |budget| client.workflow_preflight(&preflight_request, budget),
@@ -31118,18 +31164,7 @@ fn undo_live_dispatch(
         }
     };
     let preflight = match client.workflow_preflight(
-        &HostPreflightRequest {
-            holder_proof: request.holder_proof.clone(),
-            request_id: request.id.clone(),
-            connector_id: request.connector_id.clone(),
-            operation: plan.inverse_operation.clone(),
-            params: Some(plan.inverse_input.clone()),
-            principal: auth.principal_hint.clone(),
-            zone_id: Some(request.zone_id.clone()),
-            lease_seq: args.lease_seq,
-            capability_token: Some(auth.capability_token.clone()),
-            approval_tokens: auth.approval_tokens.clone(),
-        },
+        &invocation_preflight(&request, auth.principal_hint.clone()),
         budget,
     ) {
         Ok(preflight) => preflight,
@@ -32371,18 +32406,7 @@ fn execute_pipe_stage(
         None,
     )?;
     let preflight = match client.workflow_preflight(
-        &HostPreflightRequest {
-            holder_proof: request.holder_proof.clone(),
-            request_id: request_id.clone(),
-            connector_id: request.connector_id.clone(),
-            operation: resolved.operation.name.clone(),
-            params: Some(input.clone()),
-            principal: auth.principal_hint.clone(),
-            zone_id: Some(request.zone_id.clone()),
-            lease_seq,
-            capability_token: Some(auth.capability_token.clone()),
-            approval_tokens: auth.approval_tokens.clone(),
-        },
+        &invocation_preflight(&request, auth.principal_hint.clone()),
         step_budget,
     ) {
         Ok(preflight) => preflight,
@@ -34620,18 +34644,7 @@ fn execute_live_pipeline_plan(
         };
         let request_id = invoke_request.id.clone();
         let idempotency_key = invoke_request.idempotency_key.clone();
-        let preflight_request = HostPreflightRequest {
-            holder_proof: invoke_request.holder_proof.clone(),
-            request_id: request_id.clone(),
-            connector_id: invoke_request.connector_id.clone(),
-            operation: resolved.operation.name.clone(),
-            params: Some(rendered_input.clone()),
-            principal: auth.principal_hint.clone(),
-            zone_id: Some(invoke_request.zone_id.clone()),
-            lease_seq: step.lease_seq,
-            capability_token: Some(auth.capability_token.clone()),
-            approval_tokens: auth.approval_tokens.clone(),
-        };
+        let preflight_request = invocation_preflight(&invoke_request, auth.principal_hint.clone());
         let mut retries = retry_controller::RetryController::new(
             retry_controller::RetryPolicy::default().with_max_retries(step.on_error.max_retries()),
         )
@@ -36889,7 +36902,8 @@ fn batch_file_dispatch_with_stream(
                 capability_token: Some(member_auth.capability_token.clone()),
                 approval_tokens: member_auth.approval_tokens.clone(),
             };
-            let response = match client.workflow_preflight(&preflight_request, run_budget) {
+            let preview = HostPreflightEnvelope::from(preflight_request);
+            let response = match client.workflow_preflight(&preview, run_budget) {
                 Ok(response) => response,
                 Err(error) if error.is::<pipe::budget::DeadlineExpired>() => {
                     return Ok(batch_setup_deadline_dispatch(
@@ -36903,7 +36917,7 @@ fn batch_file_dispatch_with_stream(
             };
             preflights.push(json!({
                 "id": &op.id,
-                "request_id": preflight_request.request_id,
+                "request_id": preview.request.request_id,
                 "connector": &connector.slug,
                 "operation": &operation.name,
                 "zone": &zone,
@@ -63899,6 +63913,7 @@ input = {{ query = "independent" }}
                     lease_seq: None,
                     approval_tokens: Vec::new(),
                 };
+                let request = super::HostPreflightEnvelope::from(request);
                 let result = if configured {
                     let budget =
                         super::pipe::budget::ExecutionBudget::start(Some(75), Instant::now());
@@ -70088,6 +70103,61 @@ depends_on = ["missing"]
         assert_eq!(payload["phase"], "preflight");
         assert_eq!(payload["error"]["type"], "policy-denied");
         assert_eq!(payload["error"]["recoverable"], true);
+    }
+
+    #[test]
+    fn keyed_preflight_matches_the_later_invoke_and_stops_on_a_conflict() {
+        let token = test_capability_token_arg();
+        let key = "same-effect-on-both-paths";
+        for allowed in [true, false] {
+            let mut routes = Vec::new();
+            for _ in 0..2 {
+                routes.extend([
+                    ("POST /rpc/discover".to_owned(), mock_discovery_response_json()),
+                    (
+                        "GET /rpc/introspect/fcp.github:enterprise:v1".to_owned(),
+                        mock_introspection_response_json(),
+                    ),
+                    (
+                        "POST /rpc/preflight".to_owned(),
+                        mock_preflight_response_json(allowed),
+                    ),
+                ]);
+            }
+            if allowed {
+                routes.push((
+                    "POST /rpc/invoke".to_owned(),
+                    mock_invoke_response_json(json!({"number":99})),
+                ));
+            }
+            let (host, server, log) = spawn_mock_host_sequence_with_body_log(routes);
+            for command in ["preflight", "invoke"] {
+                let (exit, response) = execute_json(&[
+                    "fwc", "--json", "--host", &host, command, "github", "issues.create",
+                    "--input", r#"{"owner":"octocat","repo":"hello-world","title":"Same"}"#,
+                    "--capability-token", &token, "--idempotency-key", key,
+                ]);
+                let expected = if allowed {
+                    CliExitCode::Success
+                } else {
+                    CliExitCode::PolicyDenied
+                };
+                assert_eq!(exit, expected.into(), "{response}");
+            }
+            server.join().unwrap();
+            let log = log.lock().unwrap();
+            assert_eq!(log.len(), if allowed { 7 } else { 6 });
+            let body = |index: usize| serde_json::from_str::<Value>(&log[index].1).unwrap();
+            let preview = body(2);
+            assert_eq!(preview["idempotency_key"], key);
+            assert_eq!(preview, body(5));
+            if allowed {
+                let invoke = body(6);
+                assert_eq!(invoke["idempotency_key"], key);
+                assert_eq!(invoke["id"], preview["request_id"]);
+                assert_eq!(invoke["input"], preview["params"]);
+            }
+        }
     }
 
     #[test]

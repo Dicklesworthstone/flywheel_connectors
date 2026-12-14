@@ -741,6 +741,28 @@ pub struct HostPreflightRequest {
     pub lease_seq: Option<u64>,
 }
 
+/// Wire representation for a live preview, including the optional key the
+/// caller will send on invocation. Unkeyed clients keep their existing wire
+/// shape and Rust struct literals. The budget-only request never sees the key.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct HostPreflightEnvelope {
+    /// Request fields remain at the top level of the RPC body.
+    #[serde(flatten)]
+    pub request: HostPreflightRequest,
+    /// Inspect retained effects without reserving an invocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+}
+
+impl From<HostPreflightRequest> for HostPreflightEnvelope {
+    fn from(request: HostPreflightRequest) -> Self {
+        Self {
+            request,
+            idempotency_key: None,
+        }
+    }
+}
+
 impl HostPreflightRequest {
     #[must_use]
     pub fn budget_request(&self) -> PreflightRequest {

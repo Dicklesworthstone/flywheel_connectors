@@ -5438,6 +5438,13 @@ response exceeded its byte allowance, or private result retention is disabled.
 Unresolved attempts and changes to the effect remain blocked. A definitive
 connector rejection or proven non-delivery can permit a matching retry.
 
+Pass `--idempotency-key` to `fwc preflight` to preview the same request ID
+and key as a direct invoke with matching input and zone. The CLI also carries
+the planned key on automatic preflights for invokes, workflow steps and undo.
+An authorized host checks retained keys before spending another rate permit.
+Preview does not reserve the key. The host checks again during admission, so
+two successful previews cannot authorize duplicate dispatches.
+
 Inspect the reported request ID and attempt number on the same host. For
 example, an owner with access to a retained local result can run the following.
 

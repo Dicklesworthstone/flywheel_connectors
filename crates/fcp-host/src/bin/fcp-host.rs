@@ -79,7 +79,7 @@ use fcp_host::{
     DiscoveryResponse, DoctorReport, DoctorRequest, DoctorService, EventAcknowledgeRequest,
     EventAcknowledgeResponse, EventPageQueryRequest, EventPageQueryResponse, EventQueryRequest,
     EventQueryResponse, GateOutcome, HostAdminStateStore, HostHealthResponse, HostHealthStatus,
-    HostPreflightRequest, HostSimulateRequest, HostSimulateResponse, IntrospectionResponse,
+    HostPreflightEnvelope, HostSimulateRequest, HostSimulateResponse, IntrospectionResponse,
     JournalQueryRequest, JournalQueryResponse, LifecycleTransitionRequest,
     LifecycleTransitionResponse, LocalPlacementController, LocalPlacementPlan,
     LocalPlacementPressureSnapshot, LocalPlacementRequest, LogQueryRequest, LogQueryResponse,
@@ -7805,7 +7805,11 @@ fn host_runtime_policy(zone_id: ZoneId) -> ZonePolicyObject {
     }
 }
 
-fn invoke_request_from_preflight(request: &HostPreflightRequest) -> HostResult<InvokeRequest> {
+#[cfg(test)]
+use fcp_host::HostPreflightRequest;
+
+fn invoke_request_from_preflight(envelope: &HostPreflightEnvelope) -> HostResult<InvokeRequest> {
+    let request = &envelope.request;
     let capability_token = request.capability_token.clone().ok_or_else(|| {
         HostError::PreflightFailed("capability token is required for live preflight".to_string())
     })?;
@@ -7829,7 +7833,7 @@ fn invoke_request_from_preflight(request: &HostPreflightRequest) -> HostResult<I
         capability_token,
         holder_proof: request.holder_proof.clone(),
         context: None,
-        idempotency_key: None,
+        idempotency_key: envelope.idempotency_key.clone(),
         lease_seq: request.lease_seq,
         deadline_ms: None,
         correlation_id: None,
@@ -9551,6 +9555,21 @@ fn recheck_admitted_holder_proof(state: &AppState, request: &InvokeRequest) -> H
     enforce_live_holder_proof(state, request, &claims)
 }
 
+// The body can ask to verify the token's subject even when the actual
+// invocation sends no X-Principal. Only the transport assertion belongs in
+// the opaque relay digest. A body hint must never change retry identity.
+#[derive(Clone, Copy, Default)]
+struct AdmissionPrincipal<'a> {
+    asserted: Option<&'a str>,
+    hint: Option<&'a str>,
+}
+
+impl<'a> From<Option<&'a str>> for AdmissionPrincipal<'a> {
+    fn from(asserted: Option<&'a str>) -> Self {
+        Self { asserted, hint: None }
+    }
+}
+
 async fn verify_live_request(
     state: &AppState,
     request: &InvokeRequest,
@@ -9559,7 +9578,7 @@ async fn verify_live_request(
     verify_live_request_for_target(
         state,
         request,
-        principal_override,
+        principal_override.into(),
         None,
         RateLimitMode::Consume,
     )
@@ -9571,7 +9590,7 @@ async fn verify_live_request(
 async fn verify_live_request_for_target(
     state: &AppState,
     request: &InvokeRequest,
-    principal_override: Option<&str>,
+    identity: AdmissionPrincipal<'_>,
     execution_target: Option<&TailscaleNodeId>,
     rate_limit_mode: RateLimitMode,
 ) -> HostResult<VerifiedLiveRequest> {
@@ -9726,12 +9745,12 @@ async fn verify_live_request_for_target(
             "capability token is missing the subject or principal_id claim required for live execution".to_string(),
         )
     })?;
-    if let Some(expected) = principal_override
-        && expected != principal
-    {
-        return Err(HostError::PreflightFailed(format!(
-            "request principal `{expected}` does not match capability token subject/principal_id `{principal}`"
-        )));
+    for expected in [identity.asserted, identity.hint].into_iter().flatten() {
+        if expected != principal {
+            return Err(HostError::PreflightFailed(format!(
+                "request principal `{expected}` does not match capability token subject/principal_id `{principal}`"
+            )));
+        }
     }
 
     verify_approval_tokens(
@@ -9777,6 +9796,15 @@ async fn verify_live_request_for_target(
         principal,
         constraint_resource_uri.as_deref(),
     )?;
+    // Inspect only after authorization. A known duplicate should not spend
+    // another rate permit. Atomic local/mesh admission still closes races.
+    if request.idempotency_key.is_some() {
+        enforce_live_holder_proof(state, request, verified_claims)?;
+        state
+            .lifecycle
+            .check_invocation_key(request, principal, identity.asserted)
+            .await?;
+    }
     if execution_target.is_none() {
         // Preflight only observes the local executor's remaining allowance.
         // Durable admission performs the atomic debit; an origin forwarding
@@ -9798,12 +9826,6 @@ async fn verify_live_request_for_target(
 
     // Membership may have changed while persisted policy or quota was awaited.
     enforce_live_holder_proof(state, request, verified_claims)?;
-    if matches!(rate_limit_mode, RateLimitMode::Inspect) && request.idempotency_key.is_some() {
-        state
-            .lifecycle
-            .check_invocation_key(request, principal, principal_override)
-            .await?;
-    }
     execution_fence.require_current()?;
 
     Ok(VerifiedLiveRequest {
@@ -9913,7 +9935,7 @@ async fn evaluate_live_preflight(
     evaluate_live_admission(
         state,
         request,
-        principal_override,
+        principal_override.into(),
         None,
         RateLimitMode::Inspect,
     )
@@ -9925,7 +9947,7 @@ async fn evaluate_live_preflight(
 async fn evaluate_live_admission(
     state: &AppState,
     request: &InvokeRequest,
-    principal_override: Option<&str>,
+    identity: AdmissionPrincipal<'_>,
     execution_target: Option<&TailscaleNodeId>,
     rate_limit_mode: RateLimitMode,
 ) -> PreflightResponse {
@@ -9943,7 +9965,7 @@ async fn evaluate_live_admission(
             connector_id: request.connector_id.clone(),
             operation: request.operation.to_string(),
             params: Some(request.input.clone()),
-            principal: principal_override.map(ToOwned::to_owned),
+            principal: identity.asserted.or(identity.hint).map(ToOwned::to_owned),
             zone_id: Some(request.zone_id.clone()),
         })
         .await;
@@ -9952,11 +9974,11 @@ async fn evaluate_live_admission(
     }
 
     let verified = match (execution_target, rate_limit_mode) {
-        (None, RateLimitMode::Consume) => {
-            verify_live_request(state, request, principal_override).await
+        (None, RateLimitMode::Consume) if identity.hint.is_none() => {
+            verify_live_request(state, request, identity.asserted).await
         }
         (target, mode) => {
-            verify_live_request_for_target(state, request, principal_override, target, mode).await
+            verify_live_request_for_target(state, request, identity, target, mode).await
         }
     };
     match verified.and_then(|verified| {
@@ -15519,7 +15541,7 @@ async fn preflight_admitted_handler(
     mesh_forward_intake::RpcJson {
         value: request,
         permit,
-    }: mesh_forward_intake::RpcJson<HostPreflightRequest>,
+    }: mesh_forward_intake::RpcJson<HostPreflightEnvelope>,
 ) -> Json<PreflightResponse> {
     // This query has no retained job owner. Keep the reservation until it
     // finishes, with the same finite admission budget as ordinary invocations.
@@ -15536,8 +15558,10 @@ async fn preflight_admitted_handler(
 async fn preflight_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(request): Json<HostPreflightRequest>,
+    Json(envelope): Json<impl Into<HostPreflightEnvelope>>,
 ) -> Json<PreflightResponse> {
+    let envelope = envelope.into();
+    let request = &envelope.request;
     let execution_fence = match state
         .lifecycle
         .connector_execution_fence(&request.connector_id)
@@ -15546,8 +15570,7 @@ async fn preflight_handler(
         Ok(fence) => fence,
         Err(error) => return Json(preflight_response_from_error(error)),
     };
-    let asserted_principal =
-        extract_principal_header(&headers).or_else(|| request.principal.clone());
+    let asserted_principal = extract_principal_header(&headers);
     if let Some(router) = state.mesh.clone() {
         let decision = match mesh_route_decision(
             &state,
@@ -15568,14 +15591,17 @@ async fn preflight_handler(
                 .await
                 .is_some()
             {
-                let invoke_request = match invoke_request_from_preflight(&request) {
+                let invoke_request = match invoke_request_from_preflight(&envelope) {
                     Ok(invoke_request) => invoke_request,
                     Err(error) => return Json(preflight_response_from_error(error)),
                 };
                 let preflight = evaluate_live_admission(
                     &state,
                     &invoke_request,
-                    asserted_principal.as_deref(),
+                    AdmissionPrincipal {
+                        asserted: asserted_principal.as_deref(),
+                        hint: request.principal.as_deref(),
+                    },
                     Some(target),
                     RateLimitMode::Inspect,
                 )
@@ -15584,7 +15610,7 @@ async fn preflight_handler(
                     return Json(preflight);
                 }
             }
-            let forwarded = match serde_json::to_string(&request) {
+            let forwarded = match serde_json::to_string(&envelope) {
                 Ok(request_json) => mesh_forward_query::<PreflightResponse>(
                     &router,
                     decision,
@@ -15608,7 +15634,7 @@ async fn preflight_handler(
             }));
         }
     }
-    let response = local_preflight(&state, &request, asserted_principal.as_deref()).await;
+    let response = local_preflight(&state, &envelope, asserted_principal.as_deref()).await;
     if let Err(error) = execution_fence.require_current() {
         return Json(preflight_response_from_error(error));
     }
@@ -15618,15 +15644,26 @@ async fn preflight_handler(
 /// Preflight evaluated against this host's own registry and policy.
 async fn local_preflight(
     state: &AppState,
-    request: &HostPreflightRequest,
+    envelope: &HostPreflightEnvelope,
     asserted_principal: Option<&str>,
 ) -> PreflightResponse {
+    let request = &envelope.request;
     let connector_id = request.connector_id.clone();
     let operation = request.operation.clone();
     let started_at = Instant::now();
-    let response = match invoke_request_from_preflight(request) {
+    let response = match invoke_request_from_preflight(envelope) {
         Ok(invoke_request) => {
-            evaluate_live_preflight(state, &invoke_request, asserted_principal).await
+            evaluate_live_admission(
+                state,
+                &invoke_request,
+                AdmissionPrincipal {
+                    asserted: asserted_principal,
+                    hint: request.principal.as_deref(),
+                },
+                None,
+                RateLimitMode::Inspect,
+            )
+            .await
         }
         Err(error) => preflight_response_from_error(error),
     };
@@ -15699,7 +15736,7 @@ async fn simulate_handler(
                 let preflight = evaluate_live_admission(
                     &state,
                     &invoke_request,
-                    asserted_principal.as_deref(),
+                    asserted_principal.as_deref().into(),
                     Some(target),
                     RateLimitMode::Inspect,
                 )
@@ -19320,7 +19357,7 @@ async fn mesh_forward_invoke_with_fence(
                 let preflight = evaluate_live_admission(
                     state,
                     request,
-                    asserted_principal,
+                    asserted_principal.into(),
                     Some(&target),
                     RateLimitMode::Consume,
                 )
@@ -20458,7 +20495,7 @@ async fn mesh_forward_admitted_handler(
         MeshForwardBody::Preflight {
             request_json,
             asserted_principal,
-        } => match serde_json::from_str::<HostPreflightRequest>(request_json) {
+        } => match serde_json::from_str::<HostPreflightEnvelope>(request_json) {
             Ok(request) => mesh_reply_body::<PreflightResponse>(Ok(local_preflight(
                 &state,
                 &request,
@@ -26867,9 +26904,13 @@ unit = {unit:?}
                         .expect("invoke response")
                     }
                     MeshForwardBody::Preflight { request_json, .. } => {
-                        let request: HostPreflightRequest =
+                        let preview: HostPreflightEnvelope =
                             serde_json::from_str(request_json).expect("forwarded preflight");
+                        let request = preview.request;
                         assert!(matches!(request.lease_seq, Some(7 | 8)));
+                        if request.lease_seq == Some(8) {
+                            assert_eq!(preview.idempotency_key.as_deref(), Some("mesh-preview"));
+                        }
                         let mut response = PreflightResponse::denied("test fixture");
                         response.allowed = true;
                         response.reason = None;
@@ -27249,7 +27290,10 @@ unit = {unit:?}
             preflight_handler(
                 State(Arc::clone(&state)),
                 HeaderMap::new(),
-                Json(current_preflight),
+                Json(HostPreflightEnvelope {
+                    request: current_preflight,
+                    idempotency_key: Some("mesh-preview".to_owned()),
+                }),
             )
             .await
             .0
