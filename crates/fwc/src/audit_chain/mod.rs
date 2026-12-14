@@ -22,6 +22,7 @@
 //! fcp audit tail --zone z:work --json
 //! ```
 
+mod checkpoint;
 pub mod types;
 
 use anyhow::{Context, Result, bail};
@@ -99,6 +100,10 @@ pub struct ChainArgs {
 pub enum ChainCommands {
     /// Summarize audit-chain quorum status.
     Status(ChainStatusArgs),
+    /// Witness the current tip of an independently retained invoke journal.
+    Attest(checkpoint::AttestArgs),
+    /// Verify detached witnesses against the current journal and emit a signed ChainHead.
+    Assemble(checkpoint::AssembleArgs),
 }
 
 /// Arguments for `fwc audit chain status`.
@@ -329,6 +334,8 @@ pub fn run_with_host(args: AuditArgs, explicit_host: Option<&str>) -> Result<()>
 fn run_chain(args: &ChainArgs, explicit_host: Option<&str>) -> Result<()> {
     match &args.command {
         ChainCommands::Status(status_args) => run_chain_status(status_args, explicit_host),
+        ChainCommands::Attest(args) => checkpoint::attest(args),
+        ChainCommands::Assemble(args) => checkpoint::assemble(args),
     }
 }
 
