@@ -20108,6 +20108,7 @@ fn mesh_query_response_bindings(
         | MeshForwardBody::Cancel { .. }
         | MeshForwardBody::ConnectorStateExport { .. }
         | MeshForwardBody::ConnectorStateDiscover { .. }
+        | MeshForwardBody::PolicyBundleStatus { .. }
         | MeshForwardBody::StreamOpen { .. }
         | MeshForwardBody::StreamPoll { .. }
         | MeshForwardBody::StreamAck { .. }
@@ -20380,6 +20381,12 @@ async fn mesh_forward_admitted_handler(
         }
         MeshForwardBody::ConnectorStateDiscover { request_json } => {
             connector_state_transfer::discover_reply(&state, &router, &envelope, request_json).await
+        }
+        MeshForwardBody::PolicyBundleStatus { request_json } => {
+            match router.policy_bundle_status_for_peer(&envelope, request_json).await {
+                Ok(wire) => (StatusCode::OK.as_u16(), wire),
+                Err(error) => mesh_reply_body::<()>(Err(map_host_error(error))),
+            }
         }
         MeshForwardBody::StreamOpen { request_json }
         | MeshForwardBody::StreamPoll { request_json }

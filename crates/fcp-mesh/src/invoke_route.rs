@@ -513,6 +513,12 @@ pub enum MeshForwardBody {
         /// Exact JSON-encoded bounded discovery request signed by the origin.
         request_json: String,
     },
+    /// Request a nonce-bound proof of a zone's applied owner-signed bundle.
+    /// An explicit peer grant is required independently of mesh membership.
+    PolicyBundleStatus {
+        /// Version and zone, without any expected bundle digest.
+        request_json: String,
+    },
     /// Open or resume a durable event consumer on an explicitly pinned executor.
     /// The executor independently verifies the event capability and ownership.
     StreamOpen {
@@ -553,6 +559,7 @@ impl MeshForwardBody {
             Self::SelfCheck { .. } => "self_check",
             Self::ConnectorStateExport { .. } => "connector_state_export",
             Self::ConnectorStateDiscover { .. } => "connector_state_discover",
+            Self::PolicyBundleStatus { .. } => "policy_bundle_status",
             Self::StreamOpen { .. } => "stream_open",
             Self::StreamPoll { .. } => "stream_poll",
             Self::StreamAck { .. } => "stream_ack",
@@ -613,6 +620,7 @@ impl MeshForwardBody {
             }
             Self::ConnectorStateExport { request_json }
             | Self::ConnectorStateDiscover { request_json }
+            | Self::PolicyBundleStatus { request_json }
             | Self::StreamOpen { request_json }
             | Self::StreamPoll { request_json }
             | Self::StreamAck { request_json }
@@ -656,6 +664,7 @@ impl MeshForwardBody {
             Self::Cancel { request_json, .. }
             | Self::ConnectorStateExport { request_json }
             | Self::ConnectorStateDiscover { request_json }
+            | Self::PolicyBundleStatus { request_json }
             | Self::StreamOpen { request_json }
             | Self::StreamPoll { request_json }
             | Self::StreamAck { request_json }
@@ -684,6 +693,7 @@ impl MeshForwardBody {
         }
         let limit = match self {
             Self::Cancel { .. } => MAX_MESH_CANCELLATION_BODY_BYTES,
+            Self::PolicyBundleStatus { .. } => 1024,
             Self::StreamOpen { .. }
             | Self::StreamPoll { .. }
             | Self::StreamAck { .. }
@@ -2098,6 +2108,43 @@ mod tests {
                     request_json: "x".repeat(MAX_MESH_FORWARD_BODY_BYTES + 1),
                 },
             ),
+            Err(MeshForwardError::BodyTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn policy_proofs_bind_the_zone_and_method_before_dispatch() {
+        let mesh = Mesh::new(&["node-a", "node-b"]);
+        let sign = |request_json| {
+            MeshForwardEnvelope::sign(
+                mesh.key("node-a"),
+                node("node-a"),
+                node("node-b"),
+                NOW,
+                MeshForwardBody::PolicyBundleStatus { request_json },
+            )
+        };
+        let wire = r#"{"version":1,"zone_id":"z:work"}"#;
+        let envelope = sign(wire.into()).unwrap();
+        let directory = mesh.directory("node-b");
+        envelope.verify(&directory, NOW, 30_000).unwrap();
+        for body in [
+            MeshForwardBody::PolicyBundleStatus {
+                request_json: wire.replace("z:work", "z:home"),
+            },
+            MeshForwardBody::ConnectorStateDiscover {
+                request_json: wire.into(),
+            },
+        ] {
+            let mut changed = envelope.clone();
+            changed.body = body;
+            assert!(matches!(
+                changed.verify(&directory, NOW, 30_000),
+                Err(MeshForwardError::SignatureInvalid { .. })
+            ));
+        }
+        assert!(matches!(
+            sign("x".repeat(1025)),
             Err(MeshForwardError::BodyTooLarge { .. })
         ));
     }

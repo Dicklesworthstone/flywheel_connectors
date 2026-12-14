@@ -87,6 +87,8 @@ mod directory;
 mod discovery;
 mod inbound;
 mod inventory;
+/// Bilateral, challenge-bound proofs of signed policy bundle custody.
+pub mod policy_evidence;
 mod artifact_placement;
 
 use inbound::InboundReplayWorker;
@@ -481,6 +483,8 @@ impl MeshForwardFailure {
 pub struct MeshRouter {
     /// Optional per-zone signer pins and signed checkpoint feeds.
     pub audit_evidence: Option<Arc<audit_evidence::AuditEvidence>>,
+    /// Optional pinned owners, local policy state and peer grants.
+    pub policy_evidence: Option<Arc<policy_evidence::PolicyEvidence>>,
     // Static configuration and immutable local identity. Signed deployments
     // use the live directory guard for every routing/authentication decision.
     directory: Arc<MeshPeerDirectory>,
@@ -572,6 +576,7 @@ impl MeshRouter {
             })?;
         Ok(Self {
             audit_evidence: None,
+            policy_evidence: None,
             directory: Arc::new(directory),
             empty_directory: Arc::new(empty_directory),
             signing_key: settings.signing_key,
@@ -633,6 +638,12 @@ impl MeshRouter {
                 HostError::InvalidFilter("audit witnesses require a configured mesh".into())
             })?;
             mesh.audit_evidence = Some(Arc::new(audit));
+        }
+        if let Some(policy) = policy_evidence::PolicyEvidence::from_env()? {
+            let mesh = router.as_mut().ok_or_else(|| {
+                HostError::InvalidFilter("policy comparisons require a configured mesh".into())
+            })?;
+            mesh.policy_evidence = Some(Arc::new(policy));
         }
         Ok(router)
     }
@@ -1213,6 +1224,7 @@ impl MeshRouter {
             | MeshForwardBody::Simulate { .. }
             | MeshForwardBody::ConnectorStateExport { .. }
             | MeshForwardBody::ConnectorStateDiscover { .. }
+            | MeshForwardBody::PolicyBundleStatus { .. }
             | MeshForwardBody::StreamOpen { .. }
             | MeshForwardBody::StreamPoll { .. }
             | MeshForwardBody::StreamAck { .. }
@@ -2511,6 +2523,9 @@ mod tests {
                 request_json: request_json.to_owned(),
             },
             MeshForwardBody::ConnectorStateDiscover {
+                request_json: request_json.to_owned(),
+            },
+            MeshForwardBody::PolicyBundleStatus {
                 request_json: request_json.to_owned(),
             },
             MeshForwardBody::StreamOpen {
