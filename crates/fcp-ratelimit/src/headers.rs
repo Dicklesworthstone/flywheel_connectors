@@ -54,10 +54,13 @@ impl RateLimitHeaders {
             .or_else(|| parse_header_u64(headers, "x-rate-limit-reset"))
             .or_else(|| parse_header_u64(headers, "ratelimit-reset"));
 
-        // Retry-After header
-        if let Some(retry) = header_value(headers, "retry-after") {
-            result.retry_after = parse_retry_after(retry);
-        }
+        // A string-keyed map may retain multiple spellings of this field.
+        // Never let iteration order or a malformed duplicate shorten the wait.
+        result.retry_after = headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+            .filter_map(|(_, value)| parse_retry_after(value))
+            .max();
 
         result
     }
@@ -172,21 +175,24 @@ impl RateLimitHeaders {
         // Reset times
         if let Some(reset_requests) = header_value(headers, "x-ratelimit-reset-requests") {
             if let Some(duration) = parse_duration_string(reset_requests) {
-                result.reset_seconds = Some(duration.as_secs());
+                let reset_seconds = reset_seconds_ceil(duration);
+                result.reset_seconds = Some(reset_seconds);
                 result.provider_info.insert(
                     "reset_requests_seconds".to_string(),
-                    duration.as_secs().to_string(),
+                    reset_seconds.to_string(),
                 );
             }
         }
         if let Some(reset_tokens) = header_value(headers, "x-ratelimit-reset-tokens") {
             if let Some(duration) = parse_duration_string(reset_tokens) {
-                let reset_seconds = duration.as_secs();
+                let reset_seconds = reset_seconds_ceil(duration);
                 result.provider_info.insert(
                     "reset_tokens_seconds".to_string(),
                     reset_seconds.to_string(),
                 );
-                if result.reset_seconds.is_none() || remaining_tokens == Some(0) {
+                if remaining_tokens == Some(0) && result.remaining == Some(0) {
+                    result.reset_seconds = result.reset_seconds.max(Some(reset_seconds));
+                } else if result.reset_seconds.is_none() || remaining_tokens == Some(0) {
                     result.reset_seconds = Some(reset_seconds);
                 }
             }
@@ -255,7 +261,12 @@ impl RateLimitHeaders {
     /// Check if rate limited.
     #[must_use]
     pub fn is_limited(&self) -> bool {
-        self.remaining == Some(0) || self.retry_after.is_some()
+        self.remaining == Some(0)
+            || self.retry_after.is_some()
+            || self
+                .provider_info
+                .get("remaining_tokens")
+                .is_some_and(|n| n == "0")
     }
 }
 
@@ -270,10 +281,8 @@ fn header_value<'a>(headers: &'a HashMap<String, String>, key: &str) -> Option<&
 
 fn parse_retry_after(value: &str) -> Option<Duration> {
     let value = value.trim();
-    if let Ok(seconds) = value.parse::<u128>() {
-        return Some(Duration::from_secs(
-            u64::try_from(seconds).unwrap_or(u64::MAX),
-        ));
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Some(Duration::from_secs(value.parse().unwrap_or(u64::MAX)));
     }
 
     let retry_at = chrono::DateTime::parse_from_rfc2822(value).ok()?;
@@ -285,6 +294,12 @@ fn parse_retry_after(value: &str) -> Option<Duration> {
     } else {
         Some(wait.to_std().unwrap_or(Duration::from_secs(u64::MAX)))
     }
+}
+
+fn reset_seconds_ceil(duration: Duration) -> u64 {
+    duration
+        .as_secs()
+        .saturating_add(u64::from(duration.subsec_nanos() != 0))
 }
 
 /// Helper to parse a header as u32.
@@ -468,6 +483,24 @@ mod tests {
 
         assert_eq!(parsed.retry_after, Some(Duration::from_secs(30)));
         assert!(parsed.is_limited());
+    }
+
+    #[test]
+    fn retry_after_preserves_longest_valid_header_even_on_overflow() {
+        let mut headers = HashMap::from([
+            ("retry-after".to_string(), "0".to_string()),
+            ("Retry-After".to_string(), " 17 ".to_string()),
+            ("RETRY-AFTER".to_string(), "invalid".to_string()),
+        ]);
+        assert_eq!(
+            Provider::Standard.parse_headers(&headers).suggested_wait(),
+            Some(Duration::from_secs(17))
+        );
+        headers.insert("RETRY-AFTER".to_string(), "9".repeat(100));
+        assert_eq!(
+            Provider::GitHub.parse_headers(&headers).suggested_wait(),
+            Some(Duration::from_secs(u64::MAX))
+        );
     }
 
     #[test]
@@ -688,7 +721,34 @@ mod tests {
         );
 
         let parsed = RateLimitHeaders::parse_openai(&headers);
-        assert_eq!(parsed.reset_seconds, Some(0)); // 500ms rounds to 0 seconds
+        assert_eq!(parsed.suggested_wait(), Some(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn openai_exhausted_quotas_preserve_the_longest_reset() {
+        let mut headers = HashMap::from([
+            (
+                "x-ratelimit-remaining-requests".to_string(),
+                "0".to_string(),
+            ),
+            ("x-ratelimit-remaining-tokens".to_string(), "0".to_string()),
+            (
+                "x-ratelimit-reset-requests".to_string(),
+                "12.1s".to_string(),
+            ),
+            ("x-ratelimit-reset-tokens".to_string(), "500ms".to_string()),
+        ]);
+        let both = Provider::OpenAI.parse_headers(&headers);
+        assert!(both.is_limited());
+        assert_eq!(both.suggested_wait(), Some(Duration::from_secs(13)));
+
+        headers.insert(
+            "x-ratelimit-remaining-requests".to_string(),
+            "3".to_string(),
+        );
+        let tokens = Provider::OpenAI.parse_headers(&headers);
+        assert!(tokens.is_limited());
+        assert_eq!(tokens.suggested_wait(), Some(Duration::from_secs(1)));
     }
 
     #[test]

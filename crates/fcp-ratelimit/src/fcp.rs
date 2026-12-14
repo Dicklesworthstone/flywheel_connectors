@@ -127,7 +127,7 @@ impl EnforcementOutcome {
         let retry_after_ms = self
             .backpressure
             .retry_after_ms
-            .or_else(|| self.violation.as_ref().map(|v| v.retry_after_ms))
+            .max(self.violation.as_ref().map(|v| v.retry_after_ms))
             .unwrap_or(0);
 
         Some(fcp_core::FcpError::RateLimited {
@@ -313,7 +313,7 @@ fn backpressure_from_state(
 
     let retry_after_ms = match level {
         fcp_core::BackpressureLevel::SoftLimit | fcp_core::BackpressureLevel::HardLimit => {
-            Some(duration_to_retry_after_ms(state.reset_after))
+            Some(fcp_core::duration_to_retry_after_ms(state.reset_after))
         }
         fcp_core::BackpressureLevel::Normal | fcp_core::BackpressureLevel::Warning => None,
     };
@@ -323,19 +323,6 @@ fn backpressure_from_state(
         utilization_bps,
         retry_after_ms,
     }
-}
-
-fn duration_to_retry_after_ms(duration: Duration) -> u64 {
-    if duration.is_zero() {
-        return 0;
-    }
-
-    let millis = duration.as_millis();
-    if millis > 0 {
-        return u64::try_from(millis).unwrap_or(u64::MAX);
-    }
-
-    1
 }
 
 fn utilization_bps(limit: u32, remaining: u32) -> u16 {
@@ -517,7 +504,7 @@ mod tests {
     }
 
     #[test]
-    fn as_rate_limited_error_prefers_backpressure_retry_after() {
+    fn as_rate_limited_error_preserves_longer_of_both_minimums() {
         let state = RateLimitState {
             limit: 100,
             remaining: 0,
@@ -537,18 +524,17 @@ mod tests {
             retry_after_ms: 10,
         });
 
-        let out = EnforcementOutcome {
+        let mut out = EnforcementOutcome {
             allowed: false,
             state,
             backpressure,
             violation: Some(violation),
         };
 
-        let err = out.as_rate_limited_error().unwrap();
-        if let fcp_core::FcpError::RateLimited { retry_after_ms, .. } = err {
-            assert_eq!(retry_after_ms, 700);
-        } else {
-            panic!("expected rate limited error");
+        for (pressure, minimum) in [(700, 700), (0, 10), (1, 10)] {
+            out.backpressure.retry_after_ms = Some(pressure);
+            let err = out.as_rate_limited_error().unwrap();
+            assert_eq!(err.to_response().retry_after_ms, Some(minimum));
         }
     }
 
@@ -598,7 +584,7 @@ mod tests {
 
     #[test]
     fn backpressure_rounds_submillisecond_retry_after_up() {
-        let state = RateLimitState {
+        let mut state = RateLimitState {
             limit: 100,
             remaining: 0,
             reset_after: Duration::from_nanos(1),
@@ -608,6 +594,10 @@ mod tests {
         let signal = backpressure_from_state(&state, BackpressureThresholds::standard());
         assert_eq!(signal.level, fcp_core::BackpressureLevel::HardLimit);
         assert_eq!(signal.retry_after_ms, Some(1));
+
+        state.reset_after += Duration::from_millis(500);
+        let signal = backpressure_from_state(&state, BackpressureThresholds::standard());
+        assert_eq!(signal.retry_after_ms, Some(501));
     }
 
     #[fcp_async_core::runtime::test]

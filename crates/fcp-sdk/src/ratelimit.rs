@@ -458,7 +458,7 @@ impl PoolState {
             0
         } else {
             let remaining = window.checked_sub(elapsed).unwrap_or(Duration::ZERO);
-            u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX)
+            fcp_core::duration_to_retry_after_ms(remaining)
         }
     }
 
@@ -647,15 +647,16 @@ impl RateLimitTracker {
                 }
             }
 
-            // Phase 1: Check capacity (all-or-nothing)
-            for pool_id in pool_ids {
-                if let Some(pool_state) = pools.get_mut(pool_id) {
-                    if let Err(err) = pool_state.check_consume(amount) {
-                        if !err.is_soft() {
-                            return Some(err);
-                        }
-                    }
-                }
+            // A retry needs capacity in every hard pool. Report the longest
+            // minimum wait, independent of the declaration order, before
+            // consuming anything from any pool.
+            let denial = pool_ids
+                .iter()
+                .filter_map(|id| pools.get_mut(id)?.check_consume(amount).err())
+                .filter(|err| !err.is_soft())
+                .max_by_key(|err| err.retry_after_ms);
+            if denial.is_some() {
+                return denial;
             }
 
             // Phase 2: Consume
@@ -1406,6 +1407,38 @@ mod tests {
         let status = tracker.pool_status("loose").unwrap();
         // Since the 3rd operation failed on 'tight', 'loose' should not be consumed for the 3rd time
         assert_eq!(status.remaining, 98); // 100 - 2, not 97!
+    }
+
+    #[test]
+    fn tracker_rejects_for_longest_exhausted_hard_pool_without_charging_others() {
+        let advisory = RateLimitPoolBuilder::new("advisory")
+            .requests(1)
+            .window_secs(3600)
+            .enforcement(RateLimitEnforcement::Advisory)
+            .build();
+        let decls = RateLimitDeclarations {
+            limits: vec![
+                test_pool("short", 1, 60),
+                test_pool("long", 1, 600),
+                test_pool("available", 10, 60),
+                advisory,
+            ],
+            tool_pool_map: HashMap::from([(
+                "op".to_string(),
+                vec![
+                    "short".into(),
+                    "long".into(),
+                    "available".into(),
+                    "advisory".into(),
+                ],
+            )]),
+        };
+        let tracker = RateLimitTracker::from_declarations_with_store(&decls, None);
+        assert!(tracker.try_consume("op", 1).is_none());
+        let err = tracker.try_consume("op", 1).unwrap();
+        assert_eq!(err.pool_id, "long");
+        assert!(err.into_fcp_error().retry_after().unwrap() > Duration::from_secs(60));
+        assert_eq!(tracker.pool_status("available").unwrap().remaining, 9);
     }
 
     // ---- Pool status window_seconds ----

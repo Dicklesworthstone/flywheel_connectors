@@ -187,6 +187,13 @@ pub enum FcpError {
     Internal { message: String },
 }
 
+/// Convert a minimum wait to wire milliseconds, rounding up so the receiver
+/// cannot retry early. Saturate at the largest representable wire delay.
+#[must_use]
+pub fn duration_to_retry_after_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
+}
+
 mod optional_duration_millis {
     use serde::{Deserialize, Deserializer, Serializer};
     use std::time::Duration;
@@ -197,7 +204,7 @@ mod optional_duration_millis {
         S: Serializer,
     {
         match duration {
-            Some(d) => serializer.serialize_some(&u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            Some(d) => serializer.serialize_some(&super::duration_to_retry_after_ms(*d)),
             None => serializer.serialize_none(),
         }
     }
@@ -730,9 +737,7 @@ impl FcpError {
             code,
             message: self.to_string(),
             retryable: self.is_retryable(),
-            retry_after_ms: self
-                .retry_after()
-                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            retry_after_ms: self.retry_after().map(duration_to_retry_after_ms),
             details: self.details(),
             ai_recovery_hint: ai_hint,
         }
@@ -1972,6 +1977,33 @@ mod tests {
         let json = serde_json::to_string(&err).unwrap();
         let back: FcpError = serde_json::from_str(&json).unwrap();
         assert_eq!(err.to_string(), back.to_string());
+    }
+
+    #[test]
+    fn external_retry_minimum_survives_both_wire_formats() {
+        for (delay, expected_ms) in [
+            (Duration::ZERO, 0),
+            (Duration::from_nanos(1), 1),
+            (Duration::from_millis(42), 42),
+            (Duration::from_millis(42) + Duration::from_nanos(1), 43),
+            (Duration::MAX, u64::MAX),
+        ] {
+            let err = FcpError::External {
+                service: "api".into(),
+                message: "unavailable".into(),
+                status_code: Some(503),
+                retryable: true,
+                retry_after: Some(delay),
+            };
+            assert_eq!(err.to_response().retry_after_ms, Some(expected_ms));
+            let wire = serde_json::to_vec(&err).unwrap();
+            let received: FcpError = serde_json::from_slice(&wire).unwrap();
+            assert_eq!(
+                received.retry_after(),
+                Some(Duration::from_millis(expected_ms))
+            );
+            assert_eq!(received.to_response().retry_after_ms, Some(expected_ms));
+        }
     }
 
     #[test]

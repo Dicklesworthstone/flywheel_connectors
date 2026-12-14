@@ -26,6 +26,8 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::time::Duration;
 
+use fcp_core::duration_to_retry_after_ms as duration_to_ms;
+
 use crate::FcpError;
 use crate::formatting::{ErrorClass, classify_error_message};
 
@@ -58,6 +60,8 @@ pub enum RetryDecision {
     Immediate,
     /// Retry with exponential backoff (policy-controlled).
     Backoff,
+    /// Apply exponential backoff and honor the provider's minimum wait.
+    BackoffWithMinimum(Duration),
     /// Retry after an explicit delay.
     After(Duration),
     /// Do not retry.
@@ -75,7 +79,7 @@ impl RetryDecision {
     #[must_use]
     pub const fn retry_after(self) -> Option<Duration> {
         match self {
-            Self::After(delay) => Some(delay),
+            Self::After(delay) | Self::BackoffWithMinimum(delay) => Some(delay),
             _ => None,
         }
     }
@@ -221,15 +225,14 @@ impl RetryPolicy {
         let ceiling = Duration::from_millis(self.max_backoff_ms).max(floor);
         let mut delay = match decision {
             RetryDecision::Terminal => return None,
-            RetryDecision::Immediate => Duration::ZERO,
-            RetryDecision::After(delay) => delay.max(floor),
-            RetryDecision::Backoff => {
+            RetryDecision::Immediate | RetryDecision::After(_) => Duration::ZERO,
+            RetryDecision::Backoff | RetryDecision::BackoffWithMinimum(_) => {
                 let jitter = pseudo_random_jitter(attempt);
                 Duration::from_millis(self.compute_backoff_with_jitter_ms(attempt, jitter))
             }
         };
 
-        if let Some(hint) = retry_after_hint {
+        if let Some(hint) = retry_after_hint.max(decision.retry_after()) {
             // Even a zero server hint must not turn rate limiting into a busy loop.
             delay = delay.max(hint).max(floor);
         }
@@ -258,12 +261,15 @@ pub fn default_rate_limit_retry_after() -> Duration {
     Duration::from_secs(env_or("FCP_SDK_RATE_LIMIT_RETRY_AFTER_SECS", 30))
 }
 
-/// Classify an HTTP status code into a retry decision.
+/// Classify an HTTP status code into a retry decision. A retryable decision
+/// carries the provider minimum even when the caller keeps only the decision.
 #[must_use]
 pub fn decision_from_http_status(status: u16, retry_after: Option<Duration>) -> RetryDecision {
     match status {
         429 => RetryDecision::After(retry_after.unwrap_or_else(default_rate_limit_retry_after)),
-        408 | 425 | 500..=599 => RetryDecision::Backoff,
+        408 | 425 | 500..=599 => {
+            retry_after.map_or(RetryDecision::Backoff, RetryDecision::BackoffWithMinimum)
+        }
         _ => RetryDecision::Terminal,
     }
 }
@@ -288,7 +294,10 @@ pub fn map_external_error(
     let service = service.into();
     let message = message.into();
     let decision = status_code.map_or_else(
-        || decision_from_error_message(&message),
+        || match (decision_from_error_message(&message), retry_after) {
+            (RetryDecision::Backoff, Some(hint)) => RetryDecision::BackoffWithMinimum(hint),
+            (decision, _) => decision,
+        },
         |code| decision_from_http_status(code, retry_after),
     );
 
@@ -309,10 +318,6 @@ pub fn map_external_error(
     };
 
     (decision, fcp_error)
-}
-
-fn duration_to_ms(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
@@ -1080,7 +1085,7 @@ mod tests {
 
     #[test]
     fn duration_to_ms_sub_millisecond() {
-        assert_eq!(duration_to_ms(Duration::from_micros(500)), 0);
+        assert_eq!(duration_to_ms(Duration::from_micros(500)), 1);
     }
 
     #[test]
@@ -1478,10 +1483,9 @@ mod tests {
     // ── NEW: duration_to_ms precision ──────────────────────────────────
 
     #[test]
-    fn duration_to_ms_nanos_truncated() {
-        // 1ms + 999_999ns = just under 2ms, should truncate to 1
+    fn duration_to_ms_rounds_fractional_minimum_up() {
         let d = Duration::from_millis(1) + Duration::from_nanos(999_999);
-        assert_eq!(duration_to_ms(d), 1);
+        assert_eq!(duration_to_ms(d), 2);
     }
 
     #[test]

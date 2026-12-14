@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use fcp_async_core::http::{HttpClientError, StatusCode};
-use fcp_prelude::FcpError;
+use fcp_prelude::{FcpError, duration_to_retry_after_ms};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -376,16 +376,8 @@ impl GraphqlClientError {
                 retry_after,
             } => {
                 if *status == StatusCode::TOO_MANY_REQUESTS {
-                    if let Some(duration) = retry_after {
-                        let retry_after_ms =
-                            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
-                        return FcpError::RateLimited {
-                            retry_after_ms,
-                            violation: None,
-                        };
-                    }
                     return FcpError::RateLimited {
-                        retry_after_ms: 1000,
+                        retry_after_ms: retry_after.map_or(1000, duration_to_retry_after_ms),
                         violation: None,
                     };
                 }
@@ -815,6 +807,23 @@ mod tests {
                 assert_eq!(retry_after_ms, 30_000);
             }
             other => panic!("expected RateLimited, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn http_status_provider_minimum_survives_wire_conversion() {
+        for status in [
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            let error = GraphqlClientError::HttpStatus {
+                status,
+                body: String::new(),
+                retry_after: Some(Duration::from_millis(250) + Duration::from_nanos(1)),
+            };
+            let response = error.to_fcp_error("api").to_response();
+            assert!(response.retryable);
+            assert_eq!(response.retry_after_ms, Some(251));
         }
     }
 
