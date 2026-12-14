@@ -537,8 +537,8 @@ impl RunCheckpoint {
     }
 
     /// Original preflight refusals, uncertain outcomes and unattempted suffix
-    /// records removed from the resumable prefix. Their bytes remain retained
-    /// in the checksummed checkpoint when continuation is durably reserved.
+    /// records removed from the resumable prefix. The checksummed checkpoint
+    /// retains them when a continuation or output recovery is committed.
     #[must_use]
     pub fn retained_step_results(&self) -> &[Value] {
         &self.state.retained_step_results
@@ -739,6 +739,14 @@ impl RunCheckpoint {
             recovered_at,
         };
         let mut next = self.next_state(self.state.remaining_ms, now, false)?;
+        // Earlier executors persisted missing-output blocks as if the run had
+        // ended. Only a verified result transfer may reopen that suffix. Save
+        // the original records and the recovered response in one transaction.
+        if let Some(index) = stranded_output_index(&self.state)? {
+            let archived = next.snapshot.step_results.split_off(index);
+            next.retained_step_results.extend(archived);
+            next.completed = false;
+        }
         let step = next
             .snapshot
             .step_results
@@ -872,7 +880,7 @@ impl RunCheckpoint {
             return Ok(true);
         }
         if self.reconciliation_target()?.is_some()
-            || self.state.snapshot.step_results.len() != self.state.binding.execution_order.len()
+            || self.confirmed_steps() != self.state.binding.execution_order.len()
         {
             return Ok(false);
         }
@@ -1303,7 +1311,116 @@ fn uncertain_record(record: &Value) -> bool {
         && record["response"].is_null()
 }
 
+/// A legacy resume could persist a missing-output block and then propagate it
+/// to success dependents. Accept only the executor's non-dispatch shapes.
+fn output_block_record(binding: &RunBinding, record: &Value) -> bool {
+    if record["status"] != "blocked"
+        || record["invoke_attempted"] != false
+        || record.get("attempted").is_some_and(|value| value != false)
+        || !record.as_object().is_some_and(|fields| {
+            fields.keys().all(|key| {
+                matches!(
+                    key.as_str(),
+                    "id" | "operation"
+                        | "connector"
+                        | "status"
+                        | "reason"
+                        | "depends_on"
+                        | "missing_outputs"
+                        | "blocked_by"
+                        | "attempted"
+                        | "invoke_attempted"
+                        | "notes"
+                        | "trigger"
+                )
+            })
+        })
+    {
+        return false;
+    }
+    let Some(id) = record["id"].as_str() else {
+        return false;
+    };
+    if let Some(policy) = binding.step_policies.get(id)
+        && (serde_json::to_value(&policy.depends_on).ok().as_ref() != Some(&record["depends_on"])
+            || serde_json::to_value(&policy.trigger).ok().as_ref() != Some(&record["trigger"]))
+    {
+        return false;
+    }
+    match record["reason"].as_str() {
+        Some("missing-dependency-output") => {
+            record.get("blocked_by").is_none()
+                && record["missing_outputs"]
+                    .as_array()
+                    .is_some_and(|ids| !ids.is_empty() && ids.iter().all(Value::is_string))
+        }
+        Some("dependency-failed") => {
+            record.get("missing_outputs").is_none()
+                && dependency_block_record(binding, record)
+                && record["blocked_by"]
+                    .as_array()
+                    .is_some_and(|ids| !ids.is_empty() && ids.iter().all(Value::is_string))
+        }
+        _ => false,
+    }
+}
+
+/// Identify a suffix that can be archived on output recovery. An attempted
+/// independent step after the first block prevents rewinding even if it failed.
+fn stranded_output_index(state: &CheckpointState) -> Result<Option<usize>> {
+    let records = &state.snapshot.step_results;
+    let Some(index) = records
+        .iter()
+        .position(|record| !confirmed_record(&state.binding, record))
+    else {
+        return Ok(None);
+    };
+    if records[index]["reason"] != "missing-dependency-output" {
+        return Ok(None);
+    }
+    let missing = records[..index]
+        .iter()
+        .filter(|record| record["status"] == "reconciled" && record["output_available"] == false)
+        .map(|record| &record["id"])
+        .collect::<Vec<_>>();
+    ensure!(
+        !missing.is_empty()
+            && missing.iter().all(|id| {
+                id.as_str()
+                    .and_then(|id| state.invocation_journal.get(id))
+                    .is_some_and(|entry| {
+                        entry.completion.is_some() && entry.output_recovery.is_none()
+                    })
+            })
+            && state.pending.is_none()
+            && state.binding.execution_order[index..]
+                .iter()
+                .all(|id| !state.invocation_journal.contains_key(id)),
+        "workflow output block lacks confirmed missing data or has a dispatch reservation"
+    );
+    let expected = serde_json::to_value(missing)?;
+    let mut blocked = BTreeSet::new();
+    for record in &records[index..] {
+        ensure!(
+            output_block_record(&state.binding, record)
+                && (record["missing_outputs"] == expected
+                    || record["blocked_by"].as_array().is_some_and(|ids| {
+                        ids.iter()
+                            .all(|id| id.as_str().is_some_and(|id| blocked.contains(id)))
+                    })),
+            "workflow output block has unrelated or attempted downstream work"
+        );
+        blocked.insert(record["id"].as_str().context("missing workflow step id")?);
+    }
+    Ok(Some(index))
+}
+
 fn reconciliation_index(state: &CheckpointState) -> Result<Option<usize>> {
+    if stranded_output_index(state)?.is_some() {
+        // The earlier step already has a confirmed attempt. Only its private
+        // result is missing; never look up or retry the blocked consumer.
+        return Ok(None);
+    }
     for (index, record) in state.snapshot.step_results.iter().enumerate() {
         if confirmed_record(&state.binding, record) {
             continue;
@@ -1515,7 +1632,8 @@ fn validate_reconciliation_state(state: &CheckpointState) -> Result<()> {
                 .is_some_and(|id| { state.binding.execution_order.iter().any(|step| step == id) })
                 && (uncertain_record(record)
                     || unattempted_stopped_record(record)
-                    || retryable_preflight_refusal(record)),
+                    || retryable_preflight_refusal(record)
+                    || output_block_record(&state.binding, record)),
             "workflow retained continuation or reconciliation evidence is invalid"
         );
     }
@@ -3459,6 +3577,197 @@ mod tests {
             response_digest: digest.finalize().to_hex().to_string(),
             response,
         }
+    }
+
+    fn legacy_output_block(id: &str) -> Value {
+        json!({
+            "id": id, "operation": "github.create_issue", "status": "blocked",
+            "reason": "missing-dependency-output", "depends_on": ["fetch"],
+            "missing_outputs": ["fetch"], "invoke_attempted": false,
+            "notes": ["No output was available."],
+        })
+    }
+
+    #[test]
+    fn legacy_output_blocks_are_archived_only_with_verified_result_transfer() {
+        for command in ["pipeline", "recipe"] {
+            let directory = TempDir::new().unwrap();
+            let mut binding = RunBinding::new(
+                command,
+                &json!({"plan":"recover-blocked-consumer"}),
+                "http://127.0.0.1:8787",
+                "z:work",
+                &["fetch", "notify", "confirm"].map(str::to_owned),
+            )
+            .unwrap();
+            for (id, dependency) in [
+                ("fetch", None),
+                ("notify", Some("fetch")),
+                ("confirm", Some("notify")),
+            ] {
+                binding.step_policies.insert(
+                    id.to_owned(),
+                    StepPolicy {
+                        on_error: super::super::PipelineErrorPolicy::Abort,
+                        depends_on: dependency.into_iter().map(str::to_owned).collect(),
+                        trigger: None,
+                    },
+                );
+            }
+            let path = directory.path().join("run.json");
+            let mut checkpoint = RunCheckpoint::create_at(
+                &path,
+                binding.clone(),
+                "original".to_owned(),
+                Some(1_000),
+                START,
+            )
+            .unwrap();
+            let invocation = bind_pending(&mut checkpoint, "fetch");
+            let observation = local_observation(&invocation);
+            let mut original = vec![unknown("fetch"), stopped("notify"), stopped("confirm")];
+            checkpoint
+                .save_snapshot_at(&original, &BTreeMap::new(), Some(600), true, START + 400)
+                .unwrap();
+            checkpoint
+                .reconcile_observation_at(&invocation.host, &observation, START + 500)
+                .unwrap();
+            let mut records = checkpoint.snapshot().step_results.clone();
+            records.push(legacy_output_block("notify"));
+            records.push(json!({
+                "id":"confirm", "operation":"github.create_issue", "status":"blocked",
+                "reason":"dependency-failed", "blocked_by":["notify"], "depends_on":["notify"],
+                "attempted":false, "invoke_attempted":false,
+            }));
+            checkpoint
+                .save_snapshot_at(&records, &BTreeMap::new(), Some(450), true, START + 550)
+                .unwrap();
+            drop(checkpoint);
+
+            let before = fs::read(&path).unwrap();
+            assert!(RunCheckpoint::resume_at(&path, &binding, START + 560).is_err());
+            let mut checkpoint = RunCheckpoint::open_for_reconciliation(&path).unwrap();
+            assert!(checkpoint.reconciliation_target().unwrap().is_none());
+            assert!(!checkpoint.finish_reconciliation_at(START + 570).unwrap());
+            assert_eq!(checkpoint.retained_step_results(), original);
+            let actual = retained_output(&observation, json!({"title":"actual"}));
+            let mut changed = actual.clone();
+            changed.binding.ticket.attempt_id += 1;
+            assert!(
+                checkpoint
+                    .recover_output_at(
+                        "fetch",
+                        &invocation.host,
+                        &observation,
+                        &changed,
+                        START + 580
+                    )
+                    .is_err()
+            );
+            assert_eq!(fs::read(&path).unwrap(), before);
+            assert!(
+                checkpoint
+                    .recover_output_at(
+                        "fetch",
+                        &invocation.host,
+                        &observation,
+                        &actual,
+                        START + 600
+                    )
+                    .unwrap()
+            );
+            drop(checkpoint);
+
+            original.extend_from_slice(&records[1..]);
+            let mut resumed = RunCheckpoint::resume_at(&path, &binding, START + 700).unwrap();
+            assert_eq!(resumed.retained_step_results(), original);
+            assert_eq!(resumed.snapshot().step_results.len(), 1);
+            assert_eq!(resumed.snapshot().outputs["fetch"]["title"], "actual");
+            assert_eq!(
+                remaining_at(&resumed.state, START + 700).unwrap(),
+                Some(300)
+            );
+            assert!(
+                resumed
+                    .mark_pending_at(pending("fetch", 1), Some(300), START + 700)
+                    .is_err()
+            );
+            resumed
+                .mark_pending_with_binding_at(
+                    pending("notify", 1),
+                    Some(invocation_binding("notify")),
+                    Some(300),
+                    START + 700,
+                )
+                .unwrap();
+            assert_eq!(
+                read_checkpoint(&path).unwrap().retained_step_results,
+                original
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_output_blocks_require_a_real_missing_result_and_no_downstream_dispatch() {
+        let directory = TempDir::new().unwrap();
+        let mut checkpoint = create_three_step_checkpoint(&directory, "pipeline");
+        let invocation = bind_pending(&mut checkpoint, "fetch");
+        let observation = local_observation(&invocation);
+        checkpoint
+            .reconcile_observation_at(&invocation.host, &observation, START + 500)
+            .unwrap();
+        let mut records = checkpoint.snapshot().step_results.clone();
+        records.push(legacy_output_block("notify"));
+        checkpoint
+            .save_snapshot_at(&records, &BTreeMap::new(), Some(450), false, START + 550)
+            .unwrap();
+        assert_eq!(stranded_output_index(&checkpoint.state).unwrap(), Some(1));
+        for (field, value) in [
+            ("missing_outputs", json!([])),
+            ("missing_outputs", json!(["another-step"])),
+            ("invoke_attempted", json!(true)),
+            ("attempted", json!(true)),
+            ("attempts", json!([{"attempt":1}])),
+            ("request_id", json!("possible-dispatch")),
+            ("response", json!({"result":1})),
+            ("execution_fence_retained", json!(true)),
+        ] {
+            let mut changed = checkpoint.state.clone();
+            changed.snapshot.step_results[1][field] = value;
+            assert!(reconciliation_index(&changed).is_err(), "{field}");
+        }
+        let mut changed = checkpoint.state.clone();
+        changed.snapshot.step_results[0]["output_available"] = json!(true);
+        assert!(reconciliation_index(&changed).is_err());
+        let mut changed = checkpoint.state.clone();
+        changed.pending = Some(pending("confirm", 1));
+        assert!(reconciliation_index(&changed).is_err());
+
+        // An older runner could continue to a real independent effect after
+        // the block. Preserve even a later uncertain reservation on disk.
+        checkpoint
+            .mark_pending_with_binding_at(
+                pending("confirm", 1),
+                Some(invocation_binding("confirm")),
+                Some(400),
+                START + 600,
+            )
+            .unwrap();
+        let before = fs::read(&checkpoint.path).unwrap();
+        assert!(checkpoint.reconciliation_target().is_err());
+        let actual = retained_output(&observation, json!({"id":1}));
+        assert!(
+            checkpoint
+                .recover_output_at(
+                    "fetch",
+                    &invocation.host,
+                    &observation,
+                    &actual,
+                    START + 650
+                )
+                .is_err()
+        );
+        assert_eq!(fs::read(&checkpoint.path).unwrap(), before);
     }
 
     #[test]
