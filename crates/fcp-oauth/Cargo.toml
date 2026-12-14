@@ -42,7 +42,7 @@ url = "2.5"
 serde_urlencoded = "0.7"
 
 # Concurrent data structures
-parking_lot = "0.12"
+parking_lot = "0.13"
 
 [dev-dependencies]
 criterion.workspace = true

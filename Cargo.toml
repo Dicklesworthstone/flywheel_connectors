@@ -260,7 +260,7 @@ authors = ["Flywheel Core Team <core@flywheel.dev>"]
 [workspace.dependencies]
 async-trait = "0.1"
 futures-util = "0.3"
-parking_lot = "0.12"
+parking_lot = "0.13"
 tokio = { version = "1", features = ["full"] }
 
 # Serialization

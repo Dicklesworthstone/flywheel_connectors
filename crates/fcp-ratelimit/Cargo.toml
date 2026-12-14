@@ -19,7 +19,7 @@ fcp-async-core = { path = "../fcp-async-core" }
 async-trait.workspace = true
 
 # Synchronization
-parking_lot = "0.12"
+parking_lot = "0.13"
 
 # Serialization
 serde.workspace = true
