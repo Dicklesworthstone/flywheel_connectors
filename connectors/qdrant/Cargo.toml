@@ -45,7 +45,7 @@ uuid.workspace = true
 # `[dependencies]` (not `[dev-dependencies]`) because Cargo disallows
 # `optional = true` on dev-dependencies; they are feature-gated so
 # default builds stay offline-friendly and docker-less.
-testcontainers = { version = "0.23", optional = true }
+testcontainers = { version = "0.28", optional = true }
 
 [dev-dependencies]
 ciborium.workspace = true
