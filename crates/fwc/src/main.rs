@@ -3923,7 +3923,7 @@ fn execute_passthrough_command(prepared: &PreparedCli) -> Result<Option<Executio
             }))
         }
         Commands::Policy(args) => {
-            policy_cmd::run(args)?;
+            policy_cmd::run(args, prepared.cli.host.as_deref())?;
             Ok(Some(ExecutionOutcome {
                 text: String::new(),
                 exit_code: ExitCode::SUCCESS,

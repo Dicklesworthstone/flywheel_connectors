@@ -31,6 +31,8 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod activation;
+
 #[cfg(test)]
 use fcp_kernel::{NodeSignature, RequestId};
 #[cfg(test)]
@@ -122,6 +124,10 @@ pub struct BundleArgs {
 pub enum BundleCommands {
     /// Create a new policy bundle.
     Create(BundleCreateArgs),
+    /// Activate an owner-signed bundle on the selected live host.
+    Activate(activation::ActivateArgs),
+    /// Inspect the selected host's active signed policy.
+    Active(activation::ActiveArgs),
     /// Diff two policy bundles (resolved objects required).
     Diff(BundleDiffArgs),
     /// Preview policy changes for a bundle diff with sample invocations.
@@ -172,14 +178,32 @@ pub struct BundleCreateArgs {
     pub policy_seq: u64,
 
     /// Path to policy reference list (JSON array).
-    #[arg(long)]
-    pub policies: PathBuf,
+    #[arg(
+        long,
+        required_unless_present = "zone_policy",
+        conflicts_with = "zone_policy"
+    )]
+    pub policies: Option<PathBuf>,
+
+    /// ZonePolicy JSON to hash and include in a live activation package.
+    #[arg(
+        long,
+        required_unless_present = "policies",
+        conflicts_with = "policies",
+        requires = "objects_out"
+    )]
+    pub zone_policy: Option<PathBuf>,
+
+    /// New output file for the resolved object map prepared from --zone-policy.
+    #[arg(long, requires = "zone_policy", conflicts_with = "policies")]
+    pub objects_out: Option<PathBuf>,
 
     /// Previous bundle id (optional).
     #[arg(long)]
     pub previous_bundle: Option<String>,
 
-    /// Creation timestamp (RFC3339). Defaults to now.
+    /// Creation timestamp (RFC3339). Defaults to now with --zone-policy.
+    /// Supply explicitly with --policies for live activation.
     #[arg(long)]
     pub created_at: Option<String>,
 
@@ -269,12 +293,12 @@ pub struct BundleRollbackArgs {
 }
 
 /// Run the policy command.
-pub fn run(args: &PolicyArgs) -> Result<()> {
+pub fn run(args: &PolicyArgs, explicit_host: Option<&str>) -> Result<()> {
     match &args.command {
         PolicyCommands::Simulate(sim_args) => run_simulate(sim_args),
         PolicyCommands::Diff(diff_args) => run_diff(diff_args),
         PolicyCommands::Rollback(rollback_args) => run_rollback(rollback_args),
-        PolicyCommands::Bundle(bundle_args) => run_bundle(bundle_args),
+        PolicyCommands::Bundle(bundle_args) => run_bundle(bundle_args, explicit_host),
     }
 }
 
@@ -287,9 +311,13 @@ fn run_simulate(args: &SimulateArgs) -> Result<()> {
     }
 }
 
-fn run_bundle(args: &BundleArgs) -> Result<()> {
+fn run_bundle(args: &BundleArgs, explicit_host: Option<&str>) -> Result<()> {
     match &args.command {
         BundleCommands::Create(create_args) => run_bundle_create(create_args),
+        BundleCommands::Activate(activate_args) => {
+            activation::activate(activate_args, explicit_host)
+        }
+        BundleCommands::Active(active_args) => activation::active(active_args, explicit_host),
         BundleCommands::Diff(diff_args) => run_bundle_diff(diff_args),
         BundleCommands::Preview(preview_args) => run_bundle_preview(preview_args),
         BundleCommands::Apply(apply_args) => run_bundle_apply(apply_args),
@@ -333,7 +361,23 @@ fn run_bundle_create(args: &BundleCreateArgs) -> Result<()> {
         .parse()
         .with_context(|| format!("invalid zone id '{}'", args.zone))?;
     let created_at = parse_created_at(args.created_at.as_deref())?;
-    let policies = load_policy_refs(&args.policies)?;
+    let (policies, prepared) = match (
+        args.policies.as_ref(),
+        args.zone_policy.as_ref(),
+        args.objects_out.as_ref(),
+    ) {
+        (Some(path), None, None) => (load_policy_refs(path)?, None),
+        (None, Some(path), Some(_)) => {
+            let prepared = activation::prepare_zone_policy(path, &zone_id)?;
+            (vec![prepared.reference.clone()], Some(prepared))
+        }
+        _ => {
+            anyhow::bail!("provide either --policies, or --zone-policy together with --objects-out")
+        }
+    };
+    // A live activation binds a signed creation time. Preserve the existing
+    // reference-only workflow while making prepared bundles usable by default.
+    let created_at = created_at.or_else(|| prepared.as_ref().map(|_| Utc::now()));
 
     let bundle_hash = compute_policy_bundle_hash(
         &args.bundle_id,
@@ -380,7 +424,18 @@ fn run_bundle_create(args: &BundleCreateArgs) -> Result<()> {
         .validate()
         .map_err(|err| anyhow::anyhow!("policy bundle validation failed: {err}"))?;
 
-    write_bundle_output(&bundle, args.out.as_ref())
+    if let Some(prepared) = prepared {
+        activation::write_prepared_bundle(
+            &bundle,
+            &prepared.objects,
+            args.out.as_deref(),
+            args.objects_out
+                .as_deref()
+                .context("prepared policy objects output is missing")?,
+        )
+    } else {
+        write_bundle_output(&bundle, args.out.as_ref())
+    }
 }
 
 fn run_bundle_preview(args: &BundlePreviewArgs) -> Result<()> {
@@ -537,7 +592,9 @@ fn run_bundle_apply(args: &BundleApplyArgs) -> Result<()> {
     };
     let state_path = transaction
         .as_ref()
-        .map_or(args.state.as_path(), |transaction| transaction.path.as_path());
+        .map_or(args.state.as_path(), |transaction| {
+            transaction.path.as_path()
+        });
     let existing_state = load_bundle_state_optional(state_path)?;
     if let Some(state) = &existing_state {
         validate_bundle_state_zone(state, &bundle.zone_id, &args.state)?;
@@ -661,7 +718,9 @@ fn run_bundle_rollback(args: &BundleRollbackArgs) -> Result<()> {
     };
     let state_path = transaction
         .as_ref()
-        .map_or(args.state.as_path(), |transaction| transaction.path.as_path());
+        .map_or(args.state.as_path(), |transaction| {
+            transaction.path.as_path()
+        });
     let Some(existing_state) = load_bundle_state_optional(state_path)? else {
         anyhow::bail!(
             "bundle rollback requires an existing state file at {}",
@@ -913,7 +972,10 @@ impl PolicyBundleStateTransaction {
         let path = bundle_state_companion(&self.path, ".lock");
         let current = bundle_state_metadata(&path)?
             .context("policy bundle state lock disappeared during the transaction")?;
-        let held = self.lock.metadata().context("failed to inspect held policy bundle state lock")?;
+        let held = self
+            .lock
+            .metadata()
+            .context("failed to inspect held policy bundle state lock")?;
         anyhow::ensure!(
             held.is_file() && current.is_file(),
             "policy bundle state lock must remain a regular file"
@@ -946,9 +1008,9 @@ impl PolicyBundleStateTransaction {
         let mut file = options
             .open(&temporary)
             .context("failed to prepare policy bundle state replacement")?;
-        write(&mut file)
-            .and_then(|()| file.sync_all())
-            .context("failed to sync policy bundle state replacement; committed state is unchanged")?;
+        write(&mut file).and_then(|()| file.sync_all()).context(
+            "failed to sync policy bundle state replacement; committed state is unchanged",
+        )?;
         drop(file);
         self.validate_lock()?;
         bundle_state_metadata(&self.path)?;
@@ -963,7 +1025,9 @@ impl PolicyBundleStateTransaction {
                 .context("policy bundle state requires a parent directory")?,
         )
         .and_then(|parent| parent.sync_all())
-        .context("policy bundle state was replaced, but directory durability could not be confirmed")?;
+        .context(
+            "policy bundle state was replaced, but directory durability could not be confirmed",
+        )?;
         Ok(())
     }
 }
@@ -995,7 +1059,10 @@ fn bundle_state_metadata(path: &Path) -> Result<Option<fs::Metadata>> {
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| {
-            format!("failed to inspect policy bundle state artifact {}", path.display())
+            format!(
+                "failed to inspect policy bundle state artifact {}",
+                path.display()
+            )
         }),
     }
 }
@@ -2362,7 +2429,11 @@ mod tests {
         assert_eq!(state.current.bundle.bundle_id, "bundle-b");
         assert_eq!(state.audit_events.len(), 4);
         assert_eq!(
-            state.audit_events.iter().map(|event| event.seq).collect::<Vec<_>>(),
+            state
+                .audit_events
+                .iter()
+                .map(|event| event.seq)
+                .collect::<Vec<_>>(),
             vec![1, 2, 3, 4]
         );
         assert_eq!(
@@ -2418,7 +2489,11 @@ mod tests {
             (first.join().unwrap(), second.join().unwrap())
         });
         assert_ne!(first_result.is_ok(), second_result.is_ok());
-        let winner = if first_result.is_ok() { "bundle-b" } else { "bundle-c" };
+        let winner = if first_result.is_ok() {
+            "bundle-b"
+        } else {
+            "bundle-c"
+        };
         let state = load_bundle_state_optional(&state_path).unwrap().unwrap();
         assert_eq!(state.current.bundle.bundle_id, winner);
         assert_eq!(state.previous.unwrap().bundle.bundle_id, "bundle-a");
@@ -2496,10 +2571,8 @@ mod tests {
         );
         assert!(!path.exists());
         assert!(load_bundle_state_optional(&path).unwrap().is_none());
-        let state = PolicyBundleState::new(
-            test_bundle("bundle-a", ZoneId::work(), 1, None),
-            Utc::now(),
-        );
+        let state =
+            PolicyBundleState::new(test_bundle("bundle-a", ZoneId::work(), 1, None), Utc::now());
         write_bundle_state(&transaction, &state).unwrap();
         assert_eq!(
             load_bundle_state_optional(&path)
@@ -2525,10 +2598,8 @@ mod tests {
         let path = real_dir.join("state.json");
         let transaction = PolicyBundleStateTransaction::acquire(&path).unwrap();
         assert!(PolicyBundleStateTransaction::acquire(&alias_dir.join("state.json")).is_err());
-        let state = PolicyBundleState::new(
-            test_bundle("bundle-a", ZoneId::work(), 1, None),
-            Utc::now(),
-        );
+        let state =
+            PolicyBundleState::new(test_bundle("bundle-a", ZoneId::work(), 1, None), Utc::now());
         write_bundle_state(&transaction, &state).unwrap();
         let committed = fs::read(&path).unwrap();
         drop(transaction);
@@ -2549,10 +2620,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("state.json");
         let transaction = PolicyBundleStateTransaction::acquire(&path).unwrap();
-        let state = PolicyBundleState::new(
-            test_bundle("bundle-a", ZoneId::work(), 1, None),
-            Utc::now(),
-        );
+        let state =
+            PolicyBundleState::new(test_bundle("bundle-a", ZoneId::work(), 1, None), Utc::now());
         write_bundle_state(&transaction, &state).unwrap();
         let committed = fs::read(&path).unwrap();
         let alias = dir.path().join("hardlink.json");
