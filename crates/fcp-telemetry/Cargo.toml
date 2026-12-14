@@ -39,7 +39,7 @@ tonic = { version = "0.14", default-features = false, features = ["transport", "
 
 # Metrics
 metrics = "0.24"
-metrics-exporter-prometheus = "0.18"
+metrics-exporter-prometheus = "0.19"
 
 # Serialization
 serde.workspace = true
