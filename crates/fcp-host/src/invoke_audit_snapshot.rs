@@ -13,7 +13,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use fcp_audit::{AuditEntry, HybridLogicalTimestamp};
+use fcp_audit::{AuditEntry, AuditError, HybridLogicalTimestamp};
 use thiserror::Error;
 
 use crate::{
@@ -105,6 +105,19 @@ impl InvokeAuditSnapshot {
     #[must_use]
     pub fn entries(&self) -> &[AuditEntry] {
         &self.entries
+    }
+
+    /// Check all captured records against the host's journal recovery policy.
+    /// Checkpoint witnesses must perform this before retaining a continuity
+    /// anchor. An internally consistent chain can still contain records the
+    /// host would refuse to recover. This check cannot establish an fsync.
+    ///
+    /// # Errors
+    /// Returns an error if any record violates the durable invoke projection.
+    pub fn validate_durable_projection(&self) -> Result<(), AuditError> {
+        self.entries
+            .iter()
+            .try_for_each(crate::invoke_audit::validate_durable_entry)
     }
 
     /// Number of raw journal bytes covered by this snapshot and its digest.
@@ -369,6 +382,17 @@ mod tests {
         ]
     }
 
+    #[test]
+    fn witness_projection_rejects_hash_valid_history_before_a_valid_tip() {
+        let mut records = entries();
+        records[0].actor = "agent:other".to_owned();
+        records[0].id = records[0].computed_id().unwrap();
+        records[1].prev = Some(records[0].id.clone());
+        records[1].id = records[1].computed_id().unwrap();
+        let snapshot = decode(&frames(&records)).unwrap();
+        assert!(snapshot.validate_durable_projection().is_err());
+    }
+
     #[cfg(unix)]
     #[test]
     fn reads_real_journal_while_writer_keeps_exclusive_ownership() {
@@ -383,6 +407,7 @@ mod tests {
             .unwrap();
         let before = std::fs::read(&path).unwrap();
         let snapshot = read_invoke_audit_snapshot(&path).unwrap();
+        snapshot.validate_durable_projection().unwrap();
         assert_eq!(snapshot.entries(), &[first, second]);
         assert_eq!(snapshot.zone_heads().count(), 2);
         assert_eq!(snapshot.bytes(), before.len() as u64);

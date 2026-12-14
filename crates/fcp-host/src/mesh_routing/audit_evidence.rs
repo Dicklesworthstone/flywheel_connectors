@@ -29,6 +29,15 @@ const MAX_HEAD_BYTES: u64 = 64 * 1024;
 const READER_LIMIT: usize = 4;
 const READ_BUDGET: Duration = Duration::from_secs(2);
 
+/// Epoch syntax shared by the checkpoint producer and the host's trust file.
+#[must_use]
+pub fn valid_checkpoint_epoch(epoch: &str) -> bool {
+    (1..=128).contains(&epoch.len())
+        && epoch
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
@@ -116,8 +125,7 @@ impl AuditEvidence {
         let mut zones = HashMap::new();
         for config in config.zones {
             if !config.head_file.is_absolute()
-                || !(1..=128).contains(&config.epoch_id.len())
-                || !config.epoch_id.bytes().all(|b| b.is_ascii_graphic())
+                || !valid_checkpoint_epoch(&config.epoch_id)
                 || !(2..=64).contains(&config.signers.len())
             {
                 return Err(invalid(
@@ -553,6 +561,13 @@ mod tests {
         };
         invalid_config(config(&path, 1));
         invalid_config(config(Path::new("relative"), 2));
+        for epoch in ["", "epoch/1", "bad epoch", "epoch+1", &"a".repeat(129)] {
+            let mut doc = config(&path, 2);
+            doc["zones"][0]["epoch_id"] = json!(epoch);
+            invalid_config(doc);
+        }
+        assert!(valid_checkpoint_epoch("zone:work_v1.0-a"));
+        assert!(valid_checkpoint_epoch(&"a".repeat(128)));
         for field in ["node_id", "public_key_hex"] {
             let mut doc = config(&path, 2);
             let signers = &mut doc["zones"][0]["signers"];

@@ -6,7 +6,8 @@ use std::io::Write;
 use anyhow::ensure;
 use fcp_audit::{ChainHead, HeadSignature};
 use fcp_crypto::Ed25519SigningKey;
-use fcp_host::read_invoke_audit_snapshot;
+use fcp_host::mesh_routing::audit_evidence::valid_checkpoint_epoch;
+use fcp_host::{InvokeAuditSnapshot, read_invoke_audit_snapshot};
 use zeroize::Zeroizing;
 
 use super::*;
@@ -57,14 +58,9 @@ pub struct AssembleArgs {
 type Keys = HashMap<String, Ed25519VerifyingKey>;
 
 impl Selection {
-    fn candidate(&self, entries: &[AuditEntry], now: u64) -> Result<(ChainHead, Keys)> {
+    fn candidate(&self, snapshot: &InvokeAuditSnapshot, now: u64) -> Result<(ChainHead, Keys)> {
         ensure!(
-            !self.epoch.is_empty()
-                && self.epoch.len() <= 128
-                && self
-                    .epoch
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b)),
+            valid_checkpoint_epoch(&self.epoch),
             "invalid checkpoint epoch"
         );
         ensure!(
@@ -79,9 +75,9 @@ impl Selection {
             (n - (n - 1) / 3..=n).contains(&count),
             "invalid quorum size"
         );
-        let tip = entries
-            .iter()
-            .rev()
+        snapshot.validate_durable_projection()?;
+        let tip = snapshot
+            .zone_heads()
             .find(|entry| entry.zone_id == self.zone.as_str())
             .context("no journal entries for selected zone")?;
         ensure!(
@@ -188,7 +184,7 @@ fn witness(args: &AttestArgs) -> Result<HeadSignature> {
     let snapshot = read_invoke_audit_snapshot(&args.selection.journal)?;
     let (head, keys) = args
         .selection
-        .candidate(snapshot.entries(), Utc::now().timestamp().try_into()?)?;
+        .candidate(&snapshot, Utc::now().timestamp().try_into()?)?;
     let key = signing_key(&args.signing_key_file)?;
     let kid = key.key_id().to_hex();
     ensure!(
@@ -229,7 +225,7 @@ pub(super) fn assemble(args: &AssembleArgs) -> Result<()> {
     let snapshot = read_invoke_audit_snapshot(&args.selection.journal)?;
     let (head, keys) = args
         .selection
-        .candidate(snapshot.entries(), Utc::now().timestamp().try_into()?)?;
+        .candidate(&snapshot, Utc::now().timestamp().try_into()?)?;
     let signed = combine(head, &keys, &args.attestations)?;
     println!("{}", serde_json::to_string(&signed)?);
     Ok(())
@@ -286,6 +282,29 @@ mod tests {
             signing_key_file: dir.path().join("witness.key"),
             witness_dir: dir.path().to_owned(),
         };
+
+        // A hash-valid but unrecoverable first record must never pin an anchor.
+        let original = fs::read(&journal).unwrap();
+        let mut entry = read_invoke_audit_snapshot(&journal)
+            .unwrap()
+            .into_entries()
+            .remove(0);
+        entry.actor = "different-actor".into();
+        entry.id = entry.computed_id().unwrap();
+        let payload = serde_json::to_vec(&entry).unwrap();
+        let mut forged = b"FCPAUD1\n".to_vec();
+        forged.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+        forged.extend_from_slice(&payload);
+        fs::write(&journal, forged).unwrap();
+        fs::write(&args.signing_key_file, hex::encode([7_u8; 32])).unwrap();
+        assert!(
+            witness(&args)
+                .unwrap_err()
+                .to_string()
+                .contains("projection")
+        );
+        fs::write(&journal, original).unwrap();
+
         let mut parts = Vec::new();
         for seed in [7_u8, 8] {
             fs::write(&args.signing_key_file, hex::encode([seed; 32])).unwrap();
@@ -295,10 +314,9 @@ mod tests {
             parts.push(path);
         }
         let snapshot = read_invoke_audit_snapshot(&journal).unwrap();
-        let entries = snapshot.entries();
-        let (mut head, keys) = args.selection.candidate(entries, now).unwrap();
-        assert!(args.selection.candidate(entries, now - 1).is_err());
-        assert!(args.selection.candidate(entries, now + 61).is_err());
+        let (mut head, keys) = args.selection.candidate(&snapshot, now).unwrap();
+        assert!(args.selection.candidate(&snapshot, now - 1).is_err());
+        assert!(args.selection.candidate(&snapshot, now + 61).is_err());
         assert!(combine(head.clone(), &keys, &parts).unwrap().has_quorum());
         assert!(combine(head.clone(), &keys, &[parts[0].clone(), parts[0].clone()]).is_err());
         head.epoch_id.push('x');
@@ -310,10 +328,7 @@ mod tests {
         args.selection.journal = journal.clone();
         record(&journal, "carol", now + 1);
         let current = read_invoke_audit_snapshot(&journal).unwrap();
-        let (newer, keys) = args
-            .selection
-            .candidate(current.entries(), now + 1)
-            .unwrap();
+        let (newer, keys) = args.selection.candidate(&current, now + 1).unwrap();
         assert!(combine(newer, &keys, &parts).is_err());
     }
 }

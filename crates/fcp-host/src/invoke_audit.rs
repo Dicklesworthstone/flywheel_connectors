@@ -1684,7 +1684,7 @@ fn durable_phase(phase: InvokePhase) -> Result<InvokePhase, AuditError> {
 }
 
 #[allow(clippy::too_many_lines)] // One projection boundary validates every persisted field.
-fn validate_durable_entry(entry: &AuditEntry) -> Result<(), AuditError> {
+pub(crate) fn validate_durable_entry(entry: &AuditEntry) -> Result<(), AuditError> {
     let invalid =
         || AuditError::InvalidEntry("invalid durable invoke audit projection".to_string());
     for identity in [&entry.id, &entry.actor, &entry.zone_id, &entry.hlc.node_id] {
