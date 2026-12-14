@@ -34109,6 +34109,10 @@ fn execute_live_pipeline_plan(
     // and stops execution without discarding already observed effects.
     let mut checkpoint = None;
     let mut checkpoint_poisoned = false;
+    // A metadata-only completion can still acquire its output. The last
+    // boundary is already synced before we render the next step. While
+    // paused, report the unstarted suffix without sealing it into that prefix.
+    let mut waiting_for_output = false;
     let mut checkpoint_setup_error = None;
     if checkpoint_args.requested() {
         let initialized = (|| -> Result<_> {
@@ -34243,7 +34247,10 @@ fn execute_live_pipeline_plan(
             continue;
         }
 
-        if !checkpoint_poisoned && let Some(checkpoint) = &mut checkpoint {
+        if !checkpoint_poisoned
+            && !waiting_for_output
+            && let Some(checkpoint) = &mut checkpoint
+        {
             // Persist the previous completed prefix before this step can
             // preflight or invoke. Enrichment must precede the first save;
             // otherwise adding a trigger later would rewrite durable evidence.
@@ -34391,21 +34398,31 @@ fn execute_live_pipeline_plan(
                 "reason": "missing-dependency-output",
                 "depends_on": &step.depends_on,
                 "missing_outputs": missing_outputs,
+                "attempted": false,
                 "invoke_attempted": false,
                 "notes": [
                     "A prior step has no materialized output. The input or condition cannot be proven independent of the missing result."
                 ],
             }));
             if mode == PipelinePlanMode::Run {
+                waiting_for_output = true;
+                stopped_after = Some(step.id.clone());
                 failure.get_or_insert_with(|| {
-                    pipeline_execution_failure(
+                    let mut pause = pipeline_execution_failure(
                         command,
                         &step.id,
                         "input-authoring",
                         "pipeline-reconciled-output-unavailable",
-                        "A prior step completed according to retained host evidence, but its result body is unavailable. This step cannot prove its inputs and condition are independent of that result and was not invoked.",
+                        "A required result is missing. The checkpoint retains the completed steps. This step and the remaining steps were not sent.",
                         CliExitCode::Validation,
-                    )
+                    );
+                    pause.payload["checkpoint_paused"] = json!(true);
+                    pause.payload["missing_outputs"] = json!(&missing_outputs);
+                    pause.payload["next_actions"] = json!([
+                        format!("On the original host, run `fwc {command} reconcile CHECKPOINT --recover-output` with the owner admin credential to retrieve retained local results."),
+                        "After recovery, explicitly resume with the same workflow and checkpoint. If a result is unavailable, inspect the original effect before taking further action.",
+                    ]);
+                    pause
                 });
             }
             continue;
@@ -35139,6 +35156,7 @@ fn execute_live_pipeline_plan(
 
     decorate_pipeline_step_records(&mut step_results[decorated_steps..], &steps_by_id);
     if !checkpoint_poisoned
+        && !waiting_for_output
         && let Some(checkpoint) = &mut checkpoint
         && let Err(error) = checkpoint.save_snapshot(
             &step_results,
@@ -61770,6 +61788,7 @@ input = { query = "{{steps.first-read.output.title}}" }
             }
             let can_continue = !needs_output || recover_output;
             let allowed = mode != "recovered-denied";
+            let resume_early = matches!(mode, "recovered-explicit" | "recovered-implicit");
             let tempdir = TempDir::new().unwrap();
             let _history = super::install_test_history_path(tempdir.path().join("history.jsonl"));
             let (path, _) = workflow_checkpoint_fixture(tempdir.path());
@@ -61790,6 +61809,18 @@ input = { query = "{{steps.first-read.output.title}}" }
                 );
                 fs::write(&path, source).unwrap();
             }
+            if resume_early {
+                let mut source = fs::read_to_string(&path).unwrap();
+                source.push_str(r#"
+[[steps]]
+id = "third-read"
+operation = "github.search_issues"
+depends_on = ["second-read"]
+condition = "false"
+input = { query = "unstarted" }
+"#);
+                fs::write(&path, source).unwrap();
+            }
             let definition =
                 super::pipe::parse_pipeline_definition(&fs::read_to_string(&path).unwrap())
                     .unwrap();
@@ -61800,6 +61831,9 @@ input = { query = "{{steps.first-read.output.title}}" }
             let mut catalog = pipe_mock_catalog(false);
             catalog.truncate(2);
             let mut routes = catalog.clone();
+            if resume_early {
+                routes.extend(catalog.clone());
+            }
             routes.extend(catalog);
             if can_continue {
                 routes.push((
@@ -61877,6 +61911,40 @@ input = { query = "{{steps.first-read.output.title}}" }
                 super::pipe::checkpoint::CheckpointReconciliationOutcome::Confirmed { .. }
             ));
             assert!(checkpoint.snapshot().outputs.is_empty());
+            if resume_early {
+                drop(checkpoint);
+                let (exit, paused) = execute_json(&[
+                    "fwc",
+                    "--json",
+                    "--host",
+                    &host,
+                    "pipeline",
+                    "run",
+                    &path.display().to_string(),
+                    "--resume",
+                    &checkpoint_path.display().to_string(),
+                    "--zone",
+                    "z:work",
+                    "--capability-token",
+                    &token,
+                ]);
+                assert_eq!(exit, CliExitCode::Validation.into(), "{paused}");
+                assert_eq!(paused["checkpoint_paused"], true);
+                assert_eq!(paused["automatic_retry_allowed"], false);
+                assert_eq!(paused["missing_outputs"], json!(["first-read"]));
+                let steps = &paused["execution"]["steps"];
+                assert_eq!(steps[1]["reason"], "missing-dependency-output");
+                assert_eq!(steps[2]["reason"], "execution-stopped");
+                assert_eq!(log.lock().unwrap().len(), 4);
+                let saved: Value =
+                    serde_json::from_slice(&fs::read(&checkpoint_path).unwrap()).unwrap();
+                assert_eq!(saved["state"]["completed"], false);
+                assert_eq!(saved["state"]["snapshot"]["step_results"], json!([steps[0]]));
+                checkpoint =
+                    super::pipe::checkpoint::RunCheckpoint::open_for_reconciliation(&checkpoint_path)
+                        .unwrap();
+                assert_eq!(checkpoint.output_recovery_targets().unwrap().len(), 1);
+            }
             if recover_output {
                 let custody =
                     fcp_host::InvocationResultStore::open(tempdir.path().join("private-results"))
@@ -61944,6 +62012,13 @@ input = { query = "{{steps.first-read.output.title}}" }
             assert_eq!(execution["resumed_steps"], 1);
             assert_eq!(execution["steps"][0]["status"], "reconciled");
             assert_eq!(execution["steps"][0]["output_available"], recover_output);
+            if resume_early {
+                assert_eq!(execution["steps"][2]["reason"], "condition-false");
+                assert_eq!(execution["executed_steps"], 1);
+                let saved: Value =
+                    serde_json::from_slice(&fs::read(&checkpoint_path).unwrap()).unwrap();
+                assert_eq!(saved["state"]["completed"], true);
+            }
             if recover_output {
                 assert_eq!(
                     execution["outputs"]["first-read"]["title"],

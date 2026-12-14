@@ -4583,6 +4583,25 @@ including indirect or undeclared output dependencies. Existing successful
 results remain available, but recovery deliberately restricts expressions until
 every required result is known.
 
+If a live resume needs an unavailable result, it pauses at the first such step
+and reports `checkpoint_paused`. The checkpoint keeps the completed prefix
+open for recovery. The blocked step and unstarted suffix appear in the command
+output only. On the original host, an owner can recover a retained local
+response and then resume explicitly.
+
+```bash
+fwc --host https://fcp-host.example pipeline reconcile .fwc/runs/workflow.json \
+    --admin-token-file /path/to/host-admin-token --recover-output
+fwc --host https://fcp-host.example pipeline run workflow.toml \
+    --resume .fwc/runs/workflow.json
+```
+
+Use `recipe reconcile` and `recipe run` for a recipe checkpoint. Recovery
+writes sensitive output into the private checkpoint after verifying the exact
+attempt and response. Expired results and observations at a forwarding host
+cannot supply a missing body. Inspect the original effect before deciding how
+to proceed if recovery is unavailable.
+
 Reconciliation can record evidence after a deadline has expired; it does not
 extend that deadline or make an expired run executable. If every step is
 confirmed, the checkpoint is completed without sending further work. Repeating
