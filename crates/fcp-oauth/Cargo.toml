@@ -33,7 +33,7 @@ tracing.workspace = true
 
 # Crypto for OAuth
 sha1 = "0.10"
-sha2 = "0.10"
+sha2 = "0.11"
 hmac = "0.12"
 subtle.workspace = true
 base64 = "0.22"

@@ -62,7 +62,7 @@ rand = "0.9"
 
 # Trace capture (CBOR serialization + hashing)
 ciborium = "0.2"
-sha2 = "0.10"
+sha2 = "0.11"
 
 [dev-dependencies]
 opentelemetry-proto = { version = "0.31", default-features = false, features = ["gen-tonic", "logs", "trace", "metrics"] }
