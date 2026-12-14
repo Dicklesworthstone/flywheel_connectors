@@ -284,7 +284,7 @@ x25519-dalek = { version = "2.0", features = ["static_secrets", "zeroize"] }
 blake3 = "1.8.3"
 hmac = "0.12.1"
 hkdf = "0.12"
-sha2 = "0.10"
+sha2 = "0.11"
 chacha20poly1305 = "0.10"
 hpke = "0.12"
 coset = "0.4"
