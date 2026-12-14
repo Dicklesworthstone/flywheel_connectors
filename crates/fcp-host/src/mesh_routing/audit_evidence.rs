@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use fcp_async_core::channel::oneshot;
 use fcp_audit::{ChainHead, FreshnessLevel};
 use fcp_core::{QuorumPurpose, TailscaleNodeId, ZoneId, required_quorum};
-use fcp_crypto::Ed25519VerifyingKey;
+use fcp_crypto::{Ed25519Signature, Ed25519VerifyingKey};
 use fcp_mesh::invoke_route::MeshPeerDirectory;
 use serde::Deserialize;
 
@@ -49,7 +49,9 @@ struct Config {
 struct ZoneConfig {
     zone_id: ZoneId,
     epoch_id: String,
-    head_file: PathBuf,
+    head_file: Option<PathBuf>,
+    attestation_dir: Option<PathBuf>,
+    signer_count: Option<u32>,
     signers: Vec<Signer>,
 }
 
@@ -60,10 +62,15 @@ struct Signer {
     public_key_hex: String,
 }
 
+enum Feed {
+    Assembled(PathBuf),
+    Detached { directory: PathBuf, count: u32 },
+}
+
 struct Authority {
     zone: ZoneId,
     epoch: String,
-    head_file: PathBuf,
+    feed: Feed,
     keys: HashMap<String, (TailscaleNodeId, Ed25519VerifyingKey)>,
 }
 
@@ -124,14 +131,37 @@ impl AuditEvidence {
         }
         let mut zones = HashMap::new();
         for config in config.zones {
-            if !config.head_file.is_absolute()
-                || !valid_checkpoint_epoch(&config.epoch_id)
+            if !valid_checkpoint_epoch(&config.epoch_id)
                 || !(2..=64).contains(&config.signers.len())
             {
-                return Err(invalid(
-                    "expected absolute head_file, epoch and 2 to 64 signers",
-                ));
+                return Err(invalid("expected epoch and 2 to 64 signers"));
             }
+            let feed = match (
+                config.head_file,
+                config.attestation_dir,
+                config.signer_count,
+            ) {
+                (Some(path), None, None) if path.is_absolute() => Feed::Assembled(path),
+                (None, Some(directory), selected) if directory.is_absolute() => {
+                    let n = u32::try_from(config.signers.len())
+                        .map_err(|_| invalid("committee size"))?;
+                    let count = selected.unwrap_or(n);
+                    let required = required_quorum(
+                        n,
+                        (n - 1) / 3,
+                        QuorumPurpose::AuditHead.default_risk_tier(),
+                    );
+                    if !(required.max(2)..=n).contains(&count) {
+                        return Err(invalid("invalid detached witness threshold"));
+                    }
+                    Feed::Detached { directory, count }
+                }
+                _ => {
+                    return Err(invalid(
+                        "select one absolute head_file or attestation_dir with optional signer_count",
+                    ));
+                }
+            };
             let mut nodes = HashSet::new();
             let mut keys = HashMap::new();
             for signer in config.signers {
@@ -151,7 +181,7 @@ impl AuditEvidence {
             let authority = Authority {
                 zone: config.zone_id,
                 epoch: config.epoch_id,
-                head_file: config.head_file,
+                feed,
                 keys,
             };
             if zones
@@ -169,7 +199,11 @@ impl AuditEvidence {
 
     // A stuck filesystem must not block the executor or create an unbounded
     // queue of workers. The worker owns its slot even if the request times out.
-    async fn sample(self: &Arc<Self>, authority: Arc<Authority>) -> Option<ChainHead> {
+    async fn sample(
+        self: &Arc<Self>,
+        authority: Arc<Authority>,
+        tip: (u64, String),
+    ) -> Option<ChainHead> {
         let started = Instant::now();
         self.readers
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -181,7 +215,7 @@ impl AuditEvidence {
         std::thread::Builder::new()
             .name("fcp-audit-checkpoint".into())
             .spawn(move || {
-                let result = authority.read_verified_head();
+                let result = authority.read_verified_head(Some(tip));
                 drop(slot);
                 let _ = sender.send(result);
             })
@@ -220,8 +254,56 @@ impl Authority {
         })
     }
 
-    fn read_verified_head(&self) -> Option<ChainHead> {
-        let head: ChainHead = read_json(&self.head_file, MAX_HEAD_BYTES).ok()?;
+    // Never enumerate the directory or trust a file to select the tip,
+    // roster, threshold or issuer. During publication different witnesses
+    // can temporarily be on different tips. Only count exact matches.
+    fn collect_detached(
+        &self,
+        directory: &Path,
+        count: u32,
+        (head_seq, head_entry): (u64, String),
+    ) -> Option<ChainHead> {
+        let n = u32::try_from(self.keys.len()).ok()?;
+        let mut head = ChainHead {
+            zone_id: self.zone.to_string(),
+            head_seq,
+            head_entry,
+            epoch_id: self.epoch.clone(),
+            coverage: f64::from(count) / f64::from(n),
+            signature_count: count,
+            signatures: Vec::new(),
+        };
+        let transcript = head.signing_bytes();
+        let mut roster: Vec<_> = self.keys.iter().collect();
+        roster.sort_unstable_by_key(|(kid, _)| *kid);
+        for (kid, (_, key)) in roster {
+            let path = directory.join(format!("{kid}.json"));
+            let Ok(part) = read_json::<fcp_audit::HeadSignature>(&path, 4096) else {
+                continue;
+            };
+            if &part.issuer_kid != kid {
+                continue;
+            }
+            let Ok(signature) = Ed25519Signature::try_from_slice(&part.signature) else {
+                continue;
+            };
+            if key.verify(&transcript, &signature).is_ok() {
+                head.signatures.push(part);
+                if head.signature_count_consistent() {
+                    return Some(head);
+                }
+            }
+        }
+        None
+    }
+
+    fn read_verified_head(&self, tip: Option<(u64, String)>) -> Option<ChainHead> {
+        let head: ChainHead = match &self.feed {
+            Feed::Assembled(path) => read_json(path, MAX_HEAD_BYTES).ok()?,
+            Feed::Detached { directory, count } => {
+                self.collect_detached(directory, *count, tip?)?
+            }
+        };
         // Count all eligible signers in this zone, including offline peers.
         // A missing peer or key rotation never lowers the quorum threshold.
         let n = u32::try_from(self.keys.len()).ok()?;
@@ -267,10 +349,14 @@ impl MeshRouter {
         let Some(authority) = evidence.zones.get(zone) else {
             return local();
         };
+        let current = local();
+        let Some(tip) = current.head_seq.zip(current.head_entry) else {
+            return local();
+        };
         let directory = self.directory();
         let verified =
             if authority.matches_directory(&directory, self.local_inventory_verifying_key()) {
-                evidence.sample(Arc::clone(authority)).await
+                evidence.sample(Arc::clone(authority), tip).await
             } else {
                 None
             };
@@ -501,7 +587,7 @@ mod tests {
         candidate.coverage = 0.75;
         let valid = sign(candidate.clone(), &[1, 2, 4]);
         save(&path, &valid);
-        assert_eq!(zone.read_verified_head(), Some(valid.clone()));
+        assert_eq!(zone.read_verified_head(None), Some(valid.clone()));
         let mut short = candidate.clone();
         short.coverage = 0.5;
         for bad in [
@@ -540,14 +626,100 @@ mod tests {
             },
         ] {
             save(&path, &bad);
-            assert!(zone.read_verified_head().is_none());
+            assert!(zone.read_verified_head(None).is_none());
         }
         let mut unordered = valid;
         unordered.signatures.reverse();
         save(&path, &unordered);
-        assert!(zone.read_verified_head().is_none());
+        assert!(zone.read_verified_head(None).is_none());
         fs::write(&path, vec![0; usize::try_from(MAX_HEAD_BYTES + 1).unwrap()]).unwrap();
-        assert!(zone.read_verified_head().is_none());
+        assert!(zone.read_verified_head(None).is_none());
+    }
+
+    #[test]
+    fn detached_assembly_requires_a_common_tip_and_a_pinned_threshold() {
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = temp.path().join("config.json");
+        let mut doc = config(&temp.path().join("head.json"), 4);
+        let zone = &mut doc["zones"][0];
+        zone.as_object_mut().unwrap().remove("head_file");
+        zone["attestation_dir"] = json!(temp.path());
+        zone["signer_count"] = json!(3);
+        save(&cfg, &doc);
+        let evidence = AuditEvidence::from_file(&cfg).unwrap();
+        let authority = &evidence.zones["z:work"];
+        let candidate = |id| ChainHead {
+            coverage: 0.75,
+            ..head(id, 5)
+        };
+        let valid = sign(candidate("current"), &[1, 2, 4]);
+        let previous = sign(candidate("previous"), &[1, 2, 4]);
+        let file = |part: &HeadSignature| temp.path().join(format!("{}.json", part.issuer_kid));
+        let read = || authority.read_verified_head(Some((5, "current".into())));
+        for part in &previous.signatures {
+            save(&file(part), part);
+        }
+        assert!(read().is_none());
+        for part in &valid.signatures[..2] {
+            save(&file(part), part);
+        }
+        assert!(read().is_none());
+        let third = &valid.signatures[2];
+        save(&file(third), &valid.signatures[0]);
+        assert!(read().is_none());
+        save(&file(third), third);
+        assert_eq!(read(), Some(valid.clone()));
+        assert!(
+            authority
+                .read_verified_head(Some((6, "current".into())))
+                .is_none()
+        );
+        // A fourth valid witness must not make the choice depend on HashMap order.
+        let alternate = sign(candidate("current"), &[1, 2, 3]);
+        for part in &alternate.signatures {
+            save(&file(part), part);
+        }
+        let head = read().unwrap();
+        let mut kids: Vec<_> = authority.keys.keys().cloned().collect();
+        kids.sort();
+        assert_eq!(
+            head.signatures
+                .iter()
+                .map(|s| s.issuer_kid.clone())
+                .collect::<Vec<_>>(),
+            kids[..3]
+        );
+        fs::write(file(&head.signatures[0]), vec![0; 4097]).unwrap();
+        let remaining = read().unwrap();
+        assert_eq!(remaining.signatures.len(), 3);
+        assert!(!remaining.signatures.contains(&head.signatures[0]));
+    }
+
+    #[cfg(unix)]
+    #[fcp_async_core::runtime::test]
+    async fn detached_feed_tracks_journal_advances_without_a_coordinator() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut observer = router(temp.path(), 2, 2);
+        let cfg = temp.path().join("config.json");
+        let mut doc = config(&temp.path().join("head.json"), 2);
+        doc["zones"][0].as_object_mut().unwrap().remove("head_file");
+        doc["zones"][0]["attestation_dir"] = json!(temp.path());
+        save(&cfg, &doc);
+        observer.audit_evidence = Some(Arc::new(AuditEvidence::from_file(&cfg).unwrap()));
+        let chain = InvokeAuditChain::open_with_journal(temp.path().join("journal")).unwrap();
+        let publish = |part: &HeadSignature| {
+            save(&temp.path().join(format!("{}.json", part.issuer_kid)), part)
+        };
+        for _ in 0..2 {
+            let head = append(&chain, unix_now_ms() / 1000);
+            assert_unavailable(&observer.audit_status(&chain, "z:work", 60).await);
+            publish(&head.signatures[0]);
+            assert_unavailable(&observer.audit_status(&chain, "z:work", 60).await);
+            publish(&head.signatures[1]);
+            let fresh = observer.audit_status(&chain, "z:work", 60).await;
+            assert_eq!(fresh.last_quorum_height, Some(head.head_seq));
+            assert_eq!(fresh.quorum_signers, 2);
+        }
     }
 
     #[test]
@@ -561,6 +733,17 @@ mod tests {
         };
         invalid_config(config(&path, 1));
         invalid_config(config(Path::new("relative"), 2));
+        let mut feeds = config(&path, 4);
+        feeds["zones"][0]["attestation_dir"] = json!(temp.path());
+        invalid_config(feeds.clone());
+        feeds["zones"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("head_file");
+        for count in [0, 1, 2, 5] {
+            feeds["zones"][0]["signer_count"] = json!(count);
+            invalid_config(feeds.clone());
+        }
         for epoch in ["", "epoch/1", "bad epoch", "epoch+1", &"a".repeat(129)] {
             let mut doc = config(&path, 2);
             doc["zones"][0]["epoch_id"] = json!(epoch);

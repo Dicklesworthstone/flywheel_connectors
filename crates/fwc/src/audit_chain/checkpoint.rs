@@ -44,6 +44,9 @@ pub struct AttestArgs {
     /// Persistent local directory dedicated to this journal's continuity anchors.
     #[arg(long)]
     witness_dir: PathBuf,
+    /// Atomically publish <issuer-kid>.json in this journal and zone's feed directory.
+    #[arg(long)]
+    publish_dir: Option<PathBuf>,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -136,7 +139,7 @@ struct Anchor {
 
 // The directory must be trusted persistent storage. Keep the lock on a
 // separate inode so replacing an anchor cannot admit a competing witness.
-fn persist_anchor(dir: &Path, kid: &str, head: &ChainHead, entries: &[AuditEntry]) -> Result<()> {
+fn persist_anchor(dir: &Path, kid: &str, head: &ChainHead, entries: &[AuditEntry]) -> Result<File> {
     let name = format!("{}-{}", kid, blake3::hash(head.zone_id.as_bytes()).to_hex());
     let anchor = dir.join(format!("{name}.json"));
     let lock_path = dir.join(format!("{name}.lock"));
@@ -169,12 +172,17 @@ fn persist_anchor(dir: &Path, kid: &str, head: &ChainHead, entries: &[AuditEntry
         seq: head.head_seq,
         id: head.head_entry.clone(),
     };
-    let pending = dir.join(format!("{name}.{}.pending", uuid::Uuid::new_v4()));
+    publish_json(dir, &anchor, &next)?;
+    Ok(lock)
+}
+
+fn publish_json(dir: &Path, destination: &Path, value: &impl Serialize) -> Result<()> {
+    let pending = dir.join(format!(".{}.pending", uuid::Uuid::new_v4()));
     let mut output = File::create_new(&pending)?;
-    output.write_all(&serde_json::to_vec(&next)?)?;
+    output.write_all(&serde_json::to_vec(value)?)?;
     output.sync_all()?;
     drop(output);
-    fs::rename(pending, anchor)?;
+    fs::rename(pending, destination)?;
     #[cfg(unix)]
     File::open(dir)?.sync_all()?;
     Ok(())
@@ -192,11 +200,18 @@ fn witness(args: &AttestArgs) -> Result<HeadSignature> {
             .is_some_and(|k| k.to_bytes() == key.verifying_key().to_bytes()),
         "witness is outside the pinned committee"
     );
-    persist_anchor(&args.witness_dir, &kid, &head, snapshot.entries())?;
-    Ok(HeadSignature {
+    // Hold the continuity lock through publication. A slower writer cannot
+    // replace a newer attestation after its own anchor has been superseded.
+    let _lock = persist_anchor(&args.witness_dir, &kid, &head, snapshot.entries())?;
+    let signature = HeadSignature {
         issuer_kid: kid,
         signature: key.sign(&head.signing_bytes()).to_bytes().to_vec(),
-    })
+    };
+    if let Some(dir) = &args.publish_dir {
+        let path = dir.join(format!("{}.json", signature.issuer_kid));
+        publish_json(dir, &path, &signature)?;
+    }
+    Ok(signature)
 }
 
 fn combine(mut head: ChainHead, keys: &Keys, paths: &[PathBuf]) -> Result<ChainHead> {
@@ -281,7 +296,9 @@ mod tests {
             },
             signing_key_file: dir.path().join("witness.key"),
             witness_dir: dir.path().to_owned(),
+            publish_dir: Some(dir.path().join("published")),
         };
+        fs::create_dir(args.publish_dir.as_ref().unwrap()).unwrap();
 
         // A hash-valid but unrecoverable first record must never pin an anchor.
         let original = fs::read(&journal).unwrap();
@@ -303,14 +320,26 @@ mod tests {
                 .to_string()
                 .contains("projection")
         );
+        assert_eq!(
+            fs::read_dir(args.publish_dir.as_ref().unwrap())
+                .unwrap()
+                .count(),
+            0
+        );
         fs::write(&journal, original).unwrap();
 
         let mut parts = Vec::new();
         for seed in [7_u8, 8] {
             fs::write(&args.signing_key_file, hex::encode([seed; 32])).unwrap();
             let part = witness(&args).unwrap();
-            let path = dir.path().join(format!("{seed}.sig"));
-            fs::write(&path, serde_json::to_vec(&part).unwrap()).unwrap();
+            let path = args
+                .publish_dir
+                .as_ref()
+                .unwrap()
+                .join(format!("{}.json", part.issuer_kid));
+            assert_eq!(fs::read(&path).unwrap(), serde_json::to_vec(&part).unwrap());
+            let _ = witness(&args).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), serde_json::to_vec(&part).unwrap());
             parts.push(path);
         }
         let snapshot = read_invoke_audit_snapshot(&journal).unwrap();

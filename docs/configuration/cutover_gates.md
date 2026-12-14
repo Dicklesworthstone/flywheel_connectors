@@ -186,6 +186,32 @@ Age comes from the signed entry's event time and the host clock, so signing an
 old tip again cannot refresh it. A verified stale tip is red. Missing,
 unverifiable or superseded evidence yields `skip`.
 
+#### Let the host assemble a quorum on demand
+
+For a rotating feed, replace `head_file` in the zone configuration with
+`"attestation_dir": "/var/lib/fcp/audit/node-a/work"`. Use one dedicated
+directory per source journal and zone. Both feed types use the same signers
+and epoch. The optional `signer_count` for a directory must match the value
+signed by each witness. It defaults to the entire committee.
+
+```bash
+fwc audit chain attest "${committee[@]}" --journal "$LOCAL_COPY" \
+  --signing-key-file "$LOCAL_KEY_FILE" --witness-dir "$WITNESS_DIR" \
+  --publish-dir "$LOCAL_OUTBOX"
+```
+
+Run this on each witness after receiving a journal advance. The command
+atomically replaces `<issuer-kid>.json` in an existing outbox and also emits
+the detached signature to stdout. Arrange for each witness's file to arrive
+atomically under the same name in the observer's directory. Keep private keys,
+anchors and journals outside that directory.
+
+On each query the host reconstructs the signed message from its own durable
+tip. It checks only the filenames derived from the pinned keys. Old, missing
+and mismatched signatures contribute nothing. When enough witnesses agree,
+the host checks the assembled head against the journal again. This mode
+requires no separate assembly job.
+
 ### Applied policy distribution
 
 On each host, set `FCP_HOST_MESH_POLICY_FILE` to a trusted JSON configuration.
