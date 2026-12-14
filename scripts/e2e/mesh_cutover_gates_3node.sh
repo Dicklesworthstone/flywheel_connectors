@@ -17,6 +17,10 @@ OUT_ROOT="${OUT_ROOT:-}"
 HOSTS_CSV="${FCP_CUTOVER_GATE_HOSTS:-}"
 DRY_RUN=false
 LIVE_PLACEMENT=false
+LIVE_REPLICATION=false
+LIVE_AUDIT=false
+LIVE_POLICY=false
+ZONE=""
 PLACEMENT_ARGS=()
 
 usage() {
@@ -25,13 +29,20 @@ Usage: scripts/e2e/mesh_cutover_gates_3node.sh [options]
 
 Validates `fwc --host <endpoint> mesh cutover-gates --json` against a
 three-node live mesh. The run passes only when each supplied host reports all
-four stable cutover gates green and all hosts agree on the same gate data_hash.
+four stable cutover gates green. Legacy probes require identical data_hash
+values. Zone probes verify each data_hash and compare all gate evidence except
+observation ages, which must independently meet the freshness limits.
 
 Options:
   --hosts <csv>       Comma-separated fcp-host endpoints. Requires at least 3.
                       Env fallback: FCP_CUTOVER_GATE_HOSTS.
   --live-placement      Query owner-protected placement on each selected host using
                         FCP_HOST_ADMIN_BEARER_TOKEN.
+  --live-replication    Measure advancing state replicas. Requires --zone.
+  --live-audit          Measure witnessed audit checkpoints. Requires --zone.
+  --live-policy         Measure signed policy distribution. Requires --zone.
+  --zone <id>           Select one zone (e.g. z:work) for owner-protected probes.
+                        Use all three measurements for a complete live proof.
   --run-id <id>       Stable run id. Env fallback: RUN_ID.
   --out-root <path>   Evidence root. Env fallback: OUT_ROOT.
   --dry-run           Write a planned bundle without contacting hosts.
@@ -69,6 +80,60 @@ run_fwc() {
   else
     (cd "${REPO_ROOT}" && cargo run -q -p fwc -- "$@")
   fi
+}
+
+# Rebuild fwc's hash input. serde_json can use sorted or insertion-order maps
+# depending on the resolved feature set. Both include the unmodified ages.
+live_evidence() {
+  local payload="$1" reported="$2" raw canonical
+  raw="$(jq -ce '{schema_version, overall_status, red_gate_ids, targets, gates}' "$payload")" || return 1
+  if [[ "sha256:$(hash_value "$raw")" != "$reported" ]]; then
+    canonical="$(jq -cS . <<<"$raw")" || return 1
+    [[ "sha256:$(hash_value "$canonical")" == "$reported" ]] || return 1
+  fi
+
+  # The harness invokes fwc with the default targets. Check these before
+  # comparing evidence, so a consistently weakened predicate cannot pass.
+  jq -ceS --arg zone "$ZONE" '
+    def minimum($n): type == "number" and floor == . and . >= $n;
+    def fresh: minimum(0) and . <= 60;
+    def valid:
+      .target as $t | .measured_value as $m
+      | $t.node_count_gte == 3 and ($m.node_count | minimum(3))
+        and $m.telemetry_state == "available" and $m.zone == $zone
+        and (if .gate_id == "mesh-inventory-placement" then
+          $t.connectors_meeting_predicate == 3 and $t["placement.replica_count"] == 2
+          and $t["placement.has_mesh_replica"] == true
+          and ($m.connectors_meeting_predicate | minimum(3))
+          and ($m["placement.replica_count"] | minimum(2)) and $m["placement.has_mesh_replica"] == true
+        elif .gate_id == "mesh-lifecycle-state-replication" then
+          $t.connectors_meeting_predicate == 3 and $t.replica_count == 2
+          and $t.last_replicated_age_seconds_lte == 60
+          and ($m.connectors_meeting_predicate | minimum(3)) and ($m.replica_count | minimum(2))
+          and ($m.last_replicated_seq | minimum(1)) and $m.advancement_verified == true
+          and ($m.last_replicated_age_seconds | fresh)
+        elif .gate_id == "mesh-audit-chain-quorum" then
+          $t.quorum_signed_checkpoints == 1 and $t.quorum_signers == 2
+          and $t.checkpoint_age_seconds_lte == 60 and ($m.checkpoint_age_seconds | fresh)
+          and ($m.quorum_signed_checkpoints | minimum(1)) and ($m.quorum_signers | minimum(2))
+          and $m.quorum_signers < $m.node_count and $m.checkpoint_verified == true
+        elif .gate_id == "mesh-policy-object-distribution" then
+          $t.peer_count == 2 and $t.verified_owner_signatures == true
+          and ($m.peer_count | minimum(2)) and $m.peer_count < $m.node_count
+          and $m.verified_owner_signatures == true
+          and ($m.owner_signature_age_seconds == null or ($m.owner_signature_age_seconds | minimum(0)))
+        else false end);
+    select(.schema_version == "1.3.0" and .targets == {
+      min_connectors:3, replica_count:2, state_staleness_seconds:60,
+      audit_staleness_seconds:60, policy_peer_count:2
+    } and all(.gates[]; valid))
+    | .gates |= map(
+        if .gate_id == "mesh-lifecycle-state-replication" then del(.measured_value.last_replicated_age_seconds)
+        elif .gate_id == "mesh-audit-chain-quorum" then del(.measured_value.checkpoint_age_seconds)
+        elif .gate_id == "mesh-policy-object-distribution" and .measured_value.owner_signature_age_seconds != null
+          then .measured_value.owner_signature_age_seconds = "observed"
+        else . end)
+  ' <<<"$raw"
 }
 
 record_log() {
@@ -109,8 +174,18 @@ while [[ $# -gt 0 ]]; do
       ;;
     --live-placement)
       LIVE_PLACEMENT=true
-      PLACEMENT_ARGS=(--live-placement)
       shift
+      ;;
+    --live-replication) LIVE_REPLICATION=true; shift ;;
+    --live-audit) LIVE_AUDIT=true; shift ;;
+    --live-policy) LIVE_POLICY=true; shift ;;
+    --zone)
+      if [[ "${2:-}" != z:?* || -n "$ZONE" ]]; then
+        echo "Supply one explicit --zone such as z:work." >&2
+        exit 2
+      fi
+      ZONE="$2"
+      shift 2
       ;;
     --dry-run)
       DRY_RUN=true
@@ -127,6 +202,19 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ "$LIVE_REPLICATION" == true || "$LIVE_AUDIT" == true || "$LIVE_POLICY" == true ]]; then
+  if [[ -z "$ZONE" ]]; then
+    echo "Live replication, audit and policy require --zone." >&2
+    exit 2
+  fi
+fi
+if [[ -n "$ZONE" ]]; then LIVE_PLACEMENT=true; fi
+if [[ "$LIVE_PLACEMENT" == true ]]; then PLACEMENT_ARGS+=(--live-placement); fi
+if [[ "$LIVE_REPLICATION" == true ]]; then PLACEMENT_ARGS+=(--live-replication); fi
+if [[ "$LIVE_AUDIT" == true ]]; then PLACEMENT_ARGS+=(--live-audit); fi
+if [[ "$LIVE_POLICY" == true ]]; then PLACEMENT_ARGS+=(--live-policy); fi
+if [[ -n "$ZONE" ]]; then PLACEMENT_ARGS+=(--zone "$ZONE"); fi
 
 if [[ -z "${OUT_ROOT}" ]]; then
   OUT_ROOT="${REPO_ROOT}/artifacts/mesh-cutover-gates/3node/${RUN_ID}"
@@ -160,6 +248,7 @@ if [[ "${DRY_RUN}" == "true" ]]; then
     --arg schema_version "${SCHEMA_VERSION}" \
     --arg run_id "${RUN_ID}" \
     --arg status "planned" \
+    --argjson probe_args "$(jq -n --args '$ARGS.positional' -- "${PLACEMENT_ARGS[@]}")" \
     --argjson host_count "${host_count}" \
     '{
       schema_version: $schema_version,
@@ -167,7 +256,10 @@ if [[ "${DRY_RUN}" == "true" ]]; then
       status: $status,
       host_count: $host_count,
       required_hosts: 3,
-      proof_contract: "Run without --dry-run and provide at least three live host endpoints; green proof requires every host to report four green gates and the same data_hash."
+      probe_args: $probe_args,
+      proof_contract: (if $probe_args | index("--zone") then
+        "Three distinct observers must agree on all four green gates with verified hashes and independently fresh measurements."
+        else "At least three live host endpoints must report four green gates and the same data_hash." end)
     }' > "${SUMMARY_JSON}"
   record_log "plan" "pass" 0 "$(jq -c '.' "${SUMMARY_JSON}")"
   printf 'planned: %s\n' "${SUMMARY_JSON}"
@@ -193,6 +285,7 @@ fi
 start_ms="$(now_ms)"
 host_summaries=()
 expected_data_hash=""
+expected_evidence_hash=""
 failures=0
 
 for index in "${!HOSTS[@]}"; do
@@ -217,7 +310,21 @@ for index in "${!HOSTS[@]}"; do
   report="$(cutover_report "${output_path}" "${LIVE_PLACEMENT}")"
   reason="$(jq -r '.reason // empty' <<<"${report}")"
   data_hash="$(jq -r '.data_hash // empty' <<<"${report}")"
-  if [[ -z "${reason}" ]]; then
+  if [[ -z "$reason" && -n "$ZONE" ]]; then
+    if [[ "$LIVE_REPLICATION" != true || "$LIVE_AUDIT" != true || "$LIVE_POLICY" != true ]]; then
+      reason="incomplete-live-probe"
+    elif evidence="$(live_evidence "$output_path" "$data_hash")"; then
+      evidence_hash="sha256:$(hash_value "$evidence")"
+      report="$(jq -c --arg hash "$evidence_hash" '. + {evidence_hash:$hash}' <<<"$report")"
+      if [[ -z "$expected_evidence_hash" ]]; then
+        expected_evidence_hash="$evidence_hash"
+      elif [[ "$evidence_hash" != "$expected_evidence_hash" ]]; then
+        reason="live-evidence-mismatch"
+      fi
+    else
+      reason="invalid-live-evidence"
+    fi
+  elif [[ -z "${reason}" ]]; then
     if [[ -z "${expected_data_hash}" ]]; then
       expected_data_hash="${data_hash}"
     elif [[ "${data_hash}" != "${expected_data_hash}" ]]; then
@@ -257,7 +364,8 @@ printf '%s\n' "${host_summaries[@]}" | jq -s \
   --arg schema_version "${SCHEMA_VERSION}" \
   --arg run_id "${RUN_ID}" \
   --arg status "${status}" \
-  --arg data_hash "${expected_data_hash}" \
+  --arg zone "$ZONE" \
+  --arg evidence_hash "$expected_evidence_hash" \
   --argjson host_count "${#HOSTS[@]}" \
   --argjson failures "${failures}" \
   --argjson duration_ms "${total_elapsed_ms}" \
@@ -269,9 +377,12 @@ printf '%s\n' "${host_summaries[@]}" | jq -s \
     required_hosts: 3,
     failures: $failures,
     duration_ms: $duration_ms,
-    agreed_data_hash: $data_hash,
+    agreed_data_hash: (if $failures == 0 and (map(.data_hash) | unique | length) == 1 then .[0].data_hash else null end),
     hosts: .
-  }' > "${SUMMARY_JSON}"
+  } + (if $zone == "" then {} else {
+    zone: $zone, comparison_mode: "verified-gates-excluding-ages",
+    agreed_evidence_hash: (if $failures == 0 then $evidence_hash else null end)
+  } end)' > "${SUMMARY_JSON}"
 
 jq -n \
   --arg schema_version "${SCHEMA_VERSION}" \

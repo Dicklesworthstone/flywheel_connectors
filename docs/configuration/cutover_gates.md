@@ -123,6 +123,119 @@ sets, unavailable authority, concurrent measurements or an exhausted total
 budget yield `skip`. Incomplete evidence can establish a positive lower bound.
 A negative result requires a complete observation.
 
+### Audit witnesses
+
+Use a durable host lifecycle store. Its adjacent journal adds
+`.invoke-audit.journal` to the lifecycle filename. A memory-only store cannot
+supply a checkpoint. Point `FCP_HOST_MESH_AUDIT_FILE` at a trusted JSON file
+like this on node A. Replace the public key placeholders with the actual
+64-character Ed25519 public keys of the remote members.
+
+```json
+{
+  "zones": [{
+    "zone_id": "z:work",
+    "epoch_id": "node-a.1",
+    "head_file": "/var/lib/fcp/audit/work-head.json",
+    "signers": [
+      {"node_id": "node-b", "public_key_hex": "<B_PUBLIC_HEX>"},
+      {"node_id": "node-c", "public_key_hex": "<C_PUBLIC_HEX>"}
+    ]
+  }]
+}
+```
+
+Each witness needs an independently trusted, complete journal copy and a
+private persistent directory dedicated to this source journal. Protect the
+journal like the original host data. It may contain multiple zones. The
+commands below do not transport journals. Keep the witness key and its
+continuity directory on that witness. Retain both across restarts.
+
+Use the same committee and epoch on each machine. An FCP key ID is the first
+eight bytes of BLAKE3 over the bytes of `fcp.kid.v2` followed by the raw
+32-byte public key, encoded in lowercase hex.
+
+```bash
+committee=(--zone z:work --epoch node-a.1
+  --issuer-key "$B_KID=$B_PUBLIC_HEX" --issuer-key "$C_KID=$C_PUBLIC_HEX")
+
+# On each witness, with its own local key and persistent directory
+fwc audit chain attest "${committee[@]}" --journal "$LOCAL_COPY" \
+  --signing-key-file "$LOCAL_KEY_FILE" --witness-dir "$WITNESS_DIR" > "$DETACHED"
+
+# On the observer, after receiving both detached signatures
+head=/var/lib/fcp/audit/work-head.json
+pending=$(mktemp "$head.XXXXXX") &&
+  fwc audit chain assemble "${committee[@]}" --journal "$HOST_JOURNAL" \
+    --attestation node-b.json --attestation node-c.json > "$pending" &&
+  mv -- "$pending" "$head"
+```
+
+Each local key file holds one 32-byte Ed25519 signing seed in hex.
+The first retained history establishes the witness anchor. Later signatures
+require that anchor in the same zone's history. The commands check every
+record against host recovery rules. Both commands default to all configured
+signers and a 60-second maximum tip age. For a committee of 2 to 64 witnesses,
+the same `--signer-count` may be set on both commands down to
+`n - floor((n - 1) / 3)`. Bind a new epoch when changing committees.
+
+Every live audit query rereads the published head. Membership, pinned keys,
+signed quorum, epoch, zone, sequence and entry ID must agree with the current
+writable durable host journal. An append to this zone requires new signatures.
+Age comes from the signed entry's event time and the host clock, so signing an
+old tip again cannot refresh it. A verified stale tip is red. Missing,
+unverifiable or superseded evidence yields `skip`.
+
+### Applied policy distribution
+
+On each host, set `FCP_HOST_MESH_POLICY_FILE` to a trusted JSON configuration.
+The following example selects the state file written by `fwc policy bundle
+apply` on node A. On B and C list the other members, including A. Each end
+must explicitly authorize the other for this zone.
+
+```json
+{
+  "zones": [{
+    "zone_id": "z:work",
+    "owner_key_id": "work-owner",
+    "owner_public_key_hex": "<OWNER_PUBLIC_HEX>",
+    "state_file": "/var/lib/fcp/policy/work-state.json",
+    "peers": ["node-b", "node-c"]
+  }]
+}
+```
+
+The owner label and public key must match the signed bundle. The host rereads
+the current applied state (up to 1 MiB), checks the canonical hash and
+signature, and compares nonce-bound proofs with up to 32 authorized peers.
+The query transmits neither the policy nor an expected digest. Only matching
+remote peers count. A full set of valid responses below target is red. Partial
+answers below target yield `skip`. This proves distribution of a particular
+owner-signed bundle. Runtime enforcement is a separate property.
+
+### Measure all four gates
+
+Both configuration files are loaded at host startup. Replace the head and
+applied state files atomically as evidence changes. Live checks require one
+explicit zone, positive freshness windows and at least two remote policy peers.
+
+```bash
+fwc --json --host https://node-a.example.net mesh cutover-gates \
+  --zone z:work --live-replication --live-audit --live-policy \
+  --admin-token-file /run/secrets/fcp-host-owner
+
+# With FCP_HOST_ADMIN_BEARER_TOKEN set, after establishing baselines on each host
+scripts/e2e/mesh_cutover_gates_3node.sh \
+  --hosts https://node-a.example.net,https://node-b.example.net,https://node-c.example.net \
+  --zone z:work --live-replication --live-audit --live-policy
+```
+
+The three-node check verifies each report's hash, observer identity, default
+thresholds and freshness independently. It compares the remaining evidence
+across hosts, allowing observation ages to differ. When only ages differ,
+`agreed_data_hash` is null and `agreed_evidence_hash` records the common
+comparison result. Keep each original report for its exact measurements.
+
 ### Public host probe
 
 When `--host` is provided without a protected measurement, the command performs a redaction-safe host-admin
