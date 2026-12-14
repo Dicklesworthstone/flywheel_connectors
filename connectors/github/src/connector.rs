@@ -34,6 +34,7 @@ use crate::client::{
 use crate::error::GitHubError;
 use crate::types::{
     CreateIssueRequest, CreatePullRequestRequest, MergePullRequestRequest, PageRequest,
+    PullRequestFilters,
 };
 
 const GITHUB_DEFAULT_OAUTH_SCOPES: &[&str] = &["repo", "read:user"];
@@ -836,6 +837,37 @@ impl GitHubConnector {
                     },
                 ),
                 op_info(
+                    "github.list_pull_requests",
+                    "List pull requests in one repository with branch and state filters",
+                    json!({
+                        "type": "object",
+                        "required": ["owner", "repo"],
+                        "properties": {
+                            "owner": {"type": "string"},
+                            "repo": {"type": "string"},
+                            "state": {"type": "string", "enum": ["open", "closed", "all"], "default": "open"},
+                            "head": {"type": "string", "minLength": 3, "description": "Source branch qualified as owner:branch."},
+                            "base": {"type": "string", "minLength": 1, "description": "Destination branch name."},
+                            "sort": {"type": "string", "enum": ["created", "updated", "popularity", "long-running"]},
+                            "direction": {"type": "string", "enum": ["asc", "desc"]},
+                            "page": {"type": "integer", "minimum": 1, "default": 1},
+                            "per_page": {"type": "integer", "minimum": 1, "maximum": 100, "default": 100},
+                            "after": {"type": "string", "minLength": 1, "maxLength": 4096}
+                        }
+                    }),
+                    issue_page_output_schema("pull_requests"),
+                    "github.read",
+                    RiskLevel::Low,
+                    SafetyTier::Safe,
+                    IdempotencyClass::Strict,
+                    AgentHint {
+                        when_to_use: "List repository pull requests without the search result cap. Keep filters fixed and pass next_page and any next_after to continue.".into(),
+                        common_mistakes: vec!["Qualify the head branch with its source owner, including for forks.".into()],
+                        examples: vec![r#"{"owner":"octocat","repo":"hello-world","base":"main","head":"contributor:fix/docs"}"#.into()],
+                        related: vec![CapabilityId::from_static("github.get_pull_request"), CapabilityId::from_static("github.search_issues")],
+                    },
+                ),
+                op_info(
                     "github.create_pull_request",
                     "Create a pull request",
                     json!({
@@ -1322,6 +1354,7 @@ impl GitHubConnector {
             "github.get_issue" => Self::invoke_get_issue(&client, input).await,
             "github.list_issues" => Self::invoke_list_issues(&client, input).await,
             "github.search_issues" => Self::invoke_search_issues(&client, input).await,
+            "github.list_pull_requests" => Self::invoke_list_pull_requests(&client, input).await,
             "github.create_pull_request" => Self::invoke_create_pull_request(&client, input).await,
             "github.get_pull_request" => Self::invoke_get_pull_request(&client, input).await,
             "github.merge_pull_request" => Self::invoke_merge_pull_request(&client, input).await,
@@ -1452,6 +1485,26 @@ impl GitHubConnector {
             "total_count": results.total_count,
             "incomplete_results": results.incomplete_results
         }))
+    }
+
+    async fn invoke_list_pull_requests(
+        client: &GitHubClient,
+        input: serde_json::Value,
+    ) -> FcpResult<serde_json::Value> {
+        let page = page_request(&input, false)?;
+        let (pulls, next_page, next_after) = client
+            .list_pull_requests(
+                require_str(&input, "owner")?,
+                require_str(&input, "repo")?,
+                pull_filters(&input)?,
+                page,
+            )
+            .await
+            .map_err(|error| error.to_fcp_error())?;
+        Ok(json!({"pull_requests": pulls, "pagination": {
+            "page": page.page, "per_page": page.per_page, "returned": pulls.len(),
+            "next_page": next_page, "next_after": next_after
+        }}))
     }
 
     async fn invoke_create_pull_request(
@@ -1902,6 +1955,20 @@ fn issue_filters(input: &serde_json::Value) -> FcpResult<(&str, Option<&str>)> {
     Ok((state, issue_cursor(input)?))
 }
 
+fn pull_filters(input: &serde_json::Value) -> FcpResult<PullRequestFilters<'_>> {
+    let field = |key: &str| input.get(key).map(|_| require_str(input, key)).transpose();
+    let filters = PullRequestFilters {
+        state: field("state")?.unwrap_or("open"),
+        head: field("head")?,
+        base: field("base")?,
+        sort: field("sort")?,
+        direction: field("direction")?,
+        after: field("after")?,
+    };
+    crate::client::validate_pull_filters(filters).map_err(|error| error.to_fcp_error())?;
+    Ok(filters)
+}
+
 fn issue_cursor(input: &serde_json::Value) -> FcpResult<Option<&str>> {
     let after = input
         .get("after")
@@ -2019,6 +2086,7 @@ fn github_capability_for_operation(operation: &str) -> FcpResult<CapabilityId> {
         "github.get_issue"
         | "github.list_issues"
         | "github.list_issue_comments"
+        | "github.list_pull_requests"
         | "github.search_issues"
         | "github.get_pull_request"
         | "github.get_repo"
@@ -2074,6 +2142,12 @@ fn validate_github_input(operation: &str, input: &serde_json::Value) -> FcpResul
         "github.search_issues" | "github.search_repos" | "github.search_code" => {
             require_str(input, "query")?;
             page_request(input, true)?;
+        }
+        "github.list_pull_requests" => {
+            require_str(input, "owner")?;
+            require_str(input, "repo")?;
+            pull_filters(input)?;
+            page_request(input, false)?;
         }
         "github.create_pull_request" => {
             require_str(input, "owner")?;
@@ -2177,7 +2251,7 @@ fn resource_uris_for_operation(
             let issue_number = require_u32(input, "issue_number")?;
             vec![format!("{}/issues/{issue_number}", repo_uri(owner, repo)?)]
         }
-        "github.create_pull_request" => {
+        "github.create_pull_request" | "github.list_pull_requests" => {
             let owner = require_str(input, "owner")?;
             let repo = require_str(input, "repo")?;
             vec![format!("{}/pulls", repo_uri(owner, repo)?)]
@@ -2798,6 +2872,7 @@ mod tests {
         assert!(op_ids.contains(&"github.create_issue"));
         assert!(op_ids.contains(&"github.get_issue"));
         assert!(op_ids.contains(&"github.list_issue_comments"));
+        assert!(op_ids.contains(&"github.list_pull_requests"));
         assert!(op_ids.contains(&"github.search_issues"));
         assert!(op_ids.contains(&"github.create_pull_request"));
         assert!(op_ids.contains(&"github.get_pull_request"));
@@ -2809,7 +2884,7 @@ mod tests {
         assert!(op_ids.contains(&"github.get_file_content"));
         assert!(op_ids.contains(&"github.search_code"));
         assert!(op_ids.contains(&"github.process_webhook"));
-        assert_eq!(ops.len(), 17);
+        assert_eq!(ops.len(), 18);
     }
 
     #[fcp_async_core::runtime::test]
@@ -3458,6 +3533,7 @@ mod tests {
         let read_ops = [
             "github.get_issue",
             "github.list_issue_comments",
+            "github.list_pull_requests",
             "github.get_pull_request",
             "github.get_repo",
             "github.get_file_content",
@@ -3492,6 +3568,7 @@ mod tests {
         "github.create_issue",
         "github.get_issue",
         "github.list_issue_comments",
+        "github.list_pull_requests",
         "github.search_issues",
         "github.create_pull_request",
         "github.get_pull_request",
@@ -3710,7 +3787,7 @@ mod tests {
         let connector = GitHubConnector::new();
         let result = connector.handle_introspect().await.unwrap();
         let ops = result["operations"].as_array().unwrap();
-        assert_eq!(ops.len(), 17, "Expected 17 operations");
+        assert_eq!(ops.len(), 18, "Expected 18 operations");
     }
 
     #[fcp_async_core::runtime::test]

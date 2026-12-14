@@ -98,6 +98,7 @@ async fn setup_handshake(connector: &mut GitHubConnector, caps: &[&str]) -> Ed25
             "github.merge_pull_request" | "github.trigger_workflow" => "github.admin",
             "github.get_issue"
             | "github.list_issue_comments"
+            | "github.list_pull_requests"
             | "github.list_issues"
             | "github.search_issues"
             | "github.get_pull_request"
@@ -393,6 +394,136 @@ async fn search_issues_happy_path() {
 // ============================================================================
 // Pull Request Tests
 // ============================================================================
+
+#[fcp_async_core::test]
+async fn repository_pull_listing_retains_filters_and_head_identity_across_pages() {
+    let server = MockServer::start().await;
+    let op = "github.list_pull_requests";
+    let mut connector = GitHubConnector::new();
+    setup_configure(&mut connector, &server.uri()).await;
+    let key = setup_handshake(&mut connector, &[op]).await;
+    let token = generate_bound_token_with_resources(
+        &key,
+        &connector,
+        op,
+        &["github://octocat/hello-world/pulls"],
+    );
+    let mut req = json!({
+        "operation":op, "capability_token":token,
+        "input":{
+            "owner":"octocat", "repo":"hello-world", "state":"all", "head":"fork:fix/a+b",
+            "base":"release/1&2", "sort":"updated", "direction":"asc", "page":1001, "per_page":1
+        }
+    });
+    let mut closed = github_pr_response(7, "Earlier change", "closed");
+    closed["head"] = json!({"ref":"fix/a+b","label":"fork:fix/a+b","sha":"abc123","repo":null});
+    closed["base"] = json!({
+        "ref":"release/1&2", "sha":"def456", "repo":{"full_name":"Octocat/Hello-World"}
+    });
+    closed["user"] = json!(null);
+    closed["merged_at"] = json!("2026-01-17T12:00:00Z");
+    assert!(closed.as_object_mut().unwrap().remove("merged").is_some());
+    let mut open = github_pr_response(9, "Still open", "open");
+    open["head"] = closed["head"].clone();
+    open["head"]["sha"] = json!("ff0123");
+    open["base"] = closed["base"].clone();
+    for (page, item) in [("1001", &closed), ("1002", &open)] {
+        let mut matcher = Mock::given(method("GET"))
+            .and(path("/repos/octocat/hello-world/pulls"))
+            .and(header("authorization", PROVIDER_AUTHORIZATION))
+            .and(query_param("state", "all"))
+            .and(query_param("head", "fork:fix/a+b"))
+            .and(query_param("base", "release/1&2"))
+            .and(query_param("sort", "updated"))
+            .and(query_param("direction", "asc"))
+            .and(query_param("page", page))
+            .and(query_param("per_page", "1"));
+        let mut reply = ResponseTemplate::new(200).set_body_json(json!([item]));
+        if page == "1001" {
+            reply = reply.insert_header(
+                "Link",
+                "<https://other.invalid/repos/other/project/pulls?state=open&page=1002&after=next%2F%2B%3D>; rel=\"next\"",
+            );
+        } else {
+            matcher = matcher.and(query_param("after", "next/+="));
+        }
+        matcher.respond_with(reply).expect(1).mount(&server).await;
+    }
+    let first = connector.handle_invoke(req.clone()).await.unwrap();
+    assert_eq!(first["pull_requests"], json!([closed]));
+    assert_eq!(first["pagination"]["next_page"], 1002);
+    assert_eq!(first["pagination"]["next_after"], "next/+=");
+    req["input"]["page"] = first["pagination"]["next_page"].clone();
+    req["input"]["after"] = first["pagination"]["next_after"].clone();
+    let last = connector.handle_invoke(req).await.unwrap();
+    assert_eq!(last["pull_requests"], json!([open]));
+    assert_eq!(last["pagination"]["returned"], 1);
+    assert!(last["pagination"]["next_page"].is_null());
+    assert!(last["pagination"]["next_after"].is_null());
+    server.verify().await;
+}
+
+#[fcp_async_core::test]
+async fn repository_pull_listing_rejects_wrong_scope_filters_and_mismatched_results() {
+    let server = MockServer::start().await;
+    let op = "github.list_pull_requests";
+    let mut connector = GitHubConnector::new();
+    setup_configure(&mut connector, &server.uri()).await;
+    let key = setup_handshake(&mut connector, &[op]).await;
+    let token = generate_bound_token_with_resources(
+        &key,
+        &connector,
+        op,
+        &["github://octocat/hello-world/pulls"],
+    );
+    let req = json!({
+        "operation":op, "capability_token":token,
+        "input":{"owner":"octocat", "repo":"hello-world"}
+    });
+    for (field, bad) in [
+        ("repo", json!("elsewhere")),
+        ("head", json!("branch")),
+        ("head", json!("other/team:branch")),
+        ("head", json!("fork:")),
+        ("base", json!("bad\nbranch")),
+        ("state", json!("merged")),
+        ("sort", json!("popular")),
+        ("direction", json!("up")),
+        ("after", json!(null)),
+        ("page", json!(0)),
+        ("per_page", json!(101)),
+    ] {
+        let mut invalid = req.clone();
+        invalid["input"][field] = bad;
+        invalid["input"]["resource_uri"] = json!("github://octocat/hello-world/pulls");
+        let simulation = connector
+            .handle_simulate(json!({
+                "type":"simulate", "id":"preview", "connector_id":"fcp.github", "zone_id":"z:work",
+                "operation":op, "capability_token":token, "input":invalid["input"]
+            }))
+            .await
+            .unwrap();
+        assert_eq!(simulation["would_succeed"], false, "{field}");
+        assert!(connector.handle_invoke(invalid).await.is_err(), "{field}");
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+    let mut other = github_pr_response(1, "Wrong repository", "open");
+    other["base"]["repo"] = json!({"full_name":"elsewhere/hello-world"});
+    Mock::given(method("GET"))
+        .and(path("/repos/octocat/hello-world/pulls"))
+        .and(query_param("state", "open"))
+        .and(query_param("page", "1"))
+        .and(query_param("per_page", "100"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([other])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert!(matches!(
+        connector.handle_invoke(req).await,
+        Err(fcp_core::FcpError::InvalidRequest { .. })
+    ));
+    server.verify().await;
+}
 
 /// Create pull request happy path.
 #[fcp_async_core::test]
@@ -1480,6 +1611,7 @@ async fn pagination_and_content_schemas_match_manifest_and_introspection() {
         "github.search_repos",
         "github.search_code",
         "github.list_issues",
+        "github.list_pull_requests",
         "github.list_workflows",
         "github.get_file_content",
         "github.add_issue_comment",
@@ -2149,7 +2281,7 @@ async fn lifecycle_shutdown_clean() {
     assert_eq!(result["status"], "shutdown");
 }
 
-/// Introspect exposes all 12 operations with schemas.
+/// Introspect exposes all operations with schemas.
 #[fcp_async_core::test]
 async fn lifecycle_introspect_all_operations() {
     let connector = GitHubConnector::new();
@@ -2163,8 +2295,13 @@ async fn lifecycle_introspect_all_operations() {
 
     let expected_ops = [
         "github.create_issue",
+        "github.add_issue_comment",
+        "github.list_issue_comments",
+        "github.list_issues",
+        "github.set_issue_state",
         "github.get_issue",
         "github.search_issues",
+        "github.list_pull_requests",
         "github.create_pull_request",
         "github.get_pull_request",
         "github.merge_pull_request",
@@ -2180,7 +2317,7 @@ async fn lifecycle_introspect_all_operations() {
     for expected in &expected_ops {
         assert!(op_ids.contains(expected), "missing operation: {expected}");
     }
-    assert_eq!(ops.len(), 17);
+    assert_eq!(ops.len(), expected_ops.len());
 
     for op in ops {
         assert!(

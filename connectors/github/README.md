@@ -31,6 +31,7 @@ The current crate exposes these operations:
 - `github.get_issue`
 - `github.list_issues`
 - `github.search_issues`
+- `github.list_pull_requests`
 - `github.create_pull_request`
 - `github.get_pull_request`
 - `github.merge_pull_request`
@@ -159,6 +160,7 @@ The current GitHub README slice documents the existing runtime surface:
 | `github.get_issue` | `GET /repos/{owner}/{repo}/issues/{issue_number}` | `github.read` | `Safe` | `Low` | `Strict` | Reads one issue by repository-local issue number. |
 | `github.list_issues` | `GET /repos/{owner}/{repo}/issues` | `github.read` | `Safe` | `Low` | `Strict` | Lists issues in one repository and excludes pull requests. |
 | `github.search_issues` | `GET /search/issues?q={query}` | `github.read` | `Safe` | `Low` | `Strict` | Searches issues and pull requests using GitHub search syntax. |
+| `github.list_pull_requests` | `GET /repos/{owner}/{repo}/pulls` | `github.read` | `Safe` | `Low` | `Strict` | Lists one repository's pull requests by state and branch. |
 | `github.create_pull_request` | `POST /repos/{owner}/{repo}/pulls` | `github.write` | `Risky` | `Medium` | `None` | Opens a new pull request from `head` to `base`. |
 | `github.get_pull_request` | `GET /repos/{owner}/{repo}/pulls/{pull_number}` | `github.read` | `Safe` | `Low` | `Strict` | Reads one pull request by repository-local pull number. |
 | `github.merge_pull_request` | `PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge` | `github.admin` | `Risky` | `High` | `None` | Merges a pull request using optional merge settings. |
@@ -171,6 +173,14 @@ The current GitHub README slice documents the existing runtime surface:
 | `github.process_webhook` | local only, no provider egress | `github.process_webhook` | `Safe` | `Low` | `Strict` | Converts a host-verified webhook payload into a typed event object. |
 
 ## Pagination, Repository Refs, And Workflow Inputs
+
+Use `github.list_pull_requests` with `github.read` on `github://{owner}/{repo}/pulls` to find a pull request or review repository history beyond the search result limit. This example finds open changes from a fork into `main`.
+
+```json
+{"owner":"octocat","repo":"hello-world","head":"contributor:fix/docs","base":"main","sort":"updated","direction":"desc","per_page":25}
+```
+
+Only `owner` and `repo` are required. Choose `open` (the default), `closed`, or `all` for `state`. The `sort` options are `created`, `updated`, `popularity`, and `long-running`. Set `direction` to `asc` or `desc`. The response preserves provider fields in `pull_requests`, including `head.sha`, `merged_at`, and nullable author or fork metadata. Keep all selectors and `per_page` (1–100, default 100) fixed. Pass `pagination.next_page` as `page` and any non-null `pagination.next_after` as `after`. Stop when `next_page` is null. Use `github.get_pull_request` for detailed change counts and mergeability.
 
 Issue and pull request creation require a provider receipt with a positive ID and number and matching API and web URLs under the admitted repository. Pull request creation also confirms the requested head owner, case-sensitive head and base branches, and draft status. For either creation operation, an uncertain transport outcome, incomplete response, or mismatched receipt is terminal for automatic replay. Check the repository before deciding whether to submit another create request.
 

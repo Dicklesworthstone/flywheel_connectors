@@ -158,6 +158,7 @@ impl GitHubHttpResourceBinding {
                 | "github.list_issue_comments"
                 | "github.get_issue"
                 | "github.list_issues"
+                | "github.list_pull_requests"
                 | "github.create_pull_request"
                 | "github.get_pull_request"
                 | "github.merge_pull_request"
@@ -174,14 +175,22 @@ impl GitHubHttpResourceBinding {
         let repository = format!("github://{owner}/{repo}");
         let prefix = format!("/repos/{owner}/{repo}");
         let (method, suffix, resource_suffix) = match operation {
-            "github.list_issues" => {
+            "github.list_issues" | "github.list_pull_requests" => {
                 let state = input.get("state").map_or(Ok("open"), |value| {
-                    value.as_str().filter(|s| matches!(*s, "open" | "closed" | "all")).ok_or_else(refused)
+                    value
+                        .as_str()
+                        .filter(|s| matches!(*s, "open" | "closed" | "all"))
+                        .ok_or_else(refused)
                 })?;
                 let (page, per_page) = pagination(input, false)?;
-                let mut suffix = format!("/issues?state={state}&page={page}&per_page={per_page}");
+                let pulls = operation == "github.list_pull_requests";
+                let collection = if pulls { "/pulls" } else { "/issues" };
+                let mut suffix = format!("{collection}?state={state}&page={page}&per_page={per_page}");
+                if pulls {
+                    append_pull_filters(&mut suffix, input)?;
+                }
                 append_issue_cursor(&mut suffix, input)?;
-                ("GET", suffix, "/issues".to_owned())
+                ("GET", suffix, collection.to_owned())
             }
             "github.add_issue_comment" | "github.list_issue_comments" => {
                 let number = required_u32(input, "issue_number")?;
@@ -380,6 +389,37 @@ fn pagination(input: &Value, search: bool) -> HostResult<(u32, u32)> {
     Ok((page, per_page))
 }
 
+fn append_pull_filters(suffix: &mut String, input: &Value) -> HostResult<()> {
+    let valid_branch = |name: &str| {
+        !name.is_empty() && !name.contains([':', ' ']) && !name.chars().any(char::is_control)
+    };
+    for field in ["head", "base", "sort", "direction"] {
+        let Some(value) = input.get(field) else {
+            continue;
+        };
+        let value = value.as_str().ok_or_else(refused)?;
+        let valid = match field {
+            "head" => {
+                let (owner, branch) = value.split_once(':').ok_or_else(refused)?;
+                validate_repo_segment(owner)?;
+                valid_branch(branch)
+            }
+            "base" => valid_branch(value),
+            "sort" => matches!(value, "created" | "updated" | "popularity" | "long-running"),
+            "direction" => matches!(value, "asc" | "desc"),
+            _ => false,
+        };
+        if !valid {
+            return Err(refused());
+        }
+        suffix.push('&');
+        suffix.push_str(field);
+        suffix.push('=');
+        suffix.push_str(&encode(value));
+    }
+    Ok(())
+}
+
 fn append_issue_cursor(suffix: &mut String, input: &Value) -> HostResult<()> {
     if let Some(after) = input.get("after") {
         let cursor = after
@@ -557,6 +597,14 @@ mod tests {
         let cases = [
             ("github.get_repo", json!({}), "GET", "", "", None),
             (
+                "github.list_pull_requests",
+                json!({}),
+                "GET",
+                "/pulls?state=open&page=1&per_page=100",
+                "/pulls",
+                None,
+            ),
+            (
                 "github.list_issue_comments",
                 json!({"issue_number": 42}),
                 "GET",
@@ -679,6 +727,65 @@ mod tests {
             assert!(
                 binding
                     .resource_uris(&request(op, "GET", &replacement, None), None)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn pull_listing_binds_filters_pagination_and_read_authority_to_one_collection() {
+        let op = "github.list_pull_requests";
+        let input = json!({
+            "owner":"o", "repo":"r", "state":"all", "page":2, "per_page":1,
+            "head":"fork:fix/a+b", "base":"release/1&2", "sort":"updated", "direction":"asc",
+            "after":"cursor/+=", "resource_uri":"github://o/r/issues"
+        });
+        let ctx = binding(op, input.clone());
+        let url = format!(
+            "{DEFAULT_API}/repos/o/r/pulls?state=all&page=2&per_page=1&head=fork%3Afix%2Fa%2Bb&base=release%2F1%262&sort=updated&direction=asc&after=cursor%2F%2B%3D"
+        );
+        assert_eq!(
+            GitHubHttpResourceBinding::invocation_resource("fcp.github", op, &input)
+                .unwrap()
+                .as_deref(),
+            Some("github://o/r/pulls")
+        );
+        assert_eq!(
+            ctx.resource_uris(&request(op, "GET", &url, None), None).unwrap(),
+            ["github://o/r/pulls"]
+        );
+        for (method, substitute) in [
+            ("POST", url.clone()),
+            ("GET", url.replace("/r/pulls", "/r/issues")),
+            ("GET", url.replace("/o/r/", "/o/other/")),
+            ("GET", url.replace("all", "closed")),
+            ("GET", url.replace("fork", "other")),
+            ("GET", url.replace("release", "other")),
+            ("GET", url.replace("updated", "created")),
+            ("GET", url.replace("asc", "desc")),
+            ("GET", url.replace("page=2", "page=3")),
+            ("GET", url.replace("cursor", "changed")),
+            ("GET", format!("{url}&base=main")),
+        ] {
+            assert!(
+                ctx.resource_uris(&request(op, method, &substitute, None), None)
+                    .is_err()
+            );
+        }
+        for (field, value) in [
+            ("head", json!("branch")),
+            ("head", json!("bad/owner:branch")),
+            ("base", json!("")),
+            ("state", json!("merged")),
+            ("sort", json!("invalid")),
+            ("direction", json!("up")),
+            ("after", json!(false)),
+            ("per_page", json!(101)),
+        ] {
+            let mut malformed = input.clone();
+            malformed[field] = value;
+            assert!(
+                GitHubHttpResourceBinding::invocation_resource("fcp.github", op, &malformed)
                     .is_err()
             );
         }

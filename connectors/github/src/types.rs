@@ -103,6 +103,32 @@ pub struct RepositoryIssue {
     pub fields: serde_json::Map<String, serde_json::Value>,
 }
 
+/// A list entry preserves provider metadata, including nullable authors and
+/// deleted head repositories. Fields only available on the detail endpoint
+/// (e.g. change counts and mergeability) must not acquire synthetic defaults.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RepositoryPullRequest {
+    pub id: u64,
+    pub number: u32,
+    pub title: String,
+    pub state: String,
+    pub head: serde_json::Map<String, serde_json::Value>,
+    pub base: serde_json::Map<String, serde_json::Value>,
+    #[serde(flatten)]
+    pub fields: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Filters for one page of the repository pull request collection.
+#[derive(Debug, Clone, Copy)]
+pub struct PullRequestFilters<'a> {
+    pub state: &'a str,
+    pub head: Option<&'a str>,
+    pub base: Option<&'a str>,
+    pub sort: Option<&'a str>,
+    pub direction: Option<&'a str>,
+    pub after: Option<&'a str>,
+}
+
 /// GitHub pull request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PullRequest {

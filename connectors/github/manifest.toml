@@ -5,7 +5,7 @@ min_mesh_version = "2.0.0"
 min_protocol = "fcp2-sym/2.0"
 protocol_features = []
 max_datagram_bytes = 65000
-interface_hash = "blake3-256:fcp.interface.v2:08d96d23c1944984d3fe3a0e1b3ae30c8d0cd360f5b5a9f02fd934f7ffece597"
+interface_hash = "blake3-256:fcp.interface.v2:ad294d007abb8e467014942876268e31503b826e1808537fe8b04cc7732d8606"
 
 [connector]
 id = "fcp.github"
@@ -454,6 +454,87 @@ when_to_use = "Search for issues or PRs matching a query."
 common_mistakes = ["Using non-GitHub search syntax"]
 examples = ['{"query": "is:open is:issue repo:octocat/hello-world"}']
 related = ["github.get_issue", "github.create_issue"]
+
+# ────────────────────────────────────────────────────────────────
+
+[provides.operations."github.list_pull_requests"]
+description = "List pull requests in one repository with branch and state filters"
+capability = "github.read"
+risk_level = "low"
+safety_tier = "safe"
+requires_approval = "none"
+idempotency = "strict"
+revocation_freshness = "safe"
+
+[provides.operations."github.list_pull_requests".input_schema]
+required = ["owner", "repo"]
+type = "object"
+[provides.operations."github.list_pull_requests".input_schema.properties.owner]
+type = "string"
+[provides.operations."github.list_pull_requests".input_schema.properties.repo]
+type = "string"
+[provides.operations."github.list_pull_requests".input_schema.properties.state]
+type = "string"
+enum = ["open", "closed", "all"]
+default = "open"
+[provides.operations."github.list_pull_requests".input_schema.properties.head]
+type = "string"
+minLength = 3
+description = "Source branch qualified as owner:branch."
+[provides.operations."github.list_pull_requests".input_schema.properties.base]
+type = "string"
+minLength = 1
+description = "Destination branch name."
+[provides.operations."github.list_pull_requests".input_schema.properties.sort]
+type = "string"
+enum = ["created", "updated", "popularity", "long-running"]
+[provides.operations."github.list_pull_requests".input_schema.properties.direction]
+type = "string"
+enum = ["asc", "desc"]
+[provides.operations."github.list_pull_requests".input_schema.properties.page]
+type = "integer"
+minimum = 1
+default = 1
+[provides.operations."github.list_pull_requests".input_schema.properties.per_page]
+type = "integer"
+minimum = 1
+maximum = 100
+default = 100
+[provides.operations."github.list_pull_requests".input_schema.properties.after]
+type = "string"
+minLength = 1
+maxLength = 4096
+
+[provides.operations."github.list_pull_requests".output_schema]
+type = "object"
+required = ["pull_requests", "pagination"]
+[provides.operations."github.list_pull_requests".output_schema.properties.pull_requests]
+type = "array"
+[provides.operations."github.list_pull_requests".output_schema.properties.pagination]
+type = "object"
+required = ["page", "per_page", "returned", "next_page", "next_after"]
+properties = { page = { type = "integer", minimum = 1 }, per_page = { type = "integer", minimum = 1, maximum = 100 }, returned = { type = "integer", minimum = 0 }, next_page = { type = ["integer", "null"] }, next_after = { type = ["string", "null"] } }
+
+[provides.operations."github.list_pull_requests".network_constraints]
+host_allow = ["api.github.com"]
+port_allow = [443]
+deny_localhost = true
+deny_private_ranges = true
+deny_tailnet_ranges = true
+require_sni = true
+deny_ip_literals = true
+require_host_canonicalization = true
+dns_max_ips = 16
+max_redirects = 0
+connect_timeout_ms = 10000
+total_timeout_ms = 30000
+max_response_bytes = 10485760
+
+[provides.operations."github.list_pull_requests".ai_hints]
+when_to_use = "List repository pull requests without the search result cap. Keep filters fixed and pass next_page and any next_after to continue."
+common_mistakes = ["Qualify the head branch with its source owner, including for forks."]
+examples = ['{"owner":"octocat","repo":"hello-world","base":"main","head":"contributor:fix/docs"}']
+related = ["github.get_pull_request", "github.search_issues"]
 
 # ────────────────────────────────────────────────────────────────
 
@@ -1062,6 +1143,7 @@ scope = "instance"
 "github.get_issue" = ["github.read"]
 "github.search_issues" = ["github.search"]
 "github.create_pull_request" = ["github.write"]
+"github.list_pull_requests" = ["github.read"]
 "github.get_pull_request" = ["github.read"]
 "github.merge_pull_request" = ["github.admin"]
 "github.get_repo" = ["github.read"]

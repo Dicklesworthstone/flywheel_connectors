@@ -24,8 +24,8 @@ use crate::{
     types::{
         ApiErrorResponse, CodeSearchItem, ConversationComment, CreateIssueRequest,
         CreatePullRequestRequest, Issue, IssueComment, IssueStateReceipt, MergePullRequestRequest,
-        MergeResult, PageRequest, PullRequest, Repository, RepositoryContent, RepositoryIssue,
-        SearchResults, WorkflowsResponse,
+        MergeResult, PageRequest, PullRequest, PullRequestFilters, Repository, RepositoryContent,
+        RepositoryIssue, RepositoryPullRequest, SearchResults, WorkflowsResponse,
     },
 };
 
@@ -42,6 +42,7 @@ fn response_limit(operation: &str) -> usize {
         "github.search_issues"
         | "github.list_issues"
         | "github.list_issue_comments"
+        | "github.list_pull_requests"
         | "github.search_repos"
         | "github.search_code"
         | "github.get_file_content" => 10 * 1024 * 1024,
@@ -602,6 +603,63 @@ impl GitHubClient {
     }
 
     // ── Pull Request operations ───────────────────────────────────
+
+    /// Fetch a bounded page of repository pull requests, retaining head SHAs.
+    ///
+    /// # Errors
+    /// Rejects invalid selectors, malformed entries and unusable continuations.
+    pub async fn list_pull_requests(
+        &self,
+        owner: &str,
+        repo: &str,
+        filters: PullRequestFilters<'_>,
+        pagination: PageRequest,
+    ) -> GitHubResult<(Vec<RepositoryPullRequest>, Option<u32>, Option<String>)> {
+        validate_owner_repo(owner, "owner")?;
+        validate_owner_repo(repo, "repo")?;
+        validate_pull_filters(filters)?;
+        let PageRequest { page, per_page } = pagination.validate(false)?;
+        let mut endpoint = format!(
+            "/repos/{owner}/{repo}/pulls?state={}&page={page}&per_page={per_page}",
+            filters.state
+        );
+        for (key, value) in [
+            ("head", filters.head),
+            ("base", filters.base),
+            ("sort", filters.sort),
+            ("direction", filters.direction),
+        ] {
+            if let Some(value) = value {
+                endpoint.push('&');
+                endpoint.push_str(key);
+                endpoint.push('=');
+                endpoint.push_str(&urlencoding::encode(value));
+            }
+        }
+        append_issue_cursor(&mut endpoint, filters.after)?;
+        let (pulls, links): (Vec<RepositoryPullRequest>, _) =
+            self.get_with_links("github.list_pull_requests", &endpoint).await?;
+        let repository = format!("{owner}/{repo}");
+        if pulls.len() > per_page as usize
+            || pulls.iter().any(|pull| {
+                pull.id == 0
+                    || pull.number == 0
+                    || !matches!(pull.state.as_str(), "open" | "closed")
+                    || (filters.state != "all" && pull.state != filters.state)
+                    || pull.base.get("repo").is_some_and(|base| {
+                        !base["full_name"]
+                            .as_str()
+                            .is_some_and(|name| name.eq_ignore_ascii_case(&repository))
+                    })
+            })
+        {
+            return Err(GitHubError::ValidationError {
+                message: "GitHub returned an invalid repository pull request page".into(),
+            });
+        }
+        let (next_page, next_after) = issue_continuation(&links, page, filters.after)?;
+        Ok((pulls, next_page, next_after))
+    }
 
     /// Create a pull request.
     ///
@@ -1547,6 +1605,35 @@ pub(crate) fn validate_issue_state_filter(state: &str) -> GitHubResult<()> {
     if !matches!(state, "open" | "closed" | "all") {
         return Err(GitHubError::ValidationError {
             message: "issue state must be open, closed or all".into(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_pull_filters(filters: PullRequestFilters<'_>) -> GitHubResult<()> {
+    validate_issue_state_filter(filters.state)?;
+    validate_issue_cursor(filters.after)?;
+    let valid_branch = |name: &str| {
+        !name.is_empty() && !name.contains([':', ' ']) && !name.chars().any(char::is_control)
+    };
+    if let Some(head) = filters.head {
+        let (owner, _) = head
+            .split_once(':')
+            .filter(|(_, branch)| valid_branch(branch))
+            .ok_or_else(|| GitHubError::ValidationError {
+                message: "head must be a source owner and branch in owner:branch form".into(),
+            })?;
+        validate_owner_repo(owner, "head owner")?;
+    }
+    if filters.base.is_some_and(|branch| !valid_branch(branch))
+        || !matches!(
+            filters.sort,
+            None | Some("created" | "updated" | "popularity" | "long-running")
+        )
+        || !matches!(filters.direction, None | Some("asc" | "desc"))
+    {
+        return Err(GitHubError::ValidationError {
+            message: "Invalid pull request base branch, sort field or sort direction".into(),
         });
     }
     Ok(())
