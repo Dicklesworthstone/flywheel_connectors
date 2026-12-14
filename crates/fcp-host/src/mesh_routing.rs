@@ -81,6 +81,8 @@ use crate::mesh_replay::{
 use crate::{HostError, HostResult};
 
 mod admission;
+/// Independent witnesses for the host's durable audit journal.
+pub mod audit_evidence;
 mod directory;
 mod discovery;
 mod inbound;
@@ -477,6 +479,8 @@ impl MeshForwardFailure {
 
 /// Mesh routing state shared by every host request.
 pub struct MeshRouter {
+    /// Optional per-zone signer pins and signed checkpoint feeds.
+    pub audit_evidence: Option<Arc<audit_evidence::AuditEvidence>>,
     // Static configuration and immutable local identity. Signed deployments
     // use the live directory guard for every routing/authentication decision.
     directory: Arc<MeshPeerDirectory>,
@@ -567,6 +571,7 @@ impl MeshRouter {
                 ))
             })?;
         Ok(Self {
+            audit_evidence: None,
             directory: Arc::new(directory),
             empty_directory: Arc::new(empty_directory),
             signing_key: settings.signing_key,
@@ -622,7 +627,14 @@ impl MeshRouter {
     ///
     /// See [`Self::from_lookup`].
     pub fn from_env() -> HostResult<Option<Self>> {
-        Self::from_lookup(|name| std::env::var(name).ok())
+        let mut router = Self::from_lookup(|name| std::env::var(name).ok())?;
+        if let Some(audit) = audit_evidence::AuditEvidence::from_env()? {
+            let mesh = router.as_mut().ok_or_else(|| {
+                HostError::InvalidFilter("audit witnesses require a configured mesh".into())
+            })?;
+            mesh.audit_evidence = Some(Arc::new(audit));
+        }
+        Ok(router)
     }
 
     /// Load routing, trust, admission, and durable replay settings through one view.

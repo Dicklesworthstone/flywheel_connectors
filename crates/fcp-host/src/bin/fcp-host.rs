@@ -21519,6 +21519,16 @@ async fn audit_chain_status_handler(
 ) -> Json<fcp_host::InvokeAuditChainStatusSnapshot> {
     let zone_id = audit_chain_status_query_zone(&query);
     let max_age_seconds = query.max_age_seconds.unwrap_or(60);
+    // A client clock override must never make an old signed checkpoint fresh.
+    if let Some(router) = state.mesh.as_ref()
+        && router.audit_evidence.is_some()
+    {
+        return Json(
+            router
+                .audit_status(&state.invoke_audit, &zone_id, max_age_seconds)
+                .await,
+        );
+    }
     let now_unix_secs = query
         .now_unix_secs
         .unwrap_or_else(|| u64::try_from(Utc::now().timestamp()).unwrap_or_default());
