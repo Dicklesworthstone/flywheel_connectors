@@ -1085,6 +1085,17 @@ impl InvocationRecord {
                     || finalization.sampling_completed == Some(false)
             })
     }
+
+    // A completed response does not prove that observed usage was settled.
+    // Keep incomplete accounting evidence without changing historical effect
+    // identity or the restart validation of overlapping attempts. Older
+    // records can prove completion through their recorded debit alone.
+    fn can_evict(&self) -> bool {
+        !self.is_unresolved()
+            && self.finalization.as_ref().is_some_and(|finalization| {
+                finalization.budget_finalized || finalization.budget_recorded
+            })
+    }
 }
 
 fn invocation_idempotency_conflict(reason: &str, ticket: &InvocationTicket) -> LifecycleError {
@@ -6642,6 +6653,20 @@ impl HostAdminStateStore {
         usage: Option<CapabilityUsageScope>,
         zone_budget: Option<&fcp_kernel::UsageBudgetPolicy>,
     ) -> HostResult<InvocationTicket> {
+        self.admit_invocation_with_usage_fenced(admission, usage, zone_budget, || Ok(()))
+            .await
+    }
+
+    async fn admit_invocation_with_usage_fenced<F>(
+        &self,
+        admission: InvocationAdmission,
+        usage: Option<CapabilityUsageScope>,
+        zone_budget: Option<&fcp_kernel::UsageBudgetPolicy>,
+        check_policy: F,
+    ) -> HostResult<InvocationTicket>
+    where
+        F: FnOnce() -> HostResult<()> + Send,
+    {
         for (name, value) in [
             ("operation_id", admission.operation_id.as_str()),
             ("connector_id", admission.connector_id.as_str()),
@@ -6679,6 +6704,8 @@ impl HostAdminStateStore {
             .transpose()?;
         let durable = self.state_path.is_some() && cfg!(unix);
         self.apply_mutation(|snapshot| {
+            // Waiting for this lock cannot preserve a superseded policy.
+            check_policy().map_err(|error| invocation_state_error(&error.to_string()))?;
             let now = Utc::now();
             if admission.deadline_at <= now {
                 return Err(invocation_state_error(
@@ -9462,6 +9489,8 @@ mod tests {
                 record.terminal = Some(successful_invocation());
                 record.finished_at = Some(Utc::now());
                 record.finalization = Some(InvocationFinalization {
+                    budget_finalized: index >= 4,
+                    budget_recorded: index == 3,
                     sampling_completed: (index == 1).then_some(false),
                     response_http_status: Some(if index == 1 { 502 } else { 200 }),
                     ..InvocationFinalization::default()
@@ -9485,8 +9514,9 @@ mod tests {
             uncertain
         );
         assert!(store.invocation_record("completed-1", None).await.is_some());
-        assert!(store.invocation_record("completed-2", None).await.is_none());
-        assert!(store.invocation_record("completed-3", None).await.is_some());
+        assert!(store.invocation_record("completed-2", None).await.is_some());
+        assert!(store.invocation_record("completed-3", None).await.is_none());
+        assert!(store.invocation_record("completed-4", None).await.is_some());
         assert_eq!(
             store.state.read().await.invocations.len(),
             MAX_RETAINED_INVOCATIONS

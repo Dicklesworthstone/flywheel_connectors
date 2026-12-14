@@ -108,6 +108,8 @@ pub(super) async fn revalidate(
     SafetyTier,
     Option<std::sync::Arc<fcp_manifest::OperationContractSet>>,
 )> {
+    let policy_fence =
+        super::super::live_policy::PolicyRevisionFence::capture(state, &request.zone_id)?;
     let execution_fence = state
         .lifecycle
         .connector_execution_fence(&request.connector_id)
@@ -230,6 +232,9 @@ pub(super) async fn revalidate(
     require_live_times(&claims, chrono::Utc::now().timestamp())?;
     state.registry.require_generation(admitted_generation)?;
     execution_fence.require_current()?;
+    if let Some(fence) = policy_fence {
+        fence.require_current()?;
+    }
     Ok((
         tool.safety_tier,
         inventory.manifest_constraints.operation_contracts.clone(),

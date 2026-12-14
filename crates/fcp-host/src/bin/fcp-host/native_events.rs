@@ -441,6 +441,7 @@ impl EventService {
                 0,
             )?;
         }
+        let policy_fence = super::live_policy::PolicyRevisionFence::capture(host, &auth.zone_id)?;
         let policy = simulate_policy_decision(&PolicySimulationInput {
             zone_policy: host.lookup_zone_policy(&auth.zone_id).await?,
             invoke_request: request.clone(),
@@ -475,6 +476,9 @@ impl EventService {
             execution_fence,
             None,
         )?;
+        if let Some(fence) = policy_fence {
+            fence.require_current()?;
+        }
         authority.refresh()?.require_current()?;
         Ok(Admission {
             binding: NativeEventBinding {

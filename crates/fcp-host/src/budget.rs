@@ -17,10 +17,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     HostAdminStateStore, HostError, HostResult, InvocationTicket, PolicyEngine, PreflightRequest,
-    PreflightResponse,
+    PreflightResponse, SignedPolicyStore,
 };
 
 const MAX_TRACKED_BUDGET_ZONES: usize = 4096;
+const MAX_SIGNED_BUDGET_ATTEMPTS: usize = 3;
 
 /// Header carrying host backpressure reason for connector clients.
 pub const FCP_BACKPRESSURE_REASON_HEADER: &str = "X-FCP-Backpressure-Reason";
@@ -438,6 +439,7 @@ fn invalid_budget(reason: &str) -> LifecycleError {
 pub struct BudgetPolicyEngine {
     store: Arc<HostAdminStateStore>,
     policies: RwLock<HashMap<ZoneId, UsageBudgetPolicy>>,
+    signed_policies: Option<Arc<SignedPolicyStore>>,
 }
 
 impl std::fmt::Debug for BudgetPolicyEngine {
@@ -482,7 +484,25 @@ impl BudgetPolicyEngine {
         Self {
             store,
             policies: RwLock::new(policies),
+            signed_policies: None,
         }
+    }
+
+    /// Read budgets from the same committed snapshot as signed zone policy.
+    ///
+    /// Configured signed zones never fall back to the unsigned map, even when
+    /// the signed policy has no budget or has not been activated yet. Updating
+    /// the source does not replace the ledger or reset its usage windows.
+    #[must_use]
+    pub fn with_signed_policies(mut self, source: Arc<SignedPolicyStore>) -> Self {
+        self.signed_policies = Some(source);
+        self
+    }
+
+    /// The authority used for both live zone policy and budget lookups.
+    #[must_use]
+    pub const fn signed_policies(&self) -> Option<&Arc<SignedPolicyStore>> {
+        self.signed_policies.as_ref()
     }
 
     /// The shared ledger and invocation store used by this engine.
@@ -491,27 +511,97 @@ impl BudgetPolicyEngine {
         &self.store
     }
 
-    /// Insert or update the budget policy for a zone.
+    /// Insert or update an unsigned budget policy for a zone.
     ///
     /// Invalid policies are refused when evaluated or charged; no budget
     /// window is reset merely by changing its limit or enforcement mode.
+    /// Signed zones retain their committed policy; activate a new signed
+    /// bundle to change their budget instead.
     pub async fn upsert_policy(&self, zone_id: ZoneId, policy: UsageBudgetPolicy) {
+        if self
+            .signed_policies
+            .as_ref()
+            .is_some_and(|source| source.manages_zone(&zone_id))
+        {
+            return;
+        }
         let mut write = self.policies.write().await;
         write.insert(zone_id, policy);
     }
 
-    /// Remove the budget policy for a zone without forgetting retained usage.
+    /// Remove an unsigned budget policy without forgetting retained usage.
+    ///
+    /// Signed zones cannot be changed through this method and return `None`.
     pub async fn remove_policy(&self, zone_id: &ZoneId) -> Option<UsageBudgetPolicy> {
+        if self
+            .signed_policies
+            .as_ref()
+            .is_some_and(|source| source.manages_zone(zone_id))
+        {
+            return None;
+        }
         let mut write = self.policies.write().await;
         write.remove(zone_id)
     }
 
     /// Clone the current trusted policy for atomic invocation admission.
-    pub async fn policy_for_zone(&self, zone_id: &ZoneId) -> Option<UsageBudgetPolicy> {
-        self.policies.read().await.get(zone_id).cloned()
+    ///
+    /// # Errors
+    /// Refuses configured signed zones without a committed policy or with
+    /// uncertain durable state. An unavailable authority is never no budget.
+    pub async fn policy_for_zone(&self, zone_id: &ZoneId) -> HostResult<Option<UsageBudgetPolicy>> {
+        if let Some(source) = self.signed_policies.as_ref()
+            && source.manages_zone(zone_id)
+        {
+            return source
+                .policy(zone_id)
+                .map(|policy| policy.and_then(|policy| policy.usage_budget));
+        }
+        Ok(self.policies.read().await.get(zone_id).cloned())
+    }
+
+    // Capture before cloning the budget. The ledger checks this revision only
+    // after taking its own lock, so an older waiter cannot reset newer usage.
+    fn signed_budget_revision(
+        &self,
+        zone_id: &ZoneId,
+    ) -> HostResult<Option<(&SignedPolicyStore, u64)>> {
+        let Some(source) = self
+            .signed_policies
+            .as_deref()
+            .filter(|source| source.manages_zone(zone_id))
+        else {
+            return Ok(None);
+        };
+        Ok(Some((source, source.status(zone_id)?.revision)))
+    }
+
+    fn may_retry_signed_budget(
+        zone_id: &ZoneId,
+        revision: Option<(&SignedPolicyStore, u64)>,
+        fence_refused: bool,
+        attempt: usize,
+    ) -> bool {
+        if !fence_refused || attempt >= MAX_SIGNED_BUDGET_ATTEMPTS {
+            return false;
+        }
+        let Some((source, revision)) = revision else {
+            return false;
+        };
+        let Ok(current) = source.status(zone_id) else {
+            return false;
+        };
+        // Only a refusal before mutation is retryable, and only against a
+        // demonstrably newer usable policy. A ledger error never enters here.
+        current.initialized
+            && current.usable
+            && current.revision > revision
+            && source.require_revision(zone_id, current.revision).is_ok()
     }
 
     /// Record observed usage outside an invocation's once-only settlement.
+    /// A superseded policy fence permits a fresh-policy retry, up to three
+    /// total attempts. Persistence and other ledger errors are never retried.
     ///
     /// # Errors
     ///
@@ -521,19 +611,56 @@ impl BudgetPolicyEngine {
         zone_id: &ZoneId,
         metrics: &[UsageMetric],
     ) -> HostResult<Option<BudgetEvaluation>> {
-        let Some(policy) = self.policy_for_zone(zone_id).await else {
-            return Ok(None);
-        };
-        self.store
-            .record_zone_budget_usage(zone_id, &policy, metrics)
-            .await
-            .map(Some)
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let revision = self.signed_budget_revision(zone_id)?;
+            let Some(policy) = self.policy_for_zone(zone_id).await? else {
+                if let Some((source, selected_revision)) = revision
+                    && let Err(error) = source.require_revision(zone_id, selected_revision)
+                {
+                    if Self::may_retry_signed_budget(zone_id, revision, true, attempt) {
+                        continue;
+                    }
+                    return Err(error);
+                }
+                return Ok(None);
+            };
+            let mut fence_refused = false;
+            let result = match revision {
+                Some((source, selected_revision)) => {
+                    self.store
+                        .record_zone_budget_usage_fenced(zone_id, &policy, metrics, || {
+                            let checked = source.require_revision(zone_id, selected_revision);
+                            fence_refused = checked.is_err();
+                            checked
+                        })
+                        .await
+                }
+                None => {
+                    self.store
+                        .record_zone_budget_usage(zone_id, &policy, metrics)
+                        .await
+                }
+            };
+            match result {
+                Ok(evaluation) => return Ok(Some(evaluation)),
+                Err(error) => {
+                    if Self::may_retry_signed_budget(zone_id, revision, fence_refused, attempt) {
+                        continue;
+                    }
+                    return Err(error);
+                }
+            }
+        }
     }
 
     /// Settle one retained invocation's observed metrics exactly once.
     ///
     /// An admission-reserved request is not billed again. Missing provider
     /// metrics stay missing; this method does not estimate tokens or price.
+    /// A superseded policy fence permits a fresh-policy retry, up to three
+    /// total attempts. Persistence and other ledger errors are never retried.
     ///
     /// # Errors
     ///
@@ -545,13 +672,48 @@ impl BudgetPolicyEngine {
         zone_id: &ZoneId,
         metrics: &[UsageMetric],
     ) -> HostResult<Option<BudgetEvaluation>> {
-        let Some(policy) = self.policy_for_zone(zone_id).await else {
-            return Ok(None);
-        };
-        self.store
-            .settle_invocation_budget(ticket, zone_id, &policy, metrics)
-            .await
-            .map(Some)
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let revision = self.signed_budget_revision(zone_id)?;
+            let Some(policy) = self.policy_for_zone(zone_id).await? else {
+                if let Some((source, selected_revision)) = revision
+                    && let Err(error) = source.require_revision(zone_id, selected_revision)
+                {
+                    if Self::may_retry_signed_budget(zone_id, revision, true, attempt) {
+                        continue;
+                    }
+                    return Err(error);
+                }
+                return Ok(None);
+            };
+            let mut fence_refused = false;
+            let result = match revision {
+                Some((source, selected_revision)) => {
+                    self.store
+                        .settle_invocation_budget_fenced(ticket, zone_id, &policy, metrics, || {
+                            let checked = source.require_revision(zone_id, selected_revision);
+                            fence_refused = checked.is_err();
+                            checked
+                        })
+                        .await
+                }
+                None => {
+                    self.store
+                        .settle_invocation_budget(ticket, zone_id, &policy, metrics)
+                        .await
+                }
+            };
+            match result {
+                Ok(evaluation) => return Ok(Some(evaluation)),
+                Err(error) => {
+                    if Self::may_retry_signed_budget(zone_id, revision, fence_refused, attempt) {
+                        continue;
+                    }
+                    return Err(error);
+                }
+            }
+        }
     }
 
     /// Fetch current usage without consuming a request or changing storage.
@@ -560,13 +722,18 @@ impl BudgetPolicyEngine {
     ///
     /// Refuses invalid policies or unavailable persistence.
     pub async fn snapshot(&self, zone_id: &ZoneId) -> HostResult<Option<UsageBudgetSnapshot>> {
-        let Some(policy) = self.policy_for_zone(zone_id).await else {
+        let revision = self.signed_budget_revision(zone_id)?;
+        let Some(policy) = self.policy_for_zone(zone_id).await? else {
+            if let Some((source, revision)) = revision {
+                source.require_revision(zone_id, revision)?;
+            }
             return Ok(None);
         };
-        self.store
-            .snapshot_zone_budget(zone_id, &policy)
-            .await
-            .map(Some)
+        let snapshot = self.store.snapshot_zone_budget(zone_id, &policy).await?;
+        if let Some((source, revision)) = revision {
+            source.require_revision(zone_id, revision)?;
+        }
+        Ok(Some(snapshot))
     }
 
     /// Report current snapshots for all configured zones or a single zone.
@@ -576,17 +743,53 @@ impl BudgetPolicyEngine {
     /// Refuses invalid policies or unavailable persistence rather than
     /// presenting an empty or reset report.
     pub async fn report(&self, zone_filter: Option<&ZoneId>) -> HostResult<BudgetReportResponse> {
-        let policies = {
+        let mut signed_revisions = Vec::new();
+        let mut policies = {
             let read = self.policies.read().await;
-            let mut entries = read
-                .iter()
+            read.iter()
                 .filter(|(zone_id, _)| zone_filter.is_none_or(|requested| *zone_id == requested))
+                .filter(|(zone_id, _)| {
+                    self.signed_policies
+                        .as_ref()
+                        .is_none_or(|source| !source.manages_zone(zone_id))
+                })
                 .map(|(zone_id, policy)| (zone_id.clone(), policy.clone()))
-                .collect::<Vec<_>>();
-            entries.sort_by(|left, right| left.0.as_str().cmp(right.0.as_str()));
-            entries
+                .collect::<Vec<_>>()
         };
+        if let Some(source) = self.signed_policies.as_ref() {
+            match zone_filter {
+                Some(zone_id) if source.manages_zone(zone_id) => {
+                    let revision = source.status(zone_id)?.revision;
+                    if let Some(policy) = source.policy(zone_id)?
+                        && let Some(budget) = policy.usage_budget
+                    {
+                        policies.push((zone_id.clone(), budget));
+                    }
+                    signed_revisions.push((zone_id.clone(), revision));
+                }
+                Some(_) => {}
+                None => {
+                    // The first read enumerates the immutable configured roster.
+                    // Bind each fresh clone to a revision captured before it.
+                    for zone_id in source.policies()?.into_keys() {
+                        let revision = source.status(&zone_id)?.revision;
+                        if let Some(policy) = source.policy(&zone_id)?
+                            && let Some(budget) = policy.usage_budget
+                        {
+                            policies.push((zone_id.clone(), budget));
+                        }
+                        signed_revisions.push((zone_id, revision));
+                    }
+                }
+            }
+        }
+        policies.sort_by(|left, right| left.0.as_str().cmp(right.0.as_str()));
         let zones = self.store.report_zone_budgets(&policies).await?;
+        if let Some(source) = self.signed_policies.as_ref() {
+            for (zone_id, revision) in signed_revisions {
+                source.require_revision(&zone_id, revision)?;
+            }
+        }
         Ok(BudgetReportResponse {
             schema_version: BudgetReportResponse::SCHEMA_VERSION.to_string(),
             generated_at: Utc::now(),
@@ -3436,5 +3639,241 @@ mod tests {
         assert!(tracker.reserve_request(&existing, &policy, 100).is_err());
         tracker.reserve_request(&existing, &policy, 160).unwrap();
         assert_eq!(tracker.zones.len(), MAX_TRACKED_BUDGET_ZONES);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod signed_policy_tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+    use crate::signed_policy::tests::{signed_activation, zone_policy};
+    use crate::{SignedPolicyConfig, SignedPolicyZoneConfig};
+    use fcp_crypto::Ed25519SigningKey;
+    use fcp_kernel::{ConnectorId, UsageBudgetLimit};
+
+    fn private_directory() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    }
+
+    fn signed_config(directory: &std::path::Path, owner: &Ed25519SigningKey) -> SignedPolicyConfig {
+        SignedPolicyConfig {
+            state_dir: directory.to_path_buf(),
+            zones: vec![SignedPolicyZoneConfig {
+                zone_id: ZoneId::work(),
+                owner_key_id: "test-owner".to_owned(),
+                owner_public_key_hex: hex::encode(owner.verifying_key().to_bytes()),
+            }],
+        }
+    }
+
+    fn token_budget(limit: u64) -> UsageBudgetPolicy {
+        UsageBudgetPolicy {
+            enforcement: BudgetEnforcement::Deny,
+            budgets: vec![UsageBudgetLimit {
+                metric: UsageMetricKind::Tokens,
+                limit,
+                window_seconds: 3_600,
+            }],
+        }
+    }
+
+    fn request(zone_id: ZoneId) -> PreflightRequest {
+        PreflightRequest {
+            connector_id: ConnectorId::new("budget", "test", "v1").unwrap(),
+            operation: "invoke".to_owned(),
+            params: None,
+            principal: None,
+            zone_id: Some(zone_id),
+        }
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn signed_budget_tightening_preserves_spent_usage_across_restart() {
+        let policy_directory = private_directory();
+        let ledger_directory = tempfile::tempdir().unwrap();
+        let ledger_path = ledger_directory.path().join("host-state.json");
+        let owner = Ed25519SigningKey::from_bytes(&[0x77; 32]).unwrap();
+        let zone = ZoneId::work();
+        let source = Arc::new(
+            SignedPolicyStore::open(signed_config(policy_directory.path(), &owner)).unwrap(),
+        );
+        let ledger = Arc::new(HostAdminStateStore::with_state_path(ledger_path.clone()).unwrap());
+        let engine = BudgetPolicyEngine::with_state_store(HashMap::new(), Arc::clone(&ledger))
+            .with_signed_policies(Arc::clone(&source));
+
+        let mut policy = zone_policy(zone.clone());
+        policy.usage_budget = Some(token_budget(100));
+        let first = signed_activation(&owner, zone.clone(), 1, None, policy.clone());
+        let first_id = first.bundle.bundle_id.clone();
+        source.activate(first).unwrap();
+        let recorded = engine
+            .record_usage(&zone, &[UsageMetric::tokens(75)])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recorded.action, BudgetAction::Allow);
+        assert!(
+            engine
+                .evaluate_preflight(&request(zone.clone()))
+                .await
+                .allowed
+        );
+
+        policy.usage_budget = Some(token_budget(50));
+        source
+            .activate(signed_activation(
+                &owner,
+                zone.clone(),
+                2,
+                Some(&first_id),
+                policy,
+            ))
+            .unwrap();
+        let response = engine.evaluate_preflight(&request(zone.clone())).await;
+        assert!(!response.allowed);
+        assert_eq!(response.reason.as_deref(), Some("usage budget exceeded"));
+        let tightened = response.budget_status.unwrap();
+        assert_eq!(tightened.budgets[0].limit, 50);
+        assert_eq!(tightened.budgets[0].used, 75);
+        assert_eq!(tightened.budgets[0].remaining, 0);
+        assert_eq!(
+            tightened.budgets[0].window_started_at,
+            recorded.snapshot.budgets[0].window_started_at
+        );
+        drop(engine);
+        drop(source);
+        drop(ledger);
+
+        let source = Arc::new(
+            SignedPolicyStore::open(signed_config(policy_directory.path(), &owner)).unwrap(),
+        );
+        let ledger = Arc::new(HostAdminStateStore::with_state_path(ledger_path).unwrap());
+        let restarted = BudgetPolicyEngine::with_state_store(HashMap::new(), ledger)
+            .with_signed_policies(source);
+        let report = restarted.report(Some(&zone)).await.unwrap();
+        assert_eq!(report.zones.len(), 1);
+        assert_eq!(report.zones[0].budgets[0].limit, 50);
+        assert_eq!(report.zones[0].budgets[0].used, 75);
+        assert!(!restarted.evaluate_preflight(&request(zone)).await.allowed);
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn signed_budget_removal_does_not_resurrect_unsigned_policy_or_erase_usage() {
+        let directory = private_directory();
+        let owner = Ed25519SigningKey::from_bytes(&[0x78; 32]).unwrap();
+        let zone = ZoneId::work();
+        let source =
+            Arc::new(SignedPolicyStore::open(signed_config(directory.path(), &owner)).unwrap());
+        let engine =
+            BudgetPolicyEngine::with_policies(HashMap::from([(zone.clone(), token_budget(1))]))
+                .with_signed_policies(Arc::clone(&source));
+        let mut policy = zone_policy(zone.clone());
+        policy.usage_budget = Some(token_budget(10));
+        let first = signed_activation(&owner, zone.clone(), 1, None, policy.clone());
+        let first_id = first.bundle.bundle_id.clone();
+        source.activate(first).unwrap();
+        engine
+            .record_usage(&zone, &[UsageMetric::tokens(7)])
+            .await
+            .unwrap();
+
+        engine.upsert_policy(zone.clone(), token_budget(999)).await;
+        assert!(engine.remove_policy(&zone).await.is_none());
+        let current = engine.snapshot(&zone).await.unwrap().unwrap();
+        assert_eq!(current.budgets[0].limit, 10);
+        assert_eq!(current.budgets[0].used, 7);
+
+        policy.usage_budget = None;
+        let without_budget =
+            signed_activation(&owner, zone.clone(), 2, Some(&first_id), policy.clone());
+        let without_budget_id = without_budget.bundle.bundle_id.clone();
+        source.activate(without_budget).unwrap();
+        assert!(engine.policy_for_zone(&zone).await.unwrap().is_none());
+        assert!(engine.snapshot(&zone).await.unwrap().is_none());
+        assert!(engine.report(Some(&zone)).await.unwrap().zones.is_empty());
+        assert!(engine.report(None).await.unwrap().zones.is_empty());
+
+        policy.usage_budget = Some(token_budget(5));
+        source
+            .activate(signed_activation(
+                &owner,
+                zone.clone(),
+                3,
+                Some(&without_budget_id),
+                policy,
+            ))
+            .unwrap();
+        let restored = engine.snapshot(&zone).await.unwrap().unwrap();
+        assert_eq!(restored.budgets[0].used, 7);
+        assert_eq!(restored.budgets[0].limit, 5);
+        assert!(!engine.evaluate_preflight(&request(zone)).await.allowed);
+    }
+
+    #[fcp_async_core::runtime::test]
+    async fn uninitialized_signed_budget_refuses_fallback_without_blocking_unmanaged_zone() {
+        let directory = private_directory();
+        let owner = Ed25519SigningKey::from_bytes(&[0x79; 32]).unwrap();
+        let signed_zone = ZoneId::work();
+        let unsigned_zone = ZoneId::private();
+        let source =
+            Arc::new(SignedPolicyStore::open(signed_config(directory.path(), &owner)).unwrap());
+        let engine = BudgetPolicyEngine::with_policies(HashMap::from([
+            (signed_zone.clone(), token_budget(1_000)),
+            (unsigned_zone.clone(), token_budget(100)),
+        ]))
+        .with_signed_policies(Arc::clone(&source));
+
+        assert!(engine.policy_for_zone(&signed_zone).await.is_err());
+        assert!(engine.snapshot(&signed_zone).await.is_err());
+        assert!(
+            engine
+                .record_usage(&signed_zone, &[UsageMetric::tokens(7)])
+                .await
+                .is_err()
+        );
+        assert!(engine.report(Some(&signed_zone)).await.is_err());
+        assert!(engine.report(None).await.is_err());
+        let denied = engine
+            .evaluate_preflight(&request(signed_zone.clone()))
+            .await;
+        assert!(!denied.allowed);
+        assert_eq!(
+            denied.reason.as_deref(),
+            Some("usage budget accounting unavailable")
+        );
+        let unsigned_report = engine.report(Some(&unsigned_zone)).await.unwrap();
+        assert_eq!(unsigned_report.zones.len(), 1);
+        assert_eq!(unsigned_report.zones[0].zone_id, unsigned_zone);
+        assert!(
+            engine
+                .evaluate_preflight(&request(unsigned_zone.clone()))
+                .await
+                .allowed
+        );
+
+        let mut policy = zone_policy(signed_zone.clone());
+        policy.usage_budget = Some(token_budget(10));
+        source
+            .activate(signed_activation(
+                &owner,
+                signed_zone.clone(),
+                1,
+                None,
+                policy,
+            ))
+            .unwrap();
+        let report = engine.report(None).await.unwrap();
+        assert_eq!(report.zones.len(), 2);
+        let activated = report
+            .zones
+            .iter()
+            .find(|entry| entry.zone_id == signed_zone)
+            .unwrap();
+        assert_eq!(activated.budgets[0].limit, 10);
+        assert_eq!(activated.budgets[0].used, 0);
     }
 }

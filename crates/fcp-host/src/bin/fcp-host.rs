@@ -201,6 +201,8 @@ mod cutover_placement;
 mod lifecycle_runtime;
 #[path = "fcp-host/live_authority.rs"]
 mod live_authority;
+#[path = "fcp-host/live_policy.rs"]
+mod live_policy;
 #[path = "fcp-host/operation_resources.rs"]
 mod operation_resources;
 #[path = "fcp-host/mesh_cancel.rs"]
@@ -1134,10 +1136,23 @@ impl SubprocessConnector {
     }
 
     async fn simulate(&self, request: SimulateRequest) -> HostResult<SimulateResponse> {
+        self.simulate_with_termination(request, None).await
+    }
+
+    async fn simulate_with_termination(
+        &self,
+        request: SimulateRequest,
+        termination: Option<&NativeInvocationTermination>,
+    ) -> HostResult<SimulateResponse> {
         let params = serde_json::to_value(&request)
             .map_err(|err| HostError::RegistryError(format!("simulate encode error: {err}")))?;
         let result = self
-            .rpc_in_handshaken_zone(&request.zone_id, "simulate", params)
+            .rpc_in_handshaken_zone_with_termination(
+                &request.zone_id,
+                "simulate",
+                params,
+                termination,
+            )
             .await?;
         serde_json::from_value(result)
             .map_err(|err| HostError::RegistryError(format!("simulate parse error: {err}")))
@@ -1807,10 +1822,6 @@ impl NativeWarmPoolConnector {
     /// Best-effort warm-pool top-up after a fatal error destroyed an entry. A
     /// respawn failure must never mask the original invoke/simulate error, so
     /// this swallows and logs the error rather than propagating it.
-    async fn replenish_after_fatal_drop(&self) {
-        self.replenish_after_fatal_drop_with_termination(None).await;
-    }
-
     async fn replenish_after_fatal_drop_with_termination(
         &self,
         termination: Option<&NativeInvocationTermination>,
@@ -1981,6 +1992,18 @@ impl NativeWarmPoolConnector {
     }
 
     async fn simulate(&self, request: SimulateRequest) -> HostResult<SimulateResponse> {
+        self.simulate_with_termination(request, None).await
+    }
+
+    async fn simulate_with_termination(
+        &self,
+        request: SimulateRequest,
+        termination: Option<&NativeInvocationTermination>,
+    ) -> HostResult<SimulateResponse> {
+        if let Some(termination) = termination {
+            termination.require_current_inventory()?;
+            termination.require_current_authority()?;
+        }
         let authority = NativeWarmPoolAuthority {
             connector_id: &request.connector_id,
             zone_id: &request.zone_id,
@@ -1993,15 +2016,23 @@ impl NativeWarmPoolConnector {
         let params = serde_json::to_value(&request)
             .map_err(|err| HostError::RegistryError(format!("simulate encode error: {err}")))?;
         let mut handshaken_zone = entry.connector.handshaken_zone.lock().await;
-        self.validate_prepared_entry(&entry, authority, &mut handshaken_zone, None)
+        self.validate_prepared_entry(&entry, authority, &mut handshaken_zone, termination)
             .await?;
         let response = async {
-            let result = entry.connector.rpc("simulate", params).await?;
+            let result = entry
+                .connector
+                .rpc_with_termination("simulate", params, termination)
+                .await?;
             serde_json::from_value(result)
                 .map_err(|err| HostError::RegistryError(format!("simulate parse error: {err}")))
         }
         .await;
         drop(handshaken_zone);
+        if let Some(termination) = termination {
+            // A cancelled or rejected simulation must settle its exact RPCs
+            // before this worker becomes available to another request.
+            termination.ensure_settled().await?;
+        }
         match response {
             Ok(response) => {
                 entry.last_used_at = Instant::now();
@@ -2017,7 +2048,8 @@ impl NativeWarmPoolConnector {
                 } else {
                     // Fatal error dropped the entry; restore warm capacity
                     // toward min_idle so it does not decay to cold starts.
-                    self.replenish_after_fatal_drop().await;
+                    self.replenish_after_fatal_drop_with_termination(termination)
+                        .await;
                 }
                 Err(error)
             }
@@ -2913,9 +2945,9 @@ impl InventoryDispatchFence {
     }
 }
 
-/// A simulation may wait behind another call on its prepared WASI guest. Keep
-/// the original admission fences, and refresh policy without spending quota
-/// again immediately before that guest receives the simulation request.
+/// Simulations retain their original admission through native zone locks,
+/// warm-pool checkout, RPC queues, and prepared WASI guest waits. Recheck the
+/// same authority immediately before dispatch without spending quota again.
 struct SimulationDispatchGuards<'a> {
     state: &'a AppState,
     request: &'a InvokeRequest,
@@ -2934,6 +2966,7 @@ impl<'a> SimulationDispatchGuards<'a> {
     ) -> HostResult<Self> {
         let inventory = state.registry.inventory_fence(state.registry.version());
         let capability_fence = state.lifecycle.capability_revocation_fence();
+        let policy_fence = live_policy::PolicyRevisionFence::capture(state, &request.zone_id)?;
         let execution_fence = state
             .lifecycle
             .connector_execution_fence(&request.connector_id)
@@ -2951,6 +2984,9 @@ impl<'a> SimulationDispatchGuards<'a> {
             Some(execution_fence),
             None,
         )?;
+        if let Some(fence) = policy_fence {
+            fence.require_current()?;
+        }
         inventory.require_current()?;
         Ok(Self {
             state,
@@ -5227,32 +5263,50 @@ impl SubprocessRegistry {
         .ok_or_else(|| HostError::ConnectorNotFound(connector_id.to_string()))?;
         if let Some(guards) = guards {
             guards.inventory.require_current()?;
+            guards.authority.refresh()?.require_current()?;
             if Instant::now() >= guards.deadline {
                 return Err(HostError::Unavailable(
                     "simulation deadline expired before connector dispatch".to_string(),
                 ));
             }
-            if let ConnectorRuntime::Wasi(wasi) = &connector {
-                // The logical cancellation owner retains this exact Store
-                // future. Dropping it retires only a guest that actually began
-                // execution; a cancelled session-lock waiter leaves it intact.
-                let invocation = NativeInvocationTermination::new(guards.deadline);
-                let scope = CancellationScope::new(
-                    connector_id.to_string(),
-                    ConnectorArchetype::RequestResponse,
-                )
-                .with_terminator(invocation.terminator());
-                let registration = track_verified_cancellation_owner(
-                    guards.state.cancellation.as_ref(),
-                    &request.id.to_string(),
-                    guards.request,
-                    scope,
-                )?;
-                invocation.bind_registration(&guards.state.cancellation, registration);
-                return invocation
-                    .invoke(wasi.simulate_prepared(request, Some(guards)))
-                    .await;
-            }
+            // Carry the same admission through native zone locks, warm-pool
+            // checkout and actor queues as well as the WASI session wait.
+            let invocation = NativeInvocationTermination::new(guards.deadline);
+            invocation.bind_inventory_fence(guards.inventory.clone());
+            invocation.bind_authority_guard(guards.authority.clone());
+            let scope = CancellationScope::new(
+                connector_id.to_string(),
+                ConnectorArchetype::RequestResponse,
+            )
+            .with_terminator(invocation.terminator());
+            let registration = track_verified_cancellation_owner(
+                guards.state.cancellation.as_ref(),
+                &request.id.to_string(),
+                guards.request,
+                scope,
+            )?;
+            invocation.bind_registration(&guards.state.cancellation, registration);
+            return invocation
+                .invoke(async {
+                    match &connector {
+                        ConnectorRuntime::Native(native) => {
+                            native
+                                .simulate_with_termination(request, Some(&invocation))
+                                .await
+                        }
+                        ConnectorRuntime::NativeWarmPool(pool) => {
+                            pool.simulate_with_termination(request, Some(&invocation))
+                                .await
+                        }
+                        ConnectorRuntime::Wasi(wasi) => {
+                            wasi.simulate_prepared(request, Some(guards)).await
+                        }
+                        ConnectorRuntime::UnavailableNativeProxyOnly(unavailable) => {
+                            unavailable.simulate(request).await
+                        }
+                    }
+                })
+                .await;
         }
         connector.simulate(request).await
     }
@@ -7432,11 +7486,10 @@ struct AppState {
     /// invoking `simulate_policy_decision`. Missing entries fail closed so
     /// live preflight cannot bypass deny rules under an implicit empty policy.
     ///
-    /// Entries are populated either at startup from
-    /// `FCP_HOST_ZONE_POLICIES_FILE` (a JSON map keyed by ZoneId string)
-    /// or via a future admin endpoint. Loading is intentionally separate
-    /// from connector inventory so a connector-config rollout cannot
-    /// accidentally drop policy state.
+    /// Legacy entries are populated at startup from
+    /// `FCP_HOST_ZONE_POLICIES_FILE`. Zones configured through
+    /// `FCP_HOST_SIGNED_POLICY_FILE` instead use the durable signed snapshot
+    /// shared with the budget engine, including after live activation.
     zone_policies: Arc<RwLock<HashMap<ZoneId, ZonePolicyObject>>>,
     telemetry_config: TelemetryConfig,
     /// Per-zone hash-linked invoke audit chain (br-mvax3).
@@ -7465,6 +7518,13 @@ impl AppState {
     /// Returns the configured policy when one is registered for `zone_id`,
     /// otherwise fails closed so live preflight cannot bypass deny rules.
     async fn lookup_zone_policy(&self, zone_id: &ZoneId) -> HostResult<ZonePolicyObject> {
+        if let Some(source) = self.budget.signed_policies()
+            && source.manages_zone(zone_id)
+        {
+            return source.policy(zone_id)?.ok_or_else(|| {
+                HostError::PreflightFailed("signed zone policy is unavailable".to_owned())
+            });
+        }
         let policies = self.zone_policies.read().await;
         if let Some(policy) = policies.get(zone_id) {
             return Ok(policy.clone());
@@ -7538,6 +7598,8 @@ Startup configuration is supplied via environment variables:
   FCP_HOST_LIFECYCLE_STATE_FILE
   FCP_HOST_INVOCATION_RESULTS_DIR (opt-in private response recovery; 24-hour retention)
   FCP_HOST_ADMIN_BEARER_TOKEN
+  FCP_HOST_ZONE_POLICIES_FILE (legacy unsigned startup policy map)
+  FCP_HOST_SIGNED_POLICY_FILE (owner pins and durable live policy activation)
   FCP_HOST_CAPABILITY_PUBLIC_KEY or FCP_HOST_CAPABILITY_PUBLIC_KEY_FILE
   FCP_HOST_APPROVAL_PUBLIC_KEY or FCP_HOST_APPROVAL_PUBLIC_KEY_FILE
   FCP_HOST_HYBRID_OWNER_CONTEXT_FILE
@@ -11037,6 +11099,9 @@ async fn async_main(telemetry_config: TelemetryConfig) -> HostResult<()> {
     emit_boot_log(&truth_precedence_boot.classification);
     emit_operational_model_selection_log(&truth_precedence_boot.selection);
     let zone_policies = load_zone_policies()?;
+    // Acquire durable policy ownership before starting connector runtimes.
+    // Configured zones without a first activation deny all live operations.
+    let signed_policies = fcp_host::SignedPolicyStore::from_env()?;
 
     // Acquire journal ownership before spawning runtimes or recovering pending
     // lifecycle admissions. A second host must fail before touching live work.
@@ -11069,10 +11134,11 @@ async fn async_main(telemetry_config: TelemetryConfig) -> HostResult<()> {
                 .map(|budget| (zone.clone(), budget))
         })
         .collect();
-    let budget = Arc::new(BudgetPolicyEngine::with_state_store(
-        budget_policies,
-        Arc::clone(&lifecycle),
-    ));
+    let mut budget = BudgetPolicyEngine::with_state_store(budget_policies, Arc::clone(&lifecycle));
+    if let Some(source) = signed_policies {
+        budget = budget.with_signed_policies(source);
+    }
+    let budget = Arc::new(budget);
     let discovery = Arc::new(DiscoveryEndpoint::new(
         Arc::clone(&registry),
         Arc::clone(&budget),
@@ -11140,6 +11206,7 @@ async fn async_main(telemetry_config: TelemetryConfig) -> HostResult<()> {
     let _cancellation_reaper = spawn_cancellation_reaper(Arc::clone(&state.cancellation))?;
 
     let protected_routes = Router::new()
+        .merge(live_policy::routes(state.budget.signed_policies().cloned())?)
         .route(
             // GET leaks supply-chain provenance (artifact hash, SLSA level,
             // builder identity, SupplyChainSignature, trust-root id) — every

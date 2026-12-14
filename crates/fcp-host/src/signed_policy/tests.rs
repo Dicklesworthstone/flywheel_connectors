@@ -103,6 +103,13 @@ fn owner() -> Ed25519SigningKey {
     Ed25519SigningKey::from_bytes(&[23; 32]).unwrap()
 }
 
+fn private_directory() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
+
 fn config(directory: &Path, key: &Ed25519SigningKey) -> SignedPolicyConfig {
     SignedPolicyConfig {
         state_dir: directory.to_path_buf(),
@@ -150,7 +157,7 @@ fn staged_successor(store: &SignedPolicyStore, activation: SignedPolicyActivatio
 
 #[test]
 fn configured_uninitialized_zone_denies_without_unsigned_fallback() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = private_directory();
     let store = SignedPolicyStore::open(config(directory.path(), &owner())).unwrap();
     assert!(store.manages_zone(&ZoneId::work()));
     assert!(!store.manages_zone(&ZoneId::private()));
@@ -166,7 +173,7 @@ fn configured_uninitialized_zone_denies_without_unsigned_fallback() {
 
 #[test]
 fn activation_idempotence_revision_and_policy_survive_restart() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = private_directory();
     let key = owner();
     let configuration = config(directory.path(), &key);
     let store = SignedPolicyStore::open(configuration.clone()).unwrap();
@@ -202,7 +209,7 @@ fn activation_idempotence_revision_and_policy_survive_restart() {
 
 #[test]
 fn sequence_predecessor_and_identity_are_monotonic_even_for_rollback() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = private_directory();
     let key = owner();
     let store = SignedPolicyStore::open(config(directory.path(), &key)).unwrap();
     let first = initial(&key);
@@ -274,7 +281,7 @@ fn sequence_predecessor_and_identity_are_monotonic_even_for_rollback() {
 
 #[test]
 fn idempotent_acknowledgement_requires_durable_custody_and_latches_missing_state() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = private_directory();
     let key = owner();
     let configuration = config(directory.path(), &key);
     let store = SignedPolicyStore::open(configuration.clone()).unwrap();
@@ -298,7 +305,7 @@ fn idempotent_acknowledgement_requires_durable_custody_and_latches_missing_state
 
 #[test]
 fn identity_history_survives_restart_and_trust_roots_cannot_reset_it() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = private_directory();
     let key = owner();
     let configuration = config(directory.path(), &key);
     let store = SignedPolicyStore::open(configuration.clone()).unwrap();
@@ -337,7 +344,7 @@ fn identity_history_survives_restart_and_trust_roots_cannot_reset_it() {
 
 #[test]
 fn independent_owner_signature_bundle_hash_and_object_hash_are_all_required() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = private_directory();
     let key = owner();
     let store = SignedPolicyStore::open(config(directory.path(), &key)).unwrap();
     let other = Ed25519SigningKey::from_bytes(&[99; 32]).unwrap();
@@ -365,7 +372,7 @@ fn independent_owner_signature_bundle_hash_and_object_hash_are_all_required() {
 
 #[test]
 fn exactly_one_supported_reference_and_plaintext_matching_header_are_required() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = private_directory();
     let key = owner();
     let store = SignedPolicyStore::open(config(directory.path(), &key)).unwrap();
     let mut unsupported = initial(&key);
@@ -413,7 +420,7 @@ fn exactly_one_supported_reference_and_plaintext_matching_header_are_required() 
 
 #[test]
 fn unsupported_nested_constraints_are_rejected_but_omitted_defaults_are_supported() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = private_directory();
     let key = owner();
     let store = SignedPolicyStore::open(config(directory.path(), &key)).unwrap();
     for field in [
@@ -454,7 +461,7 @@ fn unsupported_nested_constraints_are_rejected_but_omitted_defaults_are_supporte
 
 #[test]
 fn invalid_budgets_and_future_or_expired_policy_cannot_activate() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = private_directory();
     let key = owner();
     let store = SignedPolicyStore::open(config(directory.path(), &key)).unwrap();
     let mut policy = zone_policy(ZoneId::work());
@@ -505,7 +512,7 @@ fn invalid_budgets_and_future_or_expired_policy_cannot_activate() {
 
 #[test]
 fn expiry_remains_inspectable_but_blocks_policy_and_dispatch_fence() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = private_directory();
     let key = owner();
     let store = SignedPolicyStore::open(config(directory.path(), &key)).unwrap();
     let mut policy = zone_policy(ZoneId::work());
@@ -532,7 +539,7 @@ fn expiry_remains_inspectable_but_blocks_policy_and_dispatch_fence() {
 
 #[test]
 fn authorization_reads_never_wait_for_the_commit_mutex() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = private_directory();
     let key = owner();
     let store = SignedPolicyStore::open(config(directory.path(), &key)).unwrap();
     store.activate(initial(&key)).unwrap();
@@ -547,7 +554,7 @@ fn authorization_reads_never_wait_for_the_commit_mutex() {
 
 #[test]
 fn unrelated_zone_activation_preserves_the_dispatch_revision() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = private_directory();
     let key = owner();
     let mut configuration = config(directory.path(), &key);
     let mut second_zone = configuration.zones[0].clone();
@@ -572,7 +579,7 @@ fn unrelated_zone_activation_preserves_the_dispatch_revision() {
 
 #[test]
 fn writer_is_exclusive_and_files_are_private() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = private_directory();
     let key = owner();
     let configuration = config(directory.path(), &key);
     let store = SignedPolicyStore::open(configuration.clone()).unwrap();
@@ -589,7 +596,7 @@ fn writer_is_exclusive_and_files_are_private() {
 
 #[test]
 fn complete_staged_successor_is_recovered_before_policy_reads() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = private_directory();
     let key = owner();
     let configuration = config(directory.path(), &key);
     let store = SignedPolicyStore::open(configuration.clone()).unwrap();
@@ -628,7 +635,7 @@ fn complete_staged_successor_is_recovered_before_policy_reads() {
 
 #[test]
 fn torn_stage_latches_runtime_failure_and_restart_cannot_use_old_policy() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = private_directory();
     let key = owner();
     let configuration = config(directory.path(), &key);
     let store = SignedPolicyStore::open(configuration.clone()).unwrap();
@@ -655,7 +662,7 @@ fn torn_stage_latches_runtime_failure_and_restart_cannot_use_old_policy() {
 
 #[test]
 fn missing_initialized_snapshot_cannot_be_recreated_or_recovered_from_stage() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = private_directory();
     let key = owner();
     let configuration = config(directory.path(), &key);
     let store = SignedPolicyStore::open(configuration.clone()).unwrap();
@@ -685,7 +692,7 @@ fn missing_initialized_snapshot_cannot_be_recreated_or_recovered_from_stage() {
 
 #[test]
 fn validly_checksummed_stage_cannot_skip_accepted_history() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = private_directory();
     let key = owner();
     let configuration = config(directory.path(), &key);
     let store = SignedPolicyStore::open(configuration.clone()).unwrap();
@@ -708,7 +715,7 @@ fn validly_checksummed_stage_cannot_skip_accepted_history() {
 
 #[test]
 fn corrupted_snapshot_never_resets_monotonic_history() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = private_directory();
     let key = owner();
     let configuration = config(directory.path(), &key);
     let store = SignedPolicyStore::open(configuration.clone()).unwrap();
@@ -723,9 +730,12 @@ fn corrupted_snapshot_never_resets_monotonic_history() {
 
 #[test]
 fn symlink_hardlink_and_shared_directory_state_are_refused() {
-    let root = tempfile::tempdir().unwrap();
+    let root = private_directory();
     let key = owner();
-    let actual = tempfile::tempdir_in(root.path()).unwrap();
+    let actual = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(root.path())
+        .unwrap();
     let alias = root.path().join("alias");
     symlink(actual.path(), &alias).unwrap();
     assert!(SignedPolicyStore::open(config(&alias, &key)).is_err());
@@ -745,7 +755,7 @@ fn symlink_hardlink_and_shared_directory_state_are_refused() {
 
 #[test]
 fn oversized_activation_is_rejected_without_latching_a_healthy_store() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = private_directory();
     let key = owner();
     let store = SignedPolicyStore::open(config(directory.path(), &key)).unwrap();
     let mut oversized = initial(&key);

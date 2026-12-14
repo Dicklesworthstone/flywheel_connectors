@@ -19,7 +19,7 @@ use fcp_kernel::InvokeRequest;
 
 use super::{AppState, HybridOwnerInvokeEvidence, HybridOwnerProductionVerifier};
 
-const REFUSAL: &str = "live connector lifecycle, capability, approval, mesh origin or revocation authority no longer permits queued execution";
+const REFUSAL: &str = "live connector lifecycle, capability, approval, signed policy, mesh origin or revocation authority no longer permits queued execution";
 
 struct AuthorityState {
     key: Ed25519VerifyingKey,
@@ -30,6 +30,7 @@ struct AuthorityState {
     origin: Option<MeshInvokeOrigin>,
     cascade: Arc<RevocationCascadeVerifier>,
     runtime_revocation: Option<Arc<RuntimeRevocationService>>,
+    signed_policy: Option<super::live_policy::PolicyRevisionFence>,
     holder: Option<(Arc<fcp_host::mesh_routing::MeshRouter>, InvokeRequest)>,
     hybrid_owner: Option<(
         Arc<HybridOwnerProductionVerifier>,
@@ -105,6 +106,7 @@ impl LiveAuthorityDispatchGuard {
             origin,
             cascade: Arc::clone(&state.revocation_cascade),
             runtime_revocation: state.runtime_revocation.clone(),
+            signed_policy: super::live_policy::PolicyRevisionFence::capture(state, &request.zone_id)?,
             holder,
             hybrid_owner,
             // Full policy admission has already verified approval signatures
@@ -147,6 +149,9 @@ impl LiveAuthorityDispatchGuard {
         }
         if let Some(origin) = &self.0.origin {
             origin.require_current().map_err(|_| refused())?;
+        }
+        if let Some(fence) = &self.0.signed_policy {
+            fence.require_current()?;
         }
         let claims = super::invoke_jobs::verified_dispatch_claims_at(
             &self.0.token,
@@ -239,6 +244,12 @@ impl LiveAuthorityDispatchPermit {
     pub(super) fn is_current(&self) -> bool {
         let current = !self.guard.0.rejected.load(Ordering::Acquire)
             && self.guard.0.lifecycle_fence.is_current()
+            && self
+                .guard
+                .0
+                .signed_policy
+                .as_ref()
+                .is_none_or(|fence| fence.require_current().is_ok())
             && self
                 .guard
                 .0

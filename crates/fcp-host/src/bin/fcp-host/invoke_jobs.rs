@@ -707,6 +707,7 @@ async fn dispatch(
     registry_generation: u64,
     execution_fence: ConnectorExecutionFence,
     origin: Option<MeshInvokeOrigin>,
+    policy_fence: Option<super::live_policy::PolicyRevisionFence>,
 ) -> (HostResult<InvokeResponse>, bool) {
     if let Err(error) = execution_fence
         .require_current()
@@ -772,6 +773,9 @@ async fn dispatch(
             let lifecycle_fence = state.lifecycle.capability_revocation_fence();
             let (tier, contracts) =
                 dispatch_authority::revalidate(state, &request, registry_generation).await?;
+            if let Some(fence) = &policy_fence {
+                fence.require_current()?;
+            }
             super::recheck_admitted_holder_proof(state, &request)?;
             let authority_guard = super::live_authority::LiveAuthorityDispatchGuard::new(
                 state,
@@ -780,6 +784,11 @@ async fn dispatch(
                 Some(execution_fence),
                 origin,
             )?;
+            // The guard captures its own revision for physical runtime and
+            // host-egress waits; ensure it still matches durable admission.
+            if let Some(fence) = &policy_fence {
+                fence.require_current()?;
+            }
             let _ = authority_capture.set(authority_guard.clone());
             state.registry.require_generation(registry_generation)?;
             if Instant::now() >= deadline {
@@ -994,19 +1003,28 @@ async fn run_owned(
             "capability usage requires a trusted verification key".to_owned(),
         )
     })?;
-    let ticket = match before_deadline(
+    let (ticket, policy_fence) = match before_deadline(
         deadline,
         async {
-            let zone_budget = state.budget.policy_for_zone(&request.zone_id).await;
-            state
+            let policy_fence =
+                super::live_policy::PolicyRevisionFence::capture(state, &request.zone_id)?;
+            let zone_budget = state.budget.policy_for_zone(&request.zone_id).await?;
+            let ticket = state
                 .lifecycle
-                .admit_budgeted_capability_invocation(
+                .admit_budgeted_capability_invocation_fenced(
                     admission,
                     &request,
                     capability_key,
                     zone_budget.as_ref(),
+                    || {
+                        if let Some(fence) = policy_fence.as_ref() {
+                            fence.require_current()?;
+                        }
+                        Ok(())
+                    },
                 )
-                .await
+                .await?;
+            Ok::<_, HostError>((ticket, policy_fence))
         },
         "durable invocation admission",
     )
@@ -1034,6 +1052,7 @@ async fn run_owned(
         registry_generation,
         execution_fence,
         origin.clone(),
+        policy_fence,
     )
     .await;
     let duration_ms = super::elapsed_millis(started_at);
@@ -1255,6 +1274,7 @@ mod tests {
             relay,
             registry_generation,
             fence,
+            None,
             None,
         )
         .await

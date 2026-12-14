@@ -125,8 +125,23 @@ impl HostAdminStateStore {
         policy: &UsageBudgetPolicy,
         metrics: &[UsageMetric],
     ) -> HostResult<BudgetEvaluation> {
+        self.record_zone_budget_usage_fenced(zone_id, policy, metrics, || Ok(()))
+            .await
+    }
+
+    pub(crate) async fn record_zone_budget_usage_fenced<F>(
+        &self,
+        zone_id: &ZoneId,
+        policy: &UsageBudgetPolicy,
+        metrics: &[UsageMetric],
+        check_policy: F,
+    ) -> HostResult<BudgetEvaluation>
+    where
+        F: FnOnce() -> HostResult<()> + Send,
+    {
         validate_usage_budget_policy(policy).map_err(budget_error)?;
         self.apply_mutation(|snapshot| {
+            check_policy().map_err(|error| super::invocation_state_error(&error.to_string()))?;
             snapshot.zone_budget_usage.check_capacity(zone_id)?;
             Ok(snapshot
                 .zone_budget_usage
@@ -143,9 +158,25 @@ impl HostAdminStateStore {
         policy: &UsageBudgetPolicy,
         metrics: &[UsageMetric],
     ) -> HostResult<BudgetEvaluation> {
+        self.settle_invocation_budget_fenced(ticket, zone_id, policy, metrics, || Ok(()))
+            .await
+    }
+
+    pub(crate) async fn settle_invocation_budget_fenced<F>(
+        &self,
+        ticket: &InvocationTicket,
+        zone_id: &ZoneId,
+        policy: &UsageBudgetPolicy,
+        metrics: &[UsageMetric],
+        check_policy: F,
+    ) -> HostResult<BudgetEvaluation>
+    where
+        F: FnOnce() -> HostResult<()> + Send,
+    {
         validate_usage_budget_policy(policy).map_err(budget_error)?;
         let digest = usage_digest(metrics);
         self.apply_mutation(|snapshot| {
+            check_policy().map_err(|error| super::invocation_state_error(&error.to_string()))?;
             let index = snapshot
                 .invocations
                 .iter()
@@ -543,6 +574,293 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[cfg(unix)]
+    #[fcp_async_core::runtime::test]
+    async fn queued_stale_policy_cannot_roll_back_newer_budget_usage() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::signed_policy::tests::{signed_activation, zone_policy};
+        use crate::{SignedPolicyConfig, SignedPolicyStore, SignedPolicyZoneConfig};
+        use fcp_crypto::Ed25519SigningKey;
+
+        async fn reject_after_ledger_lock<T>(
+            store: &HostAdminStateStore,
+            future: impl std::future::Future<Output = HostResult<T>>,
+        ) {
+            let mut pending = std::pin::pin!(future);
+            {
+                let _ledger = store.state.write().await;
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(
+                    std::future::Future::poll(pending.as_mut(), &mut context).is_pending(),
+                    "the policy guard must run after acquiring the ledger lock"
+                );
+            }
+            assert!(matches!(pending.await, Err(HostError::Unavailable(_))));
+        }
+
+        let signed_directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(
+            signed_directory.path(),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        let ledger_directory = tempfile::tempdir().unwrap();
+        let path = ledger_directory.path().join("queued-budget-state.json");
+        let store = HostAdminStateStore::with_state_path(path.clone()).unwrap();
+        let zone = ZoneId::work();
+        let owner = Ed25519SigningKey::from_bytes(&[84; 32]).unwrap();
+        let source = SignedPolicyStore::open(SignedPolicyConfig {
+            state_dir: signed_directory.path().to_path_buf(),
+            zones: vec![SignedPolicyZoneConfig {
+                zone_id: zone.clone(),
+                owner_key_id: "test-owner".to_owned(),
+                owner_public_key_hex: hex::encode(owner.verifying_key().to_bytes()),
+            }],
+        })
+        .unwrap();
+        let old_budget = policy(BudgetEnforcement::Deny);
+        let mut old_policy = zone_policy(zone.clone());
+        old_policy.usage_budget = Some(old_budget.clone());
+        source
+            .activate(signed_activation(&owner, zone.clone(), 1, None, old_policy))
+            .unwrap();
+        let old_revision = source.status(&zone).unwrap().revision;
+        let ticket = store
+            .admit_invocation_with_usage_fenced(
+                admission("before-budget-update", &zone),
+                None,
+                Some(&old_budget),
+                || source.require_revision(&zone, old_revision),
+            )
+            .await
+            .unwrap();
+        store
+            .finish_invocation(&ticket, terminal(InvocationOutcome::Succeeded))
+            .await
+            .unwrap();
+
+        let mut new_budget = old_budget.clone();
+        for limit in &mut new_budget.budgets {
+            limit.window_seconds = 7_200;
+        }
+        let mut new_policy = zone_policy(zone.clone());
+        new_policy.usage_budget = Some(new_budget.clone());
+        source
+            .activate(signed_activation(
+                &owner,
+                zone.clone(),
+                2,
+                Some("bundle-1"),
+                new_policy,
+            ))
+            .unwrap();
+        let new_revision = source.status(&zone).unwrap().revision;
+        store
+            .record_zone_budget_usage_fenced(
+                &zone,
+                &new_budget,
+                &[UsageMetric::requests(1), UsageMetric::tokens(40)],
+                || source.require_revision(&zone, new_revision),
+            )
+            .await
+            .unwrap();
+        let before = store.export_snapshot_json().await.unwrap();
+        let durable_before = std::fs::read(&path).unwrap();
+
+        reject_after_ledger_lock(
+            &store,
+            store.record_zone_budget_usage_fenced(
+                &zone,
+                &old_budget,
+                &[UsageMetric::tokens(7)],
+                || source.require_revision(&zone, old_revision),
+            ),
+        )
+        .await;
+        reject_after_ledger_lock(
+            &store,
+            store.settle_invocation_budget_fenced(
+                &ticket,
+                &zone,
+                &old_budget,
+                &[UsageMetric::tokens(7)],
+                || source.require_revision(&zone, old_revision),
+            ),
+        )
+        .await;
+        reject_after_ledger_lock(
+            &store,
+            store.admit_invocation_with_usage_fenced(
+                admission("queued-before-budget-update", &zone),
+                None,
+                Some(&old_budget),
+                || source.require_revision(&zone, old_revision),
+            ),
+        )
+        .await;
+        assert_eq!(store.export_snapshot_json().await.unwrap(), before);
+        assert_eq!(std::fs::read(&path).unwrap(), durable_before);
+        let retained = store
+            .snapshot_zone_budget(&zone, &new_budget)
+            .await
+            .unwrap();
+        assert_eq!(used(&retained, UsageMetricKind::Requests), 1);
+        assert_eq!(used(&retained, UsageMetricKind::Tokens), 40);
+    }
+
+    #[cfg(unix)]
+    #[fcp_async_core::runtime::test]
+    async fn queued_engine_usage_retries_fresh_policy_and_settles_once() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::signed_policy::tests::{signed_activation, zone_policy};
+        use crate::{SignedPolicyConfig, SignedPolicyStore, SignedPolicyZoneConfig};
+        use fcp_crypto::Ed25519SigningKey;
+
+        let signed_directory = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let ledger_directory = tempfile::tempdir().unwrap();
+        let path = ledger_directory.path().join("retried-budget-state.json");
+        let store = Arc::new(HostAdminStateStore::with_state_path(path.clone()).unwrap());
+        let zone = ZoneId::work();
+        let owner = Ed25519SigningKey::from_bytes(&[85; 32]).unwrap();
+        let source = Arc::new(
+            SignedPolicyStore::open(SignedPolicyConfig {
+                state_dir: signed_directory.path().to_path_buf(),
+                zones: vec![SignedPolicyZoneConfig {
+                    zone_id: zone.clone(),
+                    owner_key_id: "test-owner".to_owned(),
+                    owner_public_key_hex: hex::encode(owner.verifying_key().to_bytes()),
+                }],
+            })
+            .unwrap(),
+        );
+        let engine = BudgetPolicyEngine::with_state_store(HashMap::new(), Arc::clone(&store))
+            .with_signed_policies(Arc::clone(&source));
+        let old_budget = policy(BudgetEnforcement::Deny);
+        let mut old_policy = zone_policy(zone.clone());
+        old_policy.usage_budget = Some(old_budget.clone());
+        source
+            .activate(signed_activation(&owner, zone.clone(), 1, None, old_policy))
+            .unwrap();
+        let first_revision = source.status(&zone).unwrap().revision;
+        let ticket = store
+            .admit_invocation_with_usage_fenced(
+                admission("settlement-during-budget-update", &zone),
+                None,
+                Some(&old_budget),
+                || source.require_revision(&zone, first_revision),
+            )
+            .await
+            .unwrap();
+        store
+            .finish_invocation(&ticket, terminal(InvocationOutcome::Succeeded))
+            .await
+            .unwrap();
+
+        let metrics = [UsageMetric::tokens(40)];
+        let mut new_budget = old_budget;
+        for limit in &mut new_budget.budgets {
+            limit.window_seconds = 7_200;
+            if limit.metric == UsageMetricKind::Tokens {
+                limit.limit = 200;
+            }
+        }
+        let settled = {
+            let mut pending =
+                std::pin::pin!(engine.record_invocation_usage(&ticket, &zone, &metrics));
+            {
+                let _ledger = store.state.write().await;
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(std::future::Future::poll(pending.as_mut(), &mut context).is_pending());
+                // The engine has captured A and is waiting for the ledger.
+                // Publish B before that first settlement can acquire its lock.
+                let mut new_policy = zone_policy(zone.clone());
+                new_policy.usage_budget = Some(new_budget.clone());
+                source
+                    .activate(signed_activation(
+                        &owner,
+                        zone.clone(),
+                        2,
+                        Some("bundle-1"),
+                        new_policy,
+                    ))
+                    .unwrap();
+            }
+            pending.await.unwrap().unwrap()
+        };
+        let tokens = settled
+            .snapshot
+            .budgets
+            .iter()
+            .find(|entry| entry.metric == UsageMetricKind::Tokens)
+            .unwrap();
+        assert_eq!(tokens.used, 40);
+        assert_eq!(tokens.limit, 200);
+        assert_eq!(tokens.window_resets_at - tokens.window_started_at, 7_200);
+        let repeated = engine
+            .record_invocation_usage(&ticket, &zone, &metrics)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(used(&repeated.snapshot, UsageMetricKind::Tokens), 40);
+
+        // Standalone observations have the same pre-mutation retry boundary.
+        let extra = [UsageMetric::tokens(7)];
+        let recorded = {
+            let mut pending = std::pin::pin!(engine.record_usage(&zone, &extra));
+            {
+                let _ledger = store.state.write().await;
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(std::future::Future::poll(pending.as_mut(), &mut context).is_pending());
+                for limit in &mut new_budget.budgets {
+                    if limit.metric == UsageMetricKind::Tokens {
+                        limit.limit = 300;
+                    }
+                }
+                let mut next_policy = zone_policy(zone.clone());
+                next_policy.usage_budget = Some(new_budget);
+                source
+                    .activate(signed_activation(
+                        &owner,
+                        zone.clone(),
+                        3,
+                        Some("bundle-2"),
+                        next_policy,
+                    ))
+                    .unwrap();
+            }
+            pending.await.unwrap().unwrap()
+        };
+        assert_eq!(used(&recorded.snapshot, UsageMetricKind::Tokens), 47);
+        assert_eq!(
+            recorded
+                .snapshot
+                .budgets
+                .iter()
+                .find(|entry| entry.metric == UsageMetricKind::Tokens)
+                .unwrap()
+                .limit,
+            300
+        );
+        let repeated = engine
+            .record_invocation_usage(&ticket, &zone, &metrics)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(used(&repeated.snapshot, UsageMetricKind::Tokens), 47);
+        drop(engine);
+        drop(store);
+        let reopened = Arc::new(HostAdminStateStore::with_state_path(path).unwrap());
+        let reopened = BudgetPolicyEngine::with_state_store(HashMap::new(), reopened)
+            .with_signed_policies(source);
+        let durable = reopened.snapshot(&zone).await.unwrap().unwrap();
+        assert_eq!(used(&durable, UsageMetricKind::Tokens), 47);
     }
 
     #[fcp_async_core::runtime::test]

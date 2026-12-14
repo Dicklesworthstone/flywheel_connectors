@@ -770,6 +770,35 @@ impl HostAdminStateStore {
         verifying_key: &Ed25519VerifyingKey,
         zone_budget: Option<&UsageBudgetPolicy>,
     ) -> HostResult<InvocationTicket> {
+        self.admit_budgeted_capability_invocation_fenced(
+            admission,
+            request,
+            verifying_key,
+            zone_budget,
+            || Ok(()),
+        )
+        .await
+    }
+
+    /// Reserve a ticket and usage only while the selected policy is current.
+    ///
+    /// The synchronous check runs under the ledger write lock, before any
+    /// reservation, and cannot yield between checking and durable publication.
+    ///
+    /// # Errors
+    /// Returns an error for invalid authority, a changed policy, exhausted
+    /// usage, conflicting admission, or unavailable durable storage.
+    pub async fn admit_budgeted_capability_invocation_fenced<F>(
+        &self,
+        admission: InvocationAdmission,
+        request: &InvokeRequest,
+        verifying_key: &Ed25519VerifyingKey,
+        zone_budget: Option<&UsageBudgetPolicy>,
+        check_policy: F,
+    ) -> HostResult<InvocationTicket>
+    where
+        F: FnOnce() -> HostResult<()> + Send,
+    {
         if admission.operation_id != request.id.0.as_str()
             || admission.connector_id != request.connector_id.as_str()
             || admission.operation != request.operation.as_str()
@@ -781,7 +810,7 @@ impl HostAdminStateStore {
         }
         let scope =
             CapabilityUsageScope::from_request(request, verifying_key, &admission.principal)?;
-        self.admit_invocation_with_usage(admission, Some(scope), zone_budget)
+        self.admit_invocation_with_usage_fenced(admission, Some(scope), zone_budget, check_policy)
             .await
     }
 }

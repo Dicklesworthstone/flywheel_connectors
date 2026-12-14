@@ -550,7 +550,7 @@ impl HostAdminStateSnapshot {
                 .invocations
                 .iter()
                 .enumerate()
-                .filter(|(_, record)| !record.is_unresolved())
+                .filter(|(_, record)| record.can_evict())
                 .min_by_key(|(_, record)| record.ticket.attempt_id)
                 .map(|(index, record)| (index, record.ticket.attempt_id));
             let mesh = self
