@@ -1076,6 +1076,14 @@ struct MeshCutoverGatesArgs {
     #[arg(long)]
     live_replication: bool,
 
+    /// Check the signed audit checkpoint quorum and freshness in --zone.
+    #[arg(long)]
+    live_audit: bool,
+
+    /// Check distribution of owner-signed policy bundles to mesh peers in --zone.
+    #[arg(long)]
+    live_policy: bool,
+
     /// Use live placement and read the owner bearer from this file (default FCP_HOST_ADMIN_BEARER_TOKEN).
     #[arg(long, value_name = "PATH")]
     #[serde(skip_serializing)]
@@ -1105,7 +1113,7 @@ struct MeshCutoverGatesArgs {
     #[arg(long)]
     audit_staleness_seconds: Option<u64>,
 
-    /// Minimum peers that must hold verified policy bundles.
+    /// Minimum peers that must hold verified policy bundles (at least 2 with --live-policy).
     #[arg(long)]
     policy_peer_count: Option<usize>,
 }
@@ -12603,7 +12611,7 @@ fn cutover_gate_live_telemetry(
     placement_client: Option<HostAdminClient>,
     targets: &mesh_cmd::MeshCutoverGateArgs,
     zone: Option<&str>,
-    live_replication: bool,
+    checks: mesh_cutover_placement::LiveChecks,
 ) -> CutoverGateLiveTelemetry {
     let protected = placement_client.is_some();
     let (endpoint_hash, client) = if let Some(client) = placement_client {
@@ -12659,7 +12667,7 @@ fn cutover_gate_live_telemetry(
     let probe = if protected {
         Ok((
             None,
-            mesh_cutover_placement::read(&client, targets, zone, live_replication),
+            mesh_cutover_placement::read(&client, targets, zone, checks),
         ))
     } else {
         client.catalog(None).map(|(catalog, _)| {
@@ -12668,15 +12676,18 @@ fn cutover_gate_live_telemetry(
     };
     match probe {
         Ok((catalog_count, snapshot)) => match snapshot {
-            Ok(snapshot) => match parse_direct_cutover_gate_snapshot(&snapshot).and_then(|gates| {
+            Ok(snapshot) => match parse_direct_cutover_gate_snapshot(&snapshot).and_then(|mut gates| {
                 mesh_cutover_placement::validate_snapshot(
                     &snapshot,
                     &gates,
                     protected,
                     zone,
                     targets,
-                    live_replication,
+                    checks,
                 )?;
+                if protected {
+                    checks.discard_unsolicited_evidence(&mut gates);
+                }
                 Ok(gates)
             }) {
                 Ok(gates) => CutoverGateLiveTelemetry {
@@ -12730,7 +12741,7 @@ fn cutover_gate_live_telemetry(
                         "endpoint_hash": endpoint_hash,
                         "catalog_connector_count": Value::Null,
                         "missing_routes": ["/rpc/admin/mesh/cutover-gates"],
-                        "message": "Could not read the owner-protected placement snapshot. Check the selected host and owner credential.",
+                        "message": "Could not read the owner-protected cutover snapshot. Check the selected host and owner credential.",
                     }),
                     direct_gates: None,
                 }
@@ -12820,7 +12831,7 @@ fn mesh_cutover_gates_dispatch(
         placement_client,
         &gate_args,
         args.zone.as_deref(),
-        args.live_replication,
+        mesh_cutover_placement::LiveChecks::from(args),
     );
     let CutoverGateLiveTelemetry {
         summary: live_telemetry,
@@ -41526,6 +41537,83 @@ mod tests {
         assert!(requests[0].target.contains("zone=z%3Awork"));
         assert_eq!(requests[0].query_value("live_replication"), None);
         assert_eq!(requests[0].query_value("state_staleness_seconds"), None);
+        for key in ["live_audit", "audit_staleness_seconds", "live_policy", "policy_peer_count"] {
+            assert_eq!(requests[0].query_value(key), None);
+        }
+        for index in 1..4 {
+            assert_eq!(result["gates"][index]["status"], "skip");
+        }
+    }
+
+    #[test]
+    fn cutover_live_checks_share_one_owner_request_and_use_resolved_zone_targets() {
+        use fcp_testkit::{HttpFixtureResponse, HttpFixtureRoute, HttpFixtureServer};
+
+        let server = HttpFixtureServer::start().unwrap();
+        let owner = connector_state_test_owner();
+        let mut config = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(
+            &mut config,
+            br#"[mesh.cutover_gates.zone_overrides."z:work"]
+max_audit_checkpoint_staleness_secs = 21
+min_policy_peer_count = 4"#,
+        )
+        .unwrap();
+        let mut snapshot = mock_direct_green_cutover_gate_snapshot();
+        snapshot["zone"] = json!("z:work");
+        snapshot["node_count"] = json!(4);
+        let gates = snapshot["gates"].as_array_mut().unwrap();
+        for gate in &mut *gates {
+            gate["measured_value"]["zone"] = json!("z:work");
+            gate["target"]["node_count_gte"] = json!(3);
+        }
+        gates[1]["measured_value"]["advancement_verified"] = json!(true);
+        gates[2]["measured_value"]["checkpoint_verified"] = json!(true);
+        gates[2]["target"]["checkpoint_age_seconds_lte"] = json!(21);
+        gates[3]["target"]["peer_count"] = json!(3);
+        gates[3]["measured_value"]["peer_count"] = json!(3);
+        gates[3]["measured_value"]["node_count"] = json!(4);
+        server.mount(
+            HttpFixtureRoute::get("/rpc/admin/mesh/cutover-gates")
+                .with_query("live_replication", "true")
+                .with_query("live_audit", "true")
+                .with_query("audit_staleness_seconds", "21")
+                .with_query("live_policy", "true")
+                .with_query("policy_peer_count", "3")
+                .require_bearer("test-owner-credential")
+                .require_header("x-fcp-zone", "z:owner")
+                .respond_with(HttpFixtureResponse::json(snapshot)),
+        );
+        let (exit, result) = execute_json(&[
+            "fwc", "--json", "--host", &server.base_url(), "mesh", "cutover-gates",
+            "--live-audit", "--live-policy", "--live-replication", "--zone", "z:work",
+            "--policy-peer-count", "3", "--config", config.path().to_str().unwrap(),
+            "--admin-token-file", owner.path().to_str().unwrap(),
+        ]);
+        assert_eq!(exit, CliExitCode::Success.into(), "{result}");
+        assert_eq!(result["overall_status"], "green", "{result}");
+        assert_eq!(result["gates"][2]["target"]["checkpoint_age_seconds_lte"], 21);
+        assert_eq!(result["gates"][3]["target"]["peer_count"], 3);
+        assert!(!result.to_string().contains("test-owner-credential"));
+        server.assert_request_count(1);
+        assert!(server.recorded_requests()[0].target.contains("zone=z%3Awork"));
+    }
+
+    #[test]
+    fn cutover_live_audit_and_policy_validate_before_host_access() {
+        for (flag, threshold, invalid, missing_zone) in [
+            ("--live-audit", "--audit-staleness-seconds", "0", "missing-audit-zone"),
+            ("--live-policy", "--policy-peer-count", "1", "missing-policy-zone"),
+        ] {
+            let (exit, result) = execute_json(&["fwc", "--json", "mesh", "cutover-gates", flag]);
+            assert_eq!(exit, CliExitCode::Validation.into());
+            assert_eq!(result["error"]["type"], missing_zone);
+            let (exit, result) = execute_json(&[
+                "fwc", "--json", "mesh", "cutover-gates", flag, "--zone", "z:work", threshold, invalid,
+            ]);
+            assert_eq!(exit, CliExitCode::Validation.into());
+            assert_eq!(result["error"]["type"], "invalid-cutover-gate-target");
+        }
     }
 
     #[test]

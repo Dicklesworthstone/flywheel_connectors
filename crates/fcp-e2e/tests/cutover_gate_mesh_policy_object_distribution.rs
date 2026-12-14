@@ -22,8 +22,8 @@ fn cutover_gate_mesh_policy_object_distribution_skips_without_policy_peer_teleme
         Some(false)
     );
     assert_eq!(
-        gate.measured_value["missing_route"].as_str(),
-        Some("fwc policy distribution --json")
+        gate.measured_value["missing_fields"][0].as_str(),
+        Some("verified_policy_distribution")
     );
     assert_eq!(gate.target["peer_count"].as_u64(), Some(2));
     assert_eq!(
@@ -31,9 +31,6 @@ fn cutover_gate_mesh_policy_object_distribution_skips_without_policy_peer_teleme
         Some(true)
     );
     assert!(gate.predicate_text.contains("verified owner signatures"));
-    assert!(
-        gate.how_measured
-            .iter()
-            .any(|command| command == "fwc policy distribution --json")
-    );
+    assert!(gate.how_measured.iter().any(|command| command
+        == "fwc --host <endpoint> mesh cutover-gates --live-policy --zone <zone> --json"));
 }

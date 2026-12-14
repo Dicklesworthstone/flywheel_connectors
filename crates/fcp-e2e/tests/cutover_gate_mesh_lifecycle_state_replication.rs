@@ -34,9 +34,6 @@ fn cutover_gate_mesh_lifecycle_state_replication_skips_without_state_root_teleme
         Some(60)
     );
     assert!(gate.predicate_text.contains("ConnectorStateRoot"));
-    assert!(
-        gate.how_measured
-            .iter()
-            .any(|command| command.contains("fwc mesh cutover-gates --json"))
-    );
+    assert!(gate.how_measured.iter().any(|command| command
+        == "fwc --host <endpoint> mesh cutover-gates --live-replication --zone <zone> --json"));
 }

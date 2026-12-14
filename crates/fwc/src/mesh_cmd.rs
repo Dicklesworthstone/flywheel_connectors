@@ -727,24 +727,42 @@ impl MeshCutoverGate {
                 count >= target("connectors_meeting_predicate")?
                     && replicas >= target("replica_count")?.max(2)
                     && seq > 0
+                    && measured.get("advancement_verified").is_none_or(|verified| verified == true)
                     && age <= target("last_replicated_age_seconds_lte")?
             }
             "mesh-audit-chain-quorum" => {
                 let checkpoints = number("quorum_signed_checkpoints")?;
                 let signers = number("quorum_signers")?;
+                if self.status == CutoverGateStatus::Red
+                    && checkpoints == 0
+                    && measured["checkpoint_verified"] == false
+                    && measured.get("checkpoint_age_seconds") == Some(&Value::Null)
+                {
+                    return Ok(false);
+                }
                 let age = number("checkpoint_age_seconds")?;
                 checkpoints >= target("quorum_signed_checkpoints")?
-                    && signers >= target("quorum_signers")?
+                    && signers >= target("quorum_signers")?.max(2)
+                    && (measured.get("node_count").is_none() || signers < number("node_count")?)
+                    && measured.get("checkpoint_verified").is_none_or(|verified| verified == true)
+                    && target("checkpoint_age_seconds_lte")? > 0
                     && age <= target("checkpoint_age_seconds_lte")?
             }
             "mesh-policy-object-distribution" => {
                 let peers = number("peer_count")?;
-                flag("verified_owner_signatures")? && peers >= target("peer_count")?
+                flag("verified_owner_signatures")?
+                    && peers >= target("peer_count")?.max(2)
+                    && (measured.get("node_count").is_none() || peers < number("node_count")?)
             }
             _ => return Err("unknown-cutover-gate"),
         };
-        if let Some(minimum) = self.target.get("node_count_gte") {
-            let minimum = minimum.as_u64().ok_or("invalid-gate-target")?;
+        // Older public snapshots omit node telemetry. When supplied, it
+        // cannot weaken the three-node predicate or contradict a pass.
+        if self.target.get("node_count_gte").is_some() || measured.get("node_count").is_some() {
+            let minimum = match self.target.get("node_count_gte") {
+                Some(value) => value.as_u64().ok_or("invalid-gate-target")?.max(3),
+                None => 3,
+            };
             return Ok(passed && number("node_count")? >= minimum);
         }
         Ok(passed)
@@ -894,7 +912,7 @@ pub fn mesh_cutover_gates(args: &MeshCutoverGateArgs) -> Vec<MeshCutoverGate> {
                 args.audit_staleness_seconds
             ),
             json!({
-                "telemetry_state": "route_available_artifact_required",
+                "telemetry_state": "unavailable",
                 "quorum_signed_checkpoints": 0,
                 "quorum_signers": 0,
                 "available_route": "fwc audit chain status --json",
@@ -905,28 +923,28 @@ pub fn mesh_cutover_gates(args: &MeshCutoverGateArgs) -> Vec<MeshCutoverGate> {
                 "quorum_signers": 2,
                 "checkpoint_age_seconds_lte": args.audit_staleness_seconds,
             }),
-            vec!["fwc audit chain status --json".to_owned()],
-            "Wire live quorum checkpoint telemetry into the audit status route; until that telemetry is available this gate remains skipped and cannot count as green.",
+            vec!["fwc --host <endpoint> mesh cutover-gates --live-audit --zone <zone> --json".to_owned()],
+            "Verify a fresh checkpoint with at least two distinct trusted signers in the requested zone.",
         ),
         MeshCutoverGate::skip(
             "mesh-policy-object-distribution",
             "Mesh-backed policy-object distribution",
             format!(
                 "Policy bundles for the active zone are present on at least {} mesh peers with verified owner signatures.",
-                args.policy_peer_count
+                args.policy_peer_count.max(2)
             ),
             json!({
                 "telemetry_state": "unavailable",
                 "peer_count": 0,
                 "verified_owner_signatures": false,
-                "missing_route": "fwc policy distribution --json",
+                "missing_fields": ["verified_policy_distribution"],
             }),
             json!({
                 "peer_count": args.policy_peer_count,
                 "verified_owner_signatures": true,
             }),
-            vec!["fwc policy distribution --json".to_owned()],
-            "Expose policy bundle distribution and signature verification telemetry; until that route is available this gate remains skipped and cannot count as green.",
+            vec!["fwc --host <endpoint> mesh cutover-gates --live-policy --zone <zone> --json".to_owned()],
+            "Check that enough distinct peers hold the same owner-signed policy for the requested zone.",
         ),
     ]
 }
@@ -2286,6 +2304,43 @@ mod tests {
         assert_eq!(evaluated[1].status, CutoverGateStatus::Skip);
         assert_eq!(evaluated[2].status, CutoverGateStatus::Red);
         assert_eq!(evaluated[3].status, CutoverGateStatus::Red);
+    }
+
+    #[test]
+    fn cutover_evidence_cannot_count_the_observer_as_a_remote_member() {
+        let mut direct = green_host_snapshot();
+        for (i, field) in [(2, "quorum_signers"), (3, "peer_count")] {
+            direct[i].measured_value[field] = json!(3);
+            direct[i].measured_value["node_count"] = json!(3);
+        }
+        let evaluated = evaluate_direct_cutover_gates(&MeshCutoverGateArgs::default(), direct);
+        assert!(evaluated[2..].iter().all(|gate| gate.status == CutoverGateStatus::Red));
+    }
+
+    #[test]
+    fn cutover_checks_checkpoint_policy_and_node_evidence_even_on_public_replies() {
+        let args = MeshCutoverGateArgs { policy_peer_count: 1, ..Default::default() };
+        let mut direct = green_host_snapshot();
+        direct[0].measured_value["node_count"] = json!(1);
+        direct[1].measured_value["advancement_verified"] = json!(false);
+        direct[2].measured_value["checkpoint_verified"] = json!(false);
+        direct[3].measured_value["peer_count"] = json!(1);
+        let evaluated = evaluate_direct_cutover_gates(&args, direct);
+        assert!(evaluated.iter().all(|gate| gate.status == CutoverGateStatus::Red));
+
+        let mut direct = green_host_snapshot();
+        direct[2].measured_value["quorum_signers"] = json!(1);
+        direct[3].target["node_count_gte"] = json!(1);
+        direct[3].measured_value["node_count"] = json!(2);
+        let evaluated = evaluate_direct_cutover_gates(&args, direct.clone());
+        assert_eq!(evaluated[2].status, CutoverGateStatus::Red);
+        assert_eq!(evaluated[3].status, CutoverGateStatus::Red);
+        direct[2].measured_value["quorum_signed_checkpoints"] = json!(0);
+        direct[2].measured_value["checkpoint_verified"] = json!(false);
+        direct[2].measured_value["checkpoint_age_seconds"] = Value::Null;
+        assert_eq!(evaluate_direct_cutover_gates(&args, direct.clone())[2].status, CutoverGateStatus::Skip);
+        direct[2].status = CutoverGateStatus::Red;
+        assert_eq!(evaluate_direct_cutover_gates(&args, direct)[2].status, CutoverGateStatus::Red);
     }
 
     #[test]

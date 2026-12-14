@@ -14,7 +14,7 @@ fn cutover_gate_mesh_audit_chain_quorum_skips_without_live_quorum_checkpoint_tel
     assert_eq!(gate.status, CutoverGateStatus::Skip);
     assert_eq!(
         gate.measured_value["telemetry_state"].as_str(),
-        Some("route_available_artifact_required")
+        Some("unavailable")
     );
     assert_eq!(
         gate.measured_value["quorum_signed_checkpoints"].as_u64(),
@@ -36,9 +36,6 @@ fn cutover_gate_mesh_audit_chain_quorum_skips_without_live_quorum_checkpoint_tel
     assert_eq!(gate.target["quorum_signers"].as_u64(), Some(2));
     assert_eq!(gate.target["checkpoint_age_seconds_lte"].as_u64(), Some(60));
     assert!(gate.predicate_text.contains("quorum_signed_checkpoints"));
-    assert!(
-        gate.how_measured
-            .iter()
-            .any(|command| command == "fwc audit chain status --json")
-    );
+    assert!(gate.how_measured.iter().any(|command| command
+        == "fwc --host <endpoint> mesh cutover-gates --live-audit --zone <zone> --json"));
 }
